@@ -37,7 +37,7 @@ impl eframe::App for H3Studio {
 
             ui.horizontal(|ui| {
                 ui.label("Pipeline:");
-                egui::ComboBox::from_id_source("architecture")
+                egui::ComboBox::from_id_salt("architecture")
                     .selected_text(self.architecture.label())
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.architecture, Architecture::Fl2va, "FL2VA");
@@ -46,7 +46,7 @@ impl eframe::App for H3Studio {
             });
             ui.horizontal(|ui| {
                 ui.label("Model:");
-                egui::ComboBox::from_id_source("variant")
+                egui::ComboBox::from_id_salt("variant")
                     .selected_text(self.variant.label())
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut self.variant, ModelVariant::Pruned20B, "Pruned 20B");
@@ -84,5 +84,5 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 600.0]).with_min_inner_size([600.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native("H3 Studio", options, Box::new(|_cc| Box::<H3Studio>::default()))
+    eframe::run_native("H3 Studio", options, Box::new(|_cc| Ok(Box::<H3Studio>::default())))
 }

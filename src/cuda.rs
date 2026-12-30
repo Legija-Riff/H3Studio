@@ -3,8 +3,8 @@ use libloading::Library;
 use std::ffi::{c_char, c_int, c_uint, CStr};
 
 #[repr(C)]
-#[derive(Clone, Copy)] struct CuDevice(i_int);
-type i_int = c_int;
+#[derive(Clone, Copy)] struct CuDevice(c_int);
+
 type CuInit = unsafe extern "C" fn(c_uint) -> c_int;
 type CuDeviceGet = unsafe extern "C" fn(*mut CuDevice, c_int) -> c_int;
 type CuDeviceGetName = unsafe extern "C" fn(*mut c_char, c_int, CuDevice) -> c_int;
