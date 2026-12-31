@@ -27,6 +27,7 @@ struct H3Studio {
     attention_test_report: String,
     linear_test_report: String,
     block_test_report: String,
+    adaln_test_report: String,
     tensor_name: String,
     uploaded_tensor: Option<native_cuda::DeviceTensor>,
     upload_report: String,
@@ -65,6 +66,7 @@ impl Default for H3Studio {
             attention_test_report: "Packed BF16 attention test has not been run.".to_owned(),
             linear_test_report: "BF16 PyTorch Linear test has not been run.".to_owned(),
             block_test_report: "Native H3 transformer block smoke test has not been run.".to_owned(),
+            adaln_test_report: "Pruned H3 AdaLN table test has not been run.".to_owned(),
             tensor_name: String::new(),
             uploaded_tensor: None,
             upload_report: "No checkpoint tensor uploaded.".to_owned(),
@@ -236,6 +238,13 @@ impl eframe::App for H3Studio {
                     .unwrap_or_else(|error| format!("FAIL — {error:#}"));
             }
             ui.add(egui::TextEdit::singleline(&mut self.attention_test_report).interactive(false));
+            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run pruned H3 AdaLN table test")).clicked() {
+                self.adaln_test_report = self.native_cuda.as_ref()
+                    .expect("button is enabled only when native CUDA is loaded")
+                    .pruned_adaln_table_test()
+                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.adaln_test_report).interactive(false));
             if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run native H3 transformer block smoke test")).clicked() {
                 self.block_test_report = self.native_cuda.as_ref()
                     .expect("button is enabled only when native CUDA is loaded")
