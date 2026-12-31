@@ -287,12 +287,13 @@ pub fn discover_wangp_components(root: &std::path::Path) -> WanGpComponents {
     }
     transformer_candidates.sort();
     transformer_candidates.dedup();
-    let transformer = if transformer_candidates.len() == 1 { transformer_candidates.into_iter().next() } else { None };
+    let transformer_count = transformer_candidates.len();
+    let transformer = if transformer_count == 1 { transformer_candidates.into_iter().next() } else { None };
     let mut lines = vec![format!("WanGP model directory: {}", root.display())];
     lines.push(match transformer.as_ref() {
         Some(path) => format!("Transformer: {}", path.display()),
         None if transformer_candidates.is_empty() => "Transformer: NOT FOUND (no transformer anchor tensors detected)".to_owned(),
-        None => format!("Transformer: AMBIGUOUS ({} candidates; choose manually)", transformer_candidates.len()),
+        None => format!("Transformer: AMBIGUOUS ({transformer_count} candidates; choose manually)"),
     });
     for (label, path) in [("Visual VAE", &visual_vae), ("Audio VAE", &audio_vae), ("Text encoder", &text_encoder)] {
         lines.push(path.as_ref().map(|p| format!("{label}: {}", p.display())).unwrap_or_else(|| format!("{label}: NOT FOUND")));
