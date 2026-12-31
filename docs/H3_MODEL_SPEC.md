@@ -1,0 +1,121 @@
+# MiniMax H3 model specification for the native port
+
+This note records the upstream public configuration contracts used to implement H3Studio's native runtime. It is a specification reference, not an embedded Diffusers/Python runtime.
+
+Upstream: https://github.com/MiniMax-AI/MiniMax-H3
+
+## Pipeline components
+
+The official modular pipeline declares these components:
+
+- Qwen3-VL conditional text/vision encoder
+- Qwen tokenizer and multimodal processor
+- H3 visual VAE
+- H3 audio VAE
+- FL2VA transformer and Ref2VA transformer
+- Video scheduler and separate audio scheduler
+
+The model family is not a conventional latent-diffusion UNet. The transformer and both VAEs must be implemented as H3-specific components.
+
+## Transformer configuration
+
+The upstream transformer/config.json and transformer_ref/config.json currently declare:
+
+| Parameter | Value |
+|---|---:|
+| Hidden size | 5,376 |
+| Layers | 50 |
+| Attention heads | 56 |
+| Head dimension | 128 |
+| FFN dimension | 14,336 |
+| Refiner layers | 2 |
+| Video input channels | 24 |
+| Audio input channels | 32 |
+| Text conditioning dimension | 5,120 |
+| Frequency embedding dimension | 256 |
+| Patch size | 1 × 2 × 2 |
+| RoPE frequency dimension | 16 |
+| RoPE theta | 10,000 |
+| Norm epsilon | 1e-5 |
+
+FL2VA and Ref2VA share these published transformer dimensions, but use task-specific transformer weights and conditioning behavior. Do not infer that their weight files are interchangeable.
+
+The native implementation must reproduce the actual upstream block ordering, modality-specific normalization/AdaLN, projections, shared attention/FFN, rotary embeddings, masking and latent packing. Dimensions alone are not a sufficient implementation specification.
+
+## Text encoder configuration
+
+The upstream text encoder is Qwen3-VL:
+
+| Parameter | Value |
+|---|---:|
+| Text hidden size | 5,120 |
+| Text layers | 64 |
+| Text attention heads | 64 |
+| KV heads | 8 |
+| Head dimension | 128 |
+| Text intermediate size | 25,600 |
+| Vocabulary size | 151,936 |
+| Vision tower depth | 27 |
+| Vision hidden size | 1,152 |
+| Vision output size | 5,120 |
+| Vision patch size | 16 |
+| Spatial merge size | 2 |
+| Temporal patch size | 2 |
+
+The upstream tokenizer and processor are part of the model contract. A generic Qwen tokenizer or a similarly named external encoder is not automatically compatible. Preserve the H3-specific special tokens and processor configuration.
+
+## Visual VAE
+
+The upstream visual VAE declares:
+
+- 24 latent channels.
+- Encoder/decoder channel stages: 128, 256, 256, 512, 512, 1024.
+- Spatial downsampling stages: 2, 2, 2, 2, 1, 1 (overall factor 16).
+- Temporal downsampling stages: 1, 2, 2, 1, 1, 1 (overall factor 4).
+- Reflect spatial padding.
+- H3-specific decoder with 36 layers and 32 attention heads.
+
+Latent mean/std vectors in the upstream config are part of the numerical contract and must be loaded from the model configuration rather than approximated.
+
+## Audio VAE
+
+The upstream audio VAE declares:
+
+- 32 latent channels and latent dimension 2,048.
+- 32 kHz sampling rate.
+- Encoder rates: 2, 4, 4, 5, 5.
+- Decoder rates: 5, 5, 2, 2, 2, 2, 2.
+- Eight attention heads.
+- Stereo channel handling is part of the audio pipeline contract.
+- H3-specific latent mean/std vectors.
+
+The audio scheduler is separate from the video scheduler. The native sampler must keep their timesteps and update equations synchronized according to the upstream pipeline, rather than assuming one generic scheduler.
+
+## Precision, quantization and RTX 3060 memory strategy
+
+The official base weights are BF16. Third-party INT8 ConvRot, FP8 and other converted checkpoints are separate storage/execution formats; they are not interchangeable with ordinary INT8/FP8 tensors. The exact packing, scale metadata, matrix layouts and fused operations must be reverse-engineered from the selected format's published implementation and validated numerically before it is enabled.
+
+A 12 GB GPU cannot hold the complete model stack in BF16. The native runtime therefore needs:
+
+1. Memory-mapped or streamed model weights with bounded host RAM usage.
+2. Pinned host staging buffers and asynchronous transfers.
+3. Layer/block-wise GPU residency and eviction.
+4. Activation/workspace budgeting, not just parameter-size accounting.
+5. A supported low-memory weight format with a verified dequantization/GEMM path.
+6. Clear preflight estimates for transformer, Qwen3-VL, both VAEs, attention workspaces and output latents.
+
+Do not advertise RTX 3060 inference as supported until the complete model can execute within a measured memory budget and produce a validated audio/video result.
+
+## Native implementation sequence
+
+1. Safetensors metadata and memory-mapped payload access.
+2. CUDA device buffers, pinned host buffers, streams and events.
+3. Numerically tested BF16/FP16/FP8/INT8 GEMM and H3-specific fused operations.
+4. Qwen3-VL tokenizer/processor parity and text/vision encoder.
+5. One H3 transformer block with reference tensor comparisons.
+6. Full FL2VA transformer and its video/audio scheduler path.
+7. Visual and audio VAE encode/decode parity.
+8. FL2VA end-to-end video+audio.
+9. Ref2VA reference conditioning and end-to-end output.
+
+No UI control should claim model loading or generation until the corresponding native milestone passes.
