@@ -16,6 +16,7 @@ struct DeviceInfo {
 
 type GetDeviceCount = unsafe extern "C" fn(*mut i32) -> i32;
 type GetDeviceInfo = unsafe extern "C" fn(i32, *mut DeviceInfo) -> i32;
+type GetMemoryInfo = unsafe extern "C" fn(i32, *mut usize, *mut usize) -> i32;
 type SelfTest = unsafe extern "C" fn(i32, *mut f32) -> i32;
 type LastError = unsafe extern "C" fn() -> *const c_char;
 type AbiVersion = unsafe extern "C" fn() -> u32;
@@ -49,6 +50,7 @@ impl Drop for DeviceTensor {
 pub struct NativeCuda {
     _library: Arc<Library>,
     self_test: SelfTest,
+    get_memory_info: GetMemoryInfo,
     last_error: LastError,
     buffer_create: BufferCreate,
     buffer_upload: BufferUpload,
@@ -80,11 +82,12 @@ impl NativeCuda {
             let library = Arc::new(Library::new(&path).with_context(|| format!("loading {}", path.display()))?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0004 {
+            if version != 0x0001_0005 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
             let get_device_info: GetDeviceInfo = *library.get(b"h3_cuda_get_device_info\0")?;
+            let get_memory_info: GetMemoryInfo = *library.get(b"h3_cuda_get_memory_info\0")?;
             let self_test: SelfTest = *library.get(b"h3_cuda_cublas_self_test\0")?;
             let last_error: LastError = *library.get(b"h3_cuda_last_error\0")?;
             let buffer_create: BufferCreate = *library.get(b"h3_cuda_buffer_create\0")?;
@@ -102,7 +105,7 @@ impl NativeCuda {
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.4\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.5\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -122,6 +125,7 @@ impl NativeCuda {
             Ok(Self {
                 _library: library,
                 self_test,
+                get_memory_info,
                 last_error,
                 buffer_create,
                 buffer_upload,
@@ -138,6 +142,14 @@ impl NativeCuda {
         }
     }
 
+    pub fn memory_info(&self, ordinal: i32) -> Result<(usize, usize)> {
+        let mut free_bytes = 0usize;
+        let mut total_bytes = 0usize;
+        let status = unsafe { (self.get_memory_info)(ordinal, &mut free_bytes, &mut total_bytes) };
+        if status != 0 { return Err(anyhow!("CUDA memory query failed ({status}): {}", unsafe { read_error(self.last_error) })); }
+        Ok((free_bytes, total_bytes))
+    }
+
     pub fn upload_bf16_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensors, name: &str, ordinal: i32) -> Result<DeviceTensor> {
         let info = checkpoint.tensor_info(name).with_context(|| format!("tensor {name} does not exist in the selected checkpoint"))?;
         if info.dtype != "BF16" {
@@ -145,6 +157,12 @@ impl NativeCuda {
         }
         let bytes = checkpoint.tensor_bytes(name)?;
         if bytes.is_empty() { return Err(anyhow!("tensor {name} has an empty payload")); }
+        let (free_bytes, total_bytes) = self.memory_info(ordinal)?;
+        const RESERVED_BYTES: usize = 256 * 1024 * 1024;
+        let upload_budget = free_bytes.saturating_sub(RESERVED_BYTES);
+        if bytes.len() > upload_budget {
+            return Err(anyhow!("tensor {name} needs {:.2} GiB, but GPU {ordinal} has {:.2} GiB free; {:.0} MiB is reserved for runtime/workspace (total VRAM {:.2} GiB)", bytes.len() as f64 / 1_073_741_824.0, free_bytes as f64 / 1_073_741_824.0, RESERVED_BYTES as f64 / 1_048_576.0, total_bytes as f64 / 1_073_741_824.0));
+        }
         let handle = unsafe { (self.buffer_create)(ordinal, bytes.len()) };
         if handle.is_null() {
             return Err(anyhow!("GPU allocation for tensor {name} ({} bytes) failed: {}", bytes.len(), unsafe { read_error(self.last_error) }));
