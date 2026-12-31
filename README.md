@@ -7,10 +7,11 @@ Native Windows application foundation for MiniMax H3 FL2VA and Ref2VA.
 - Rust/egui desktop UI with FL2VA / Ref2VA and original / pruned model selection.
 - Safetensors metadata validation (dtype, shape, byte counts and non-overlapping contiguous ranges) without loading or executing tensor payloads.
 - CUDA driver diagnostics.
-- **New native CUDA backend foundation:** C++/CUDA DLL, stable C ABI, CUDA device enumeration, device tensor buffers, host/device transfer, cuBLAS SGEMM and a Windows CUDA 12.8.1 package workflow.
+- **Native CUDA backend foundation:** C++/CUDA DLL, versioned C ABI 1.0.4, CUDA device enumeration, device tensor buffers, host/device transfer, FP32/BF16 cuBLAS GEMM, BF16 RMSNorm, BF16 SwiGLU and H3 three-axis BF16 RoPE kernels, each with a small numerical GPU self-test in the UI.
+- CUDA 12.8.1 Windows packaging excludes Windows API-set DLLs from app-local staging and targets SM 80, 86, 89 and 90 (Ampere+), including the RTX 3060.
 - App-local CUDA runtime packaging is being established; the NVIDIA display driver remains a required system prerequisite.
 
-**This is not yet an H3 inference engine and does not generate video.** The native CUDA milestone proves only the GPU runtime and cuBLAS execution path. H3 model-component loading, Qwen3-VL text/vision encoding, Omni Transformer execution, video/audio VAEs, multimodal latent packing, scheduler-to-model integration and synchronized output remain to be implemented and validated.
+**This is not yet an H3 inference engine and does not generate video.** The current kernels are isolated numerical primitives; they have not yet been assembled into a complete transformer block or end-to-end pipeline. The latest packaging fix and new kernels still need a fresh Windows CI run and real-GPU validation. H3 model-component loading, Qwen3-VL text/vision encoding, Omni Transformer execution, video/audio VAEs, multimodal latent packing, scheduler-to-model integration and synchronized output remain to be implemented and validated.
 
 ## Architecture
 
@@ -27,7 +28,7 @@ Diffusers is a design reference for modular pipeline orchestration, not a runtim
 
 The release will bundle only the redistributable CUDA/cuBLAS runtime DLLs required by the backend, built and packaged from one pinned CUDA Toolkit version. Users will not need the CUDA Toolkit or nvcc installed. The package also carries the matching app-local Microsoft Visual C++ runtime DLLs. Users need a compatible NVIDIA display driver only; the driver-provided `nvcuda.dll` must never be bundled.
 
-The native backend is initially pinned to CUDA 12.8.1 and targets common NVIDIA architectures including SM 86 (RTX 3060). Runtime DLL versions must not be mixed across toolkit releases.
+The native backend is initially pinned to CUDA 12.8.1 and targets SM 80, 86, 89 and 90. The BF16 execution path requires Ampere or newer; SM 86 (RTX 3060) is included. Runtime DLL versions must not be mixed across toolkit releases.
 
 ## Build and CI
 
