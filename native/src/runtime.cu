@@ -191,7 +191,7 @@ int h3_cuda_cublas_self_test(int ordinal, float* max_absolute_error) {
     float *device_a = nullptr, *device_b = nullptr, *device_c = nullptr;
     const float a[4] = {1.f, 2.f, 3.f, 4.f};
     const float b[4] = {5.f, 6.f, 7.f, 8.f};
-    const float expected[4] = {23.f, 34.f, 31.f, 46.f};
+    const float expected[4] = {19.f, 22.f, 43.f, 50.f};
     float actual[4] = {};
 
     auto cleanup = [&]() {
@@ -211,7 +211,7 @@ int h3_cuda_cublas_self_test(int ordinal, float* max_absolute_error) {
 
     const float alpha = 1.f, beta = 0.f;
     const auto gemm_status = cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-        2, 2, 2, &alpha, device_a, 2, device_b, 2, &beta, device_c, 2);
+        2, 2, 2, &alpha, device_b, 2, device_a, 2, &beta, device_c, 2);
     if (const int error = fail_cublas(gemm_status, "cublasSgemm")) { cleanup(); return error; }
     if (const int error = fail_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize")) { cleanup(); return error; }
     if (const int error = fail_cuda(cudaMemcpy(actual, device_c, sizeof(actual), cudaMemcpyDeviceToHost), "cudaMemcpy(C)")) { cleanup(); return error; }
@@ -312,8 +312,8 @@ int h3_cuda_sgemm_f32(void* opaque_a, void* opaque_b, void* opaque_c, int m, int
     if (const int error = fail_cublas(cublasCreate(&handle), "cublasCreate")) return error;
     const float alpha = 1.0f, beta = 0.0f;
     const auto status = cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-        m, n, k, &alpha, static_cast<const float*>(a->data), m,
-        static_cast<const float*>(b->data), k, &beta, static_cast<float*>(c->data), m);
+        n, m, k, &alpha, static_cast<const float*>(b->data), n,
+        static_cast<const float*>(a->data), k, &beta, static_cast<float*>(c->data), n);
     int result = fail_cublas(status, "cublasSgemm");
     if (result == 0) result = fail_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
     const auto destroy_status = cublasDestroy(handle);
@@ -337,8 +337,8 @@ int h3_cuda_gemm_bf16(void* opaque_a, void* opaque_b, void* opaque_c, int m, int
     cublasHandle_t handle = nullptr;
     if (const int error = fail_cublas(cublasCreate(&handle), "cublasCreate")) return error;
     const float alpha = 1.0f, beta = 0.0f;
-    const auto status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &alpha,
-        a->data, CUDA_R_16BF, m, b->data, CUDA_R_16BF, k, &beta, c->data, CUDA_R_16BF, m,
+    const auto status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha,
+        b->data, CUDA_R_16BF, n, a->data, CUDA_R_16BF, k, &beta, c->data, CUDA_R_16BF, n,
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     int result = fail_cublas(status, "cublasGemmEx(BF16)");
     if (result == 0) result = fail_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
