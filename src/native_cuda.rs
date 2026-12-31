@@ -26,6 +26,7 @@ type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32,
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
+type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 
 pub struct NativeCuda {
     _library: Library,
@@ -39,6 +40,7 @@ pub struct NativeCuda {
     gemm_bf16: GemmBf16,
     rmsnorm_bf16: RmsNormBf16,
     swiglu_bf16: SwiGluBf16,
+    rope_3axis_bf16: Rope3AxisBf16,
     device_count: i32,
     device_report: String,
 }
@@ -60,7 +62,7 @@ impl NativeCuda {
             let library = Library::new(&path).with_context(|| format!("loading {}", path.display()))?;
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0003 {
+            if version != 0x0001_0004 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -75,13 +77,14 @@ impl NativeCuda {
             let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
             let rmsnorm_bf16: RmsNormBf16 = *library.get(b"h3_cuda_rmsnorm_bf16\0")?;
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
+            let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
 
             let mut count = 0;
             let status = get_count(&mut count);
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.3\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.4\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -110,6 +113,7 @@ impl NativeCuda {
                 gemm_bf16,
                 rmsnorm_bf16,
                 swiglu_bf16,
+                rope_3axis_bf16,
                 device_count: count,
                 device_report: report,
             })
@@ -263,6 +267,58 @@ impl NativeCuda {
         let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
         if max_error > 0.02 { return Err(anyhow!("BF16 SwiGLU mismatch: expected {expected:?}, received {actual:?}")); }
         Ok(format!("PASS — native BF16 SwiGLU on GPU; output {actual:?}; max error {max_error:.6}"))
+    }
+
+    pub fn rope_3axis_test(&self) -> Result<String> {
+        if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
+        fn bf16(value: f32) -> u16 { let bits = value.to_bits(); ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16 }
+        fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
+        let input_host: Vec<u16> = (1..=128).map(|v| bf16(v as f32)).collect();
+        let positions_host = [1i32, 2, 3];
+        let mut output_host = vec![0u16; 128];
+        let tensor_bytes = input_host.len() * std::mem::size_of::<u16>();
+        let position_bytes = std::mem::size_of_val(&positions_host);
+        unsafe {
+            let input = (self.buffer_create)(0, tensor_bytes);
+            if input.is_null() { return Err(anyhow!("RoPE input allocation failed: {}", read_error(self.last_error))); }
+            let positions = (self.buffer_create)(0, position_bytes);
+            if positions.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(input); return Err(anyhow!("RoPE positions allocation failed: {error}")); }
+            let output = (self.buffer_create)(0, tensor_bytes);
+            if output.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(positions); (self.buffer_destroy)(input); return Err(anyhow!("RoPE output allocation failed: {error}")); }
+            let result = (|| -> Result<()> {
+                for (label, buffer, source, bytes) in [("input", input, input_host.as_ptr().cast::<c_void>(), tensor_bytes), ("positions", positions, positions_host.as_ptr().cast::<c_void>(), position_bytes)] {
+                    let status = (self.buffer_upload)(buffer, source, bytes);
+                    if status != 0 { return Err(anyhow!("RoPE {label} upload failed ({status}): {}", read_error(self.last_error))); }
+                }
+                let status = (self.rope_3axis_bf16)(input, positions, output, 1, 1, 10000.0);
+                if status != 0 { return Err(anyhow!("H3 three-axis BF16 RoPE kernel failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(output, output_host.as_mut_ptr().cast(), tensor_bytes);
+                if status != 0 { return Err(anyhow!("RoPE output download failed ({status}): {}", read_error(self.last_error))); }
+                Ok(())
+            })();
+            (self.buffer_destroy)(output); (self.buffer_destroy)(positions); (self.buffer_destroy)(input);
+            result?;
+        }
+        let mut expected = vec![0.0f32; 128];
+        for channel in 0..128 {
+            if channel >= 96 { expected[channel] = from_bf16(input_host[channel]); continue; }
+            let pair = if channel < 48 { channel } else { channel - 48 };
+            let axis = pair / 16;
+            let frequency = pair % 16;
+            let angle = positions_host[axis] as f32 * 10000.0f32.powf(-(frequency as f32) / 16.0);
+            let cosine = from_bf16(bf16(angle.cos()));
+            let sine = from_bf16(bf16(angle.sin()));
+            let partner = if channel < 48 { channel + 48 } else { channel - 48 };
+            let current = from_bf16(input_host[channel]);
+            let other = from_bf16(input_host[partner]);
+            let cosine_product = bf16(current * cosine);
+            let sine_product = bf16((if channel < 48 { -other } else { other }) * sine);
+            expected[channel] = from_bf16(bf16(from_bf16(cosine_product) + from_bf16(sine_product)));
+        }
+        let actual = output_host.iter().copied().map(from_bf16).collect::<Vec<_>>();
+        let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
+        if max_error > 0.02 { return Err(anyhow!("H3 three-axis RoPE mismatch: max error {max_error:.6}")); }
+        Ok(format!("PASS — H3 three-axis BF16 RoPE (t=1,h=2,w=3); max error {max_error:.6}"))
     }
 
     pub fn self_test(&self) -> Result<String> {
