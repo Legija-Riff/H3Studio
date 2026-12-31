@@ -14,3 +14,36 @@ jobs:
         with:
           name: h3-studio-windows-x64
           path: target/release/h3-studio.exe
+
+  native-cuda:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA Toolkit 12.8.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $short = "12.8"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_12.8.1_windows_network.exe"
+          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $packages = "nvcc_$short cudart_$short cudart_dev_$short cublas_$short cublas_dev_$short"
+          $process = Start-Process -FilePath $installer -ArgumentList "-s $packages" -Wait -PassThru -NoNewWindow
+          if ($process.ExitCode -ne 0) {
+            Get-ChildItem $env:TEMP -Filter "*.log" -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 5 | ForEach-Object { Write-Host "Installer log: $($_.FullName)"; Get-Content $_.FullName -Tail 100 }
+            throw "CUDA Toolkit installation failed with exit code $($process.ExitCode)"
+          }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$short"
+          if (!(Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) { throw "nvcc.exe was not installed at $cudaPath" }
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Configure native CUDA backend
+        run: cmake -S native -B build/native -A x64 -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90"
+      - name: Build native CUDA backend
+        run: cmake --build build/native --config Release
+      - name: Stage portable CUDA runtime
+        run: cmake --install build/native --config Release --prefix dist/native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h3studio-native-cuda-win-x64
+          path: dist/native/**
