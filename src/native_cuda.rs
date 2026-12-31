@@ -312,7 +312,7 @@ impl NativeCuda {
         })
     }
 
-    pub fn upload_bf16_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensors, name: &str, ordinal: i32) -> Result<DeviceTensor> {
+    pub fn upload_bf16_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32) -> Result<DeviceTensor> {
         let info = checkpoint.tensor_info(name).with_context(|| format!("tensor {name} does not exist in the selected checkpoint"))?;
         if info.dtype != "BF16" {
             return Err(anyhow!("tensor {name} has dtype {}; this upload path currently accepts BF16 tensors only", info.dtype));
@@ -326,7 +326,7 @@ impl NativeCuda {
     /// All source tensors must be present in this mapped safetensors file.
     pub fn load_original_transformer_block_weights(
         &self,
-        checkpoint: &crate::safetensors::MappedSafetensors,
+        checkpoint: &crate::safetensors::MappedSafetensorsSet,
         layer_index: usize,
         ordinal: i32,
         hidden_size: usize,
@@ -414,7 +414,7 @@ impl NativeCuda {
     /// is checked before the first upload so a partial block is not left resident.
     pub fn load_transformer_block_weights(
         &self,
-        checkpoint: &crate::safetensors::MappedSafetensors,
+        checkpoint: &crate::safetensors::MappedSafetensorsSet,
         names: &TransformerBlockTensorNames,
         ordinal: i32,
         hidden_size: usize,
