@@ -26,9 +26,10 @@ jobs:
         with:
           script: |
             const { owner, repo } = context.repo;
-            const { data } = await github.rest.actions.listWorkflowRunsForRepo({ owner, repo, branch: context.ref_name, per_page: 100 });
+            const branch = context.ref.replace("refs/heads/", "");
+            const { data } = await github.rest.actions.listWorkflowRunsForRepo({ owner, repo, branch, per_page: 100 });
             for (const run of data.workflow_runs) {
-              if (run.id !== context.runId && run.name === context.workflow && ["queued", "in_progress"].includes(run.status)) {
+              if (run.id !== context.runId && run.name === "Windows build" && ["queued", "in_progress"].includes(run.status)) {
                 await github.rest.actions.cancelWorkflowRun({ owner, repo, run_id: run.id });
                 core.info("Cancelled superseded run " + run.id);
               }
