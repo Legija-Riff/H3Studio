@@ -726,7 +726,8 @@ impl NativeCuda {
         if modality_tags.iter().any(|tag| !(0..=2).contains(tag)) {
             return Err(anyhow!("H3 modality tags must be video=0, text=1, or audio=2"));
         }
-        if table.ordinal != weights.ordinal || table.shape.len() != 2 ||
+        if table.element_type != DeviceElementType::F32 ||
+            table.ordinal != weights.ordinal || table.shape.len() != 2 ||
             table.shape[0] < 2 || table.shape[0] > 4097 ||
             table.shape[1] != weights.adaln_rank as u64 ||
             table.bytes < table.shape[0] as usize * table.shape[1] as usize * 4 ||
@@ -742,7 +743,9 @@ impl NativeCuda {
             .ok_or_else(|| anyhow!("pruned AdaLN weight byte count overflow"))?;
         let expected_bias_bytes = adaln_output.checked_mul(4)
             .ok_or_else(|| anyhow!("pruned AdaLN bias byte count overflow"))?;
-        if weights.adaln_proj_weight.ordinal != weights.ordinal ||
+        if weights.adaln_proj_weight.element_type != DeviceElementType::F32 ||
+            weights.adaln_proj_bias.element_type != DeviceElementType::F32 ||
+            weights.adaln_proj_weight.ordinal != weights.ordinal ||
             weights.adaln_proj_weight.shape != expected_weight_shape ||
             weights.adaln_proj_weight.bytes < expected_weight_bytes ||
             weights.adaln_proj_weight.handle.is_null() ||
@@ -865,18 +868,21 @@ impl NativeCuda {
         let expected_positions_shape = vec![timesteps.len() as u64, 3];
         let expected_position_bytes = timesteps.len().checked_mul(3).and_then(|n| n.checked_mul(4))
             .ok_or_else(|| anyhow!("H3 position tensor byte count overflow"))?;
-        if positions.ordinal != ordinal || positions.shape != expected_positions_shape ||
+        if positions.element_type != DeviceElementType::I32 ||
+            positions.ordinal != ordinal || positions.shape != expected_positions_shape ||
             positions.bytes < expected_position_bytes {
             return Err(anyhow!("H3 positions must be an int32 [tokens, 3] buffer on GPU {ordinal}"));
         }
-        if table.shape.len() != 2 || !(2..=4097).contains(&table.shape[0]) ||
+        if table.element_type != DeviceElementType::F32 ||
+            table.shape.len() != 2 || !(2..=4097).contains(&table.shape[0]) ||
             !(1..=64).contains(&table.shape[1]) ||
             table.bytes < (table.shape[0] as usize).saturating_mul(table.shape[1] as usize).saturating_mul(4) {
             return Err(anyhow!("pruned H3 AdaLN table must be FP32 [grid=2..4097, rank=1..64]"));
         }
         let expected_hidden_shape = vec![timesteps.len() as u64, hidden_size as u64];
         for (label, tensor) in [("hidden_a", hidden_a), ("hidden_b", hidden_b)] {
-            if tensor.ordinal != ordinal || tensor.shape != expected_hidden_shape ||
+            if tensor.element_type != DeviceElementType::Bf16 ||
+                tensor.ordinal != ordinal || tensor.shape != expected_hidden_shape ||
                 tensor.bytes < timesteps.len().saturating_mul(hidden_size).saturating_mul(2) {
                 return Err(anyhow!("{label} must be a BF16 [tokens, hidden] buffer on GPU {ordinal}"));
             }
@@ -949,19 +955,20 @@ impl NativeCuda {
         let position_bytes = tokens.checked_mul(3).and_then(|n| n.checked_mul(4))
             .ok_or_else(|| anyhow!("H3 position byte count overflow"))?;
         let dynamic = [
-            ("hidden", hidden, hidden_bytes),
-            ("shift_msa", shift_msa, modulation_bytes),
-            ("scale_msa", scale_msa, modulation_bytes),
-            ("gate_msa", gate_msa, hidden_bytes),
-            ("shift_mlp", shift_mlp, modulation_bytes),
-            ("scale_mlp", scale_mlp, modulation_bytes),
-            ("gate_mlp", gate_mlp, hidden_bytes),
-            ("positions", positions, position_bytes),
-            ("output", output, hidden_bytes),
+            ("hidden", hidden, hidden_bytes, DeviceElementType::Bf16),
+            ("shift_msa", shift_msa, modulation_bytes, DeviceElementType::F32),
+            ("scale_msa", scale_msa, modulation_bytes, DeviceElementType::F32),
+            ("gate_msa", gate_msa, hidden_bytes, DeviceElementType::Bf16),
+            ("shift_mlp", shift_mlp, modulation_bytes, DeviceElementType::F32),
+            ("scale_mlp", scale_mlp, modulation_bytes, DeviceElementType::F32),
+            ("gate_mlp", gate_mlp, hidden_bytes, DeviceElementType::Bf16),
+            ("positions", positions, position_bytes, DeviceElementType::I32),
+            ("output", output, hidden_bytes, DeviceElementType::Bf16),
         ];
-        for (label, tensor, required_bytes) in dynamic {
-            if tensor.ordinal != weights.ordinal || tensor.bytes < required_bytes {
-                return Err(anyhow!("H3 {label} tensor is on the wrong GPU or has insufficient capacity"));
+        for (label, tensor, required_bytes, expected_type) in dynamic {
+            if tensor.ordinal != weights.ordinal || tensor.bytes < required_bytes ||
+                tensor.element_type != expected_type || tensor.handle.is_null() {
+                return Err(anyhow!("H3 {label} tensor has an invalid device, dtype, or capacity"));
             }
         }
         let hidden_shape = vec![tokens as u64, weights.hidden_size as u64];
@@ -1017,7 +1024,9 @@ impl NativeCuda {
             let expected_bytes = expected_shape.iter().try_fold(2usize, |bytes, dimension| {
                 bytes.checked_mul(usize::try_from(*dimension).ok()?)
             }).ok_or_else(|| anyhow!("H3 {label} expected byte count overflow"))?;
-            if tensor.ordinal != weights.ordinal || tensor.shape != expected_shape || tensor.bytes < expected_bytes || tensor.handle.is_null() {
+            if tensor.element_type != DeviceElementType::Bf16 ||
+                tensor.ordinal != weights.ordinal || tensor.shape != expected_shape ||
+                tensor.bytes < expected_bytes || tensor.handle.is_null() {
                 return Err(anyhow!("H3 {label} weight has an invalid device, shape, or capacity"));
             }
         }
