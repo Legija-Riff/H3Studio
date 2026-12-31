@@ -86,39 +86,6 @@ impl WanGpModelDefinition {
     }
 }
 
-/// Install the exact public H3 component configs into a private cache beside
-/// the WanGP checkpoint directory. WanGP's model registry defines the task and
-/// loading options; the official MiniMax-H3 repository supplies the component
-/// architecture/latent-stat JSON consumed by the config validators.
-pub fn ensure_official_configs(cache_root: &Path, architecture: Architecture) -> Result<()> {
-    use std::time::Duration;
-
-    let task = architecture.label();
-    let files = [
-        (format!("{task}/transformer/config.json"),
-         format!("https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/{task}/transformer/config.json")),
-        (format!("{task}/vae/config.json"),
-         "https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/vae/config.json".to_owned()),
-        (format!("{task}/audio_vae/config.json"),
-         "https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/audio_vae/config.json".to_owned()),
-    ];
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(45)).build();
-    for (relative, url) in files {
-        let destination = cache_root.join(&relative);
-        if destination.is_file() { continue; }
-        let response = agent.get(&url).call()
-            .map_err(|error| anyhow!("downloading official H3 config {url}: {error}"))?;
-        let body = response.into_string()
-            .map_err(|error| anyhow!("reading official H3 config response {url}: {error}"))?;
-        let parent = destination.parent().ok_or_else(|| anyhow!("invalid config cache path {}", destination.display()))?;
-        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-        let temporary = destination.with_extension("json.download");
-        std::fs::write(&temporary, body).with_context(|| format!("writing {}", temporary.display()))?;
-        std::fs::rename(&temporary, &destination).with_context(|| format!("installing {}", destination.display()))?;
-    }
-    Ok(())
-}
-
 /// Validated subset of the official MiniMax-H3 transformer/config.json contract.
 /// Unknown JSON keys are ignored, but every field consumed by the native runtime
 /// is required and range-checked before it can configure a CUDA stack.
