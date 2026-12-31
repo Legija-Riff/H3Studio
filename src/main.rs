@@ -487,67 +487,76 @@ impl eframe::App for H3Studio {
                 });
                 ui.separator();
 
-                ui.horizontal(|ui| {
-                    ui.label("Pipeline");
-                    egui::ComboBox::from_id_salt("architecture")
-                        .selected_text(self.architecture.label())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.architecture, Architecture::Fl2va, "FL2VA");
-                            ui.selectable_value(&mut self.architecture, Architecture::Ref2va, "Ref2VA");
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.heading("MODEL");
+                    ui.add_space(4.0);
+                    egui::Grid::new("model_selection_grid").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.strong("Pipeline");
+                            egui::ComboBox::from_id_salt("architecture")
+                                .selected_text(self.architecture.label())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.architecture, Architecture::Fl2va, "FL2VA");
+                                    ui.selectable_value(&mut self.architecture, Architecture::Ref2va, "Ref2VA");
+                                });
                         });
-
+                        ui.vertical(|ui| {
+                            ui.strong("Model directory");
+                            if ui.button("Browse model directory…").clicked() {
+                                if let Some(root) = rfd::FileDialog::new().pick_folder() {
+                                    let found = checkpoint::discover_model_components(&root);
+                                    self.visual_vae_path = found.visual_vae.clone();
+                                    self.audio_vae_path = found.audio_vae.clone();
+                                    self.text_encoder_path = found.text_encoder.clone();
+                                    self.vdn_module_path = found.vdn_module.clone();
+                                    self.transformer_candidates = found.transformer_candidates.clone();
+                                    self.component_report = found.report;
+                                    let preferred = self.transformer_candidates.iter().find(|path| {
+                                        let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+                                        match self.architecture { Architecture::Fl2va => name.contains("fl2va"), Architecture::Ref2va => name.contains("ref2va") }
+                                    }).cloned();
+                                    if let Some(transformer) = preferred.or(found.transformer) { self.open_checkpoint(transformer); }
+                                    self.load_components();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    if !self.transformer_candidates.is_empty() {
+                        ui.add_space(4.0);
+                        ui.strong("Transformer variant");
+                        let current = self.checkpoint.clone();
+                        egui::ComboBox::from_id_salt("transformer_candidate")
+                            .width(ui.available_width())
+                            .selected_text(current.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_else(|| "Choose transformer checkpoint".to_owned()))
+                            .show_ui(ui, |ui| {
+                                let candidates = self.transformer_candidates.clone();
+                                let mut selected_candidate = None;
+                                for candidate in &candidates {
+                                    let label = candidate.file_name().unwrap_or_default().to_string_lossy();
+                                    if ui.selectable_label(current.as_ref() == Some(candidate), label.as_ref()).clicked() {
+                                        selected_candidate = Some(candidate.clone());
+                                    }
+                                }
+                                if let Some(candidate) = selected_candidate { self.open_checkpoint(candidate); }
+                            });
+                    } else {
+                        ui.add_space(4.0);
+                        if ui.button("Open transformer checkpoint…").clicked() {
+                            if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
+                                self.open_checkpoint(path);
+                            }
+                        }
+                    }
                 });
                 if self.model_root.is_some() && self.model_config_architecture != Some(self.architecture) {
                     let selected = self.transformer_candidates.iter().find(|path| {
                         let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-                        match self.architecture {
-                            Architecture::Fl2va => name.contains("fl2va"),
-                            Architecture::Ref2va => name.contains("ref2va"),
-                        }
+                        match self.architecture { Architecture::Fl2va => name.contains("fl2va"), Architecture::Ref2va => name.contains("ref2va") }
                     }).cloned().or_else(|| self.checkpoint.clone());
                     if let Some(path) = selected { self.open_checkpoint(path); }
                 }
-
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Select model directory").clicked() {
-                        if let Some(root) = rfd::FileDialog::new().pick_folder() {
-                            let found = checkpoint::discover_model_components(&root);
-                            self.visual_vae_path = found.visual_vae.clone();
-                            self.audio_vae_path = found.audio_vae.clone();
-                            self.text_encoder_path = found.text_encoder.clone();
-                            self.vdn_module_path = found.vdn_module.clone();
-                            self.transformer_candidates = found.transformer_candidates.clone();
-                            self.component_report = found.report;
-                            let preferred = self.transformer_candidates.iter().find(|path| { let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase(); match self.architecture { Architecture::Fl2va => name.contains("fl2va"), Architecture::Ref2va => name.contains("ref2va") } }).cloned();
-                            if let Some(transformer) = preferred.or(found.transformer) { self.open_checkpoint(transformer); }
-                            self.load_components();
-                        }
-                    }
-                    if ui.button("Open transformer").clicked() {
-                        if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
-                            self.open_checkpoint(path);
-                        }
-                    }
-                });
-                if !self.transformer_candidates.is_empty() {
-                    let current = self.checkpoint.clone();
-                    egui::ComboBox::from_id_salt("transformer_candidate")
-                        .selected_text(current.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_else(|| "Choose transformer checkpoint".to_owned()))
-                        .show_ui(ui, |ui| {
-                            let candidates = self.transformer_candidates.clone();
-                            let mut selected_candidate = None;
-                            for candidate in &candidates {
-                                let label = candidate.file_name().unwrap_or_default().to_string_lossy();
-                                if ui.selectable_label(current.as_ref() == Some(candidate), label.as_ref()).clicked() {
-                                    selected_candidate = Some(candidate.clone());
-                                }
-                            }
-                            if let Some(candidate) = selected_candidate {
-                                self.open_checkpoint(candidate);
-                            }
-                        });
-                }
                 egui::Grid::new("model_component_grid")
                     .num_columns(2)
                     .spacing([18.0, 8.0])
@@ -668,21 +677,48 @@ impl eframe::App for H3Studio {
         
                     });
                 });
-                ui.horizontal(|ui| {
-                    if ui.button("Add reference images…").clicked() {
-                        self.reference_images.extend(rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_files().unwrap_or_default());
-                        self.reference_images.sort();
-                        self.reference_images.dedup();
+                ui.add_space(10.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("03  ·  Reference images");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Clear all").clicked() { self.reference_images.clear(); }
+                            if ui.button("Add images…").clicked() {
+                                self.reference_images.extend(rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_files().unwrap_or_default());
+                                self.reference_images.sort();
+                                self.reference_images.dedup();
+                            }
+                        });
+                    });
+                    if self.reference_images.is_empty() {
+                        ui.label("No reference images selected.");
+                    } else {
+                        let mut remove = Vec::new();
+                        egui::Grid::new("reference_image_grid").num_columns(3).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                            for (index, path) in self.reference_images.iter().enumerate() {
+                                ui.vertical(|ui| {
+                                    ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                                    ui.small(path.parent().map(|p| p.display().to_string()).unwrap_or_default());
+                                    if ui.small_button("Remove").clicked() { remove.push(index); }
+                                });
+                                if (index + 1) % 3 == 0 { ui.end_row(); }
+                            }
+                        });
+                        for index in remove.into_iter().rev() { self.reference_images.remove(index); }
                     }
-                    if ui.button("Clear references").clicked() { self.reference_images.clear(); }
                 });
-                for path in &self.reference_images { ui.label(path.display().to_string()); }
-                ui.horizontal(|ui| {
-                    if ui.button("Load components").clicked() { self.load_components(); }
-                    if ui.button("Prepare inference (dry run)").clicked() { self.prepare_inference_dry_run(); }
-                    ui.add_enabled(false, egui::Button::new("Generate video — not implemented"));
+                ui.add_space(10.0);
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.heading("04  ·  Run preparation");
+                    ui.add_space(5.0);
+                    ui.columns(3, |columns| {
+                        if columns[0].button("Load components").clicked() { self.load_components(); }
+                        if columns[1].button("Prepare inference").clicked() { self.prepare_inference_dry_run(); }
+                        columns[2].add_enabled(false, egui::Button::new("Generate video"));
+                    });
+                    ui.add_space(5.0);
+                    ui.add(egui::TextEdit::multiline(&mut self.preparation_report).desired_rows(6).desired_width(ui.available_width()).interactive(true));
                 });
-                ui.add(egui::TextEdit::multiline(&mut self.preparation_report).desired_rows(7).desired_width(ui.available_width()).interactive(true));
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.heading("CUDA");
