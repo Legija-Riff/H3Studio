@@ -327,6 +327,14 @@ mod shard_set_tests {
     use super::*;
     use serde_json::json;
 
+    fn write_safetensors(path: &Path, header: Value, payload: &[u8]) {
+        let bytes = serde_json::to_vec(&header).unwrap();
+        let mut file = File::create(path).unwrap();
+        file.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.write_all(payload).unwrap();
+    }
+
     #[test]
     fn maps_multiple_shards_without_merging_payloads() {
         let directory = std::env::temp_dir().join(format!("h3studio_shard_set_{}", std::process::id()));
