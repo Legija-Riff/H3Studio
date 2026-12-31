@@ -44,6 +44,17 @@ __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloa
     }
 }
 
+__global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* output, size_t elements, int columns) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= elements) return;
+    const size_t row = index / columns;
+    const int column = static_cast<int>(index % columns);
+    const float value = __bfloat162float(input[row * static_cast<size_t>(columns) * 2 + column]);
+    const float gate = __bfloat162float(input[row * static_cast<size_t>(columns) * 2 + columns + column]);
+    const float silu = gate / (1.0f + expf(-gate));
+    output[index] = __float2bfloat16_rn(value * silu);
+}
+
 int fail_cuda(cudaError_t status, const char* operation) {
     if (status == cudaSuccess) return 0;
     last_error = std::string(operation) + ": " + cudaGetErrorString(status);
@@ -267,6 +278,26 @@ uint32_t h3_cuda_abi_version(void) {
 }
 
 }
+int h3_cuda_swiglu_bf16(void* opaque_input, void* opaque_output, int rows, int columns) {
+    auto* input = static_cast<DeviceBuffer*>(opaque_input);
+    auto* output = static_cast<DeviceBuffer*>(opaque_output);
+    if (!input || !output || rows <= 0 || columns <= 0) { last_error = "invalid BF16 SwiGLU arguments"; return -1; }
+    const size_t elements = static_cast<size_t>(rows) * static_cast<size_t>(columns);
+    const size_t input_bytes = elements * 2 * sizeof(uint16_t);
+    const size_t output_bytes = elements * sizeof(uint16_t);
+    if (input->ordinal != output->ordinal || input->bytes < input_bytes || output->bytes < output_bytes) {
+        last_error = "BF16 SwiGLU buffers have mismatched devices or insufficient capacity"; return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(input->ordinal), "cudaSetDevice")) return error;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((elements + threads - 1) / threads);
+    swiglu_bf16_kernel<<<blocks, threads>>>(static_cast<const __nv_bfloat16*>(input->data), static_cast<__nv_bfloat16*>(output->data), elements, columns);
+    if (const int error = fail_cuda(cudaGetLastError(), "SwiGLU kernel launch")) return error;
+    if (const int error = fail_cuda(cudaDeviceSynchronize(), "SwiGLU kernel synchronize")) return error;
+    last_error.clear();
+    return 0;
+}
+
 int h3_cuda_rmsnorm_bf16(void* opaque_input, void* opaque_weight, void* opaque_output, int rows, int columns, float epsilon) {
     auto* input = static_cast<DeviceBuffer*>(opaque_input);
     auto* weight = static_cast<DeviceBuffer*>(opaque_weight);
