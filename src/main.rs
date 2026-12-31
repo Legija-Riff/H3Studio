@@ -197,6 +197,11 @@ impl eframe::App for H3Studio {
                         ui.selectable_value(&mut self.architecture, Architecture::Ref2va, "Ref2VA");
                     });
             });
+            if self.model_root.is_some() && self.model_config_architecture != Some(self.architecture) {
+                if let Some(root) = self.model_root.clone() {
+                    self.open_checkpoint(root);
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label("Model:");
                 egui::ComboBox::from_id_salt("variant")
@@ -228,6 +233,10 @@ impl eframe::App for H3Studio {
                 ui.label(format!("Mapped tensors available on demand: {}", mapped.tensor_count()));
             }
             ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report).desired_rows(5).interactive(false));
+            ui.add(egui::TextEdit::multiline(&mut self.model_config_report).desired_rows(4).interactive(false));
+            if self.model_configs.is_some() {
+                ui.label("Official transformer, visual VAE and audio VAE configs are loaded and validated.");
+            }
             if let Some(mapped) = &self.mapped_checkpoint {
                 ui.separator();
                 ui.heading("Checkpoint tensor transfer");
