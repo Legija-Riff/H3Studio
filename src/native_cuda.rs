@@ -123,6 +123,56 @@ pub struct TransformerBlockWeights {
     pub total_bytes: usize,
 }
 
+fn split_original_qkv_projection(
+    source: &[u8],
+    hidden_size: usize,
+    heads: usize,
+    projection: usize,
+    layout: OriginalQkvLayout,
+) -> Result<Vec<u8>> {
+    if projection >= 3 || hidden_size == 0 || heads == 0 {
+        return Err(anyhow!("invalid fused QKV split dimensions"));
+    }
+    let row_bytes = hidden_size.checked_mul(2).ok_or_else(|| anyhow!("QKV row byte count overflow"))?;
+    let inner = heads.checked_mul(128).ok_or_else(|| anyhow!("QKV inner dimension overflow"))?;
+    let expected_source = inner.checked_mul(3).and_then(|n| n.checked_mul(row_bytes))
+        .ok_or_else(|| anyhow!("fused QKV byte count overflow"))?;
+    if source.len() != expected_source {
+        return Err(anyhow!("fused QKV payload has {} bytes; expected {expected_source}", source.len()));
+    }
+    let projection_bytes = inner.checked_mul(row_bytes)
+        .ok_or_else(|| anyhow!("QKV projection byte count overflow"))?;
+    let mut converted = vec![0u8; projection_bytes];
+    for head in 0..heads {
+        for row in 0..128 {
+            let source_row = match layout {
+                OriginalQkvLayout::InterleavedPerHead => head * 3 * 128 + projection * 128 + row,
+                OriginalQkvLayout::Stacked => projection * inner + head * 128 + row,
+            };
+            let destination_row = head * 128 + row;
+            let source_start = source_row * row_bytes;
+            let destination_start = destination_row * row_bytes;
+            converted[destination_start..destination_start + row_bytes]
+                .copy_from_slice(&source[source_start..source_start + row_bytes]);
+        }
+    }
+    Ok(converted)
+}
+
+fn reorder_original_swiglu_projection(source: &[u8], ffn_size: usize, hidden_size: usize) -> Result<Vec<u8>> {
+    let half_bytes = ffn_size.checked_mul(hidden_size).and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
+    let expected = half_bytes.checked_mul(2).ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
+    if source.len() != expected {
+        return Err(anyhow!("fused FFN projection has {} bytes; expected {expected}", source.len()));
+    }
+    let mut converted = vec![0u8; expected];
+    // Source is [gate; value], while the native SwiGLU kernel reads [value; gate].
+    converted[..half_bytes].copy_from_slice(&source[half_bytes..]);
+    converted[half_bytes..].copy_from_slice(&source[..half_bytes]);
+    Ok(converted)
+}
+
 pub struct NativeCuda {
     _library: Arc<Library>,
     self_test: SelfTest,
@@ -328,24 +378,9 @@ impl NativeCuda {
         let norm2_weight = self.upload_bf16_tensor(checkpoint, &names[5].1, ordinal)?;
 
         let qkv_bytes = checkpoint.tensor_bytes(&names[1].1)?;
-        let row_bytes = hidden_size.checked_mul(2).ok_or_else(|| anyhow!("QKV row byte count overflow"))?;
-        let projection_bytes = inner.checked_mul(row_bytes).ok_or_else(|| anyhow!("QKV projection byte count overflow"))?;
         let mut projections = Vec::with_capacity(3);
         for projection in 0..3 {
-            let mut converted = vec![0u8; projection_bytes];
-            for head in 0..heads {
-                for row in 0..128 {
-                    let source_row = match qkv_layout {
-                        OriginalQkvLayout::InterleavedPerHead => head * 3 * 128 + projection * 128 + row,
-                        OriginalQkvLayout::Stacked => projection * inner + head * 128 + row,
-                    };
-                    let destination_row = head * 128 + row;
-                    let source_start = source_row * row_bytes;
-                    let destination_start = destination_row * row_bytes;
-                    converted[destination_start..destination_start + row_bytes]
-                        .copy_from_slice(&qkv_bytes[source_start..source_start + row_bytes]);
-                }
-            }
+            let converted = split_original_qkv_projection(qkv_bytes, hidden_size, heads, projection, qkv_layout)?;
             projections.push(self.upload_bf16_payload(
                 &converted,
                 vec![inner as u64, hidden_size as u64],
@@ -358,11 +393,7 @@ impl NativeCuda {
         let v_weight = projections.remove(0);
 
         let ffn_source = checkpoint.tensor_bytes(&names[6].1)?;
-        let half_bytes = ffn_size.checked_mul(hidden_size).and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
-        let mut ffn_converted = vec![0u8; half_bytes * 2];
-        ffn_converted[..half_bytes].copy_from_slice(&ffn_source[half_bytes..]);
-        ffn_converted[half_bytes..].copy_from_slice(&ffn_source[..half_bytes]);
+        let ffn_converted = reorder_original_swiglu_projection(ffn_source, ffn_size, hidden_size)?;
         let ffn_in_weight = self.upload_bf16_payload(
             &ffn_converted,
             vec![(2 * ffn_size) as u64, hidden_size as u64],
@@ -891,5 +922,67 @@ unsafe fn read_error(last_error: LastError) -> String {
         "no native diagnostic available".to_owned()
     } else {
         CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    }
+}
+
+
+#[cfg(test)]
+mod checkpoint_layout_tests {
+    use super::*;
+
+    fn row_markers(rows: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(rows * 2);
+        for row in 0..rows {
+            bytes.extend_from_slice(&(row as u16).to_le_bytes());
+        }
+        bytes
+    }
+
+    fn marker(bytes: &[u8], row: usize) -> u16 {
+        u16::from_le_bytes([bytes[row * 2], bytes[row * 2 + 1]])
+    }
+
+    #[test]
+    fn splits_per_head_interleaved_qkv_rows() {
+        let source = row_markers(2 * 3 * 128);
+        let q = split_original_qkv_projection(&source, 1, 2, 0, OriginalQkvLayout::InterleavedPerHead).unwrap();
+        let k = split_original_qkv_projection(&source, 1, 2, 1, OriginalQkvLayout::InterleavedPerHead).unwrap();
+        let v = split_original_qkv_projection(&source, 1, 2, 2, OriginalQkvLayout::InterleavedPerHead).unwrap();
+        assert_eq!(marker(&q, 0), 0);
+        assert_eq!(marker(&q, 128), 384);
+        assert_eq!(marker(&k, 0), 128);
+        assert_eq!(marker(&k, 128), 512);
+        assert_eq!(marker(&v, 0), 256);
+        assert_eq!(marker(&v, 128), 640);
+    }
+
+    #[test]
+    fn splits_stacked_qkv_rows() {
+        let source = row_markers(2 * 3 * 128);
+        let q = split_original_qkv_projection(&source, 1, 2, 0, OriginalQkvLayout::Stacked).unwrap();
+        let k = split_original_qkv_projection(&source, 1, 2, 1, OriginalQkvLayout::Stacked).unwrap();
+        let v = split_original_qkv_projection(&source, 1, 2, 2, OriginalQkvLayout::Stacked).unwrap();
+        assert_eq!(marker(&q, 0), 0);
+        assert_eq!(marker(&q, 128), 128);
+        assert_eq!(marker(&k, 0), 256);
+        assert_eq!(marker(&k, 128), 384);
+        assert_eq!(marker(&v, 0), 512);
+        assert_eq!(marker(&v, 128), 640);
+    }
+
+    #[test]
+    fn reorders_original_gate_value_rows_for_swiglu() {
+        let source = row_markers(4);
+        let converted = reorder_original_swiglu_projection(&source, 2, 1).unwrap();
+        assert_eq!(marker(&converted, 0), 2);
+        assert_eq!(marker(&converted, 1), 3);
+        assert_eq!(marker(&converted, 2), 0);
+        assert_eq!(marker(&converted, 3), 1);
+    }
+
+    #[test]
+    fn rejects_invalid_fused_projection_payload_sizes() {
+        assert!(split_original_qkv_projection(&[0; 4], 1, 1, 0, OriginalQkvLayout::InterleavedPerHead).is_err());
+        assert!(reorder_original_swiglu_projection(&[0; 2], 2, 1).is_err());
     }
 }
