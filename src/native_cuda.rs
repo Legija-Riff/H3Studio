@@ -81,6 +81,7 @@ impl Drop for DeviceTensor {
 
 /// Explicit checkpoint key mapping for one H3 transformer layer.
 /// Names are supplied by the model-specific indexer; no checkpoint naming scheme is guessed.
+/// `ffn_in_weight` must already be converted to Diffusers SwiGLU `[value; gate]` row order.
 #[derive(Clone, Debug)]
 pub struct TransformerBlockTensorNames {
     pub norm1_weight: String,
@@ -292,7 +293,7 @@ impl NativeCuda {
             if info.dtype != "BF16" {
                 return Err(anyhow!("{role} tensor '{name}' must be BF16, found {}", info.dtype));
             }
-            if info.shape != *expected_shape {
+            if info.shape.as_slice() != expected_shape.as_slice() {
                 return Err(anyhow!("{role} tensor '{name}' has shape {:?}; expected {:?}", info.shape, expected_shape));
             }
             let bytes = usize::try_from(info.end - info.start)
