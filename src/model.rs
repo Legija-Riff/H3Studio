@@ -18,10 +18,10 @@ impl Architecture {
         }
     }
 
-    pub fn transformer_config_relative_path(self) -> &'static str {
+    pub fn transformer_config_candidates(self) -> &'static [&'static str] {
         match self {
-            Self::Fl2va => "transformer/config.json",
-            Self::Ref2va => "transformer_ref/config.json",
+            Self::Fl2va => &["FL2VA/transformer/config.json", "transformer/config.json"],
+            Self::Ref2va => &["Ref2VA/transformer/config.json", "transformer_ref/config.json", "Ref2VA/transformer_ref/config.json"],
         }
     }
 }
@@ -119,7 +119,13 @@ impl H3TransformerConfig {
     }
 
     pub fn load_for_architecture(model_root: &Path, architecture: Architecture) -> Result<Self> {
-        Self::load(&model_root.join(architecture.transformer_config_relative_path()))
+        let path = architecture.transformer_config_candidates().iter()
+            .map(|relative| model_root.join(relative))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| anyhow!("no {} transformer config found under {} (checked: {})",
+                architecture.label(), model_root.display(),
+                architecture.transformer_config_candidates().join(", ")))?;
+        Self::load(&path)
     }
 
     pub fn validate_supported(&self) -> Result<()> {
@@ -315,7 +321,10 @@ impl H3VisualVaeConfig {
     }
 
     pub fn load(model_root: &Path) -> Result<Self> {
-        let path = model_root.join("vae/config.json");
+        let path = ["visual_vae/config.json", "vae/config.json"].iter()
+            .map(|relative| model_root.join(relative))
+            .find(|candidate| candidate.is_file())
+            .ok_or_else(|| anyhow!("visual VAE config not found under {} (expected visual_vae/config.json or vae/config.json)", model_root.display()))?;
         let source = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
         Self::from_json(&source).with_context(|| format!("validating {}", path.display()))
     }
@@ -535,8 +544,8 @@ mod tests {
 
     #[test]
     fn architecture_config_paths_are_task_specific() {
-        assert_eq!(Architecture::Fl2va.transformer_config_relative_path(), "transformer/config.json");
-        assert_eq!(Architecture::Ref2va.transformer_config_relative_path(), "transformer_ref/config.json");
+        assert_eq!(Architecture::Fl2va.transformer_config_candidates(), &["FL2VA/transformer/config.json", "transformer/config.json"]);
+        assert_eq!(Architecture::Ref2va.transformer_config_candidates(), &["Ref2VA/transformer/config.json", "transformer_ref/config.json", "Ref2VA/transformer_ref/config.json"]);
     }
 
     #[test]
