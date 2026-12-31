@@ -16,6 +16,7 @@ struct H3Studio {
     native_cuda: Option<native_cuda::NativeCuda>,
     cuda_report: String,
     cuda_test_report: String,
+    tensor_test_report: String,
 }
 
 impl Default for H3Studio {
@@ -35,6 +36,7 @@ impl Default for H3Studio {
             native_cuda,
             cuda_report,
             cuda_test_report: "cuBLAS self-test has not been run.".to_owned(),
+            tensor_test_report: "Tensor upload/GEMM/download test has not been run.".to_owned(),
         }
     }
 }
@@ -91,6 +93,13 @@ impl eframe::App for H3Studio {
                     .unwrap_or_else(|error| format!("FAIL — {error:#}"));
             }
             ui.add(egui::TextEdit::singleline(&mut self.cuda_test_report).interactive(false));
+            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run CUDA tensor upload / GEMM / download test")).clicked() {
+                self.tensor_test_report = self.native_cuda.as_ref()
+                    .expect("button is enabled only when native CUDA is loaded")
+                    .tensor_test()
+                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.tensor_test_report).interactive(false));
             ui.separator();
             ui.colored_label(egui::Color32::YELLOW,
                 "CUDA runtime integration is in progress. This test validates GPU execution and cuBLAS only; H3 model inference and video generation are not implemented yet.");
@@ -100,7 +109,7 @@ impl eframe::App for H3Studio {
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 640.0]).with_min_inner_size([600.0, 480.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([800.0, 720.0]).with_min_inner_size([600.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native("H3 Studio", options, Box::new(|_cc| Ok(Box::<H3Studio>::default())))
