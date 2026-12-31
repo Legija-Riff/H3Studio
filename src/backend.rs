@@ -21,6 +21,11 @@ pub struct GenerationConfig {
     pub duration_seconds: f32,
     pub fps: u32,
     pub output_dir: Option<PathBuf>,
+    pub image_start: Option<PathBuf>,
+    pub image_end: Option<PathBuf>,
+    pub image_refs: Vec<PathBuf>,
+    pub video_source: Option<PathBuf>,
+    pub audio_guide: Option<PathBuf>,
 }
 
 pub fn start_generation(config: GenerationConfig, tx: Sender<String>) -> Result<()> {
@@ -36,12 +41,27 @@ pub fn start_generation(config: GenerationConfig, tx: Sender<String>) -> Result<
     if !config.duration_seconds.is_finite() || config.duration_seconds <= 0.0 {
         anyhow::bail!("Duration must be a positive number of seconds");
     }
-    let settings = json!({
+    let mut settings = json!({
         "model_type": config.model_type,
         "prompt": config.prompt,
         "video_length": format!("{}s", config.duration_seconds),
         "force_fps": config.fps,
     });
+    if let Some(path) = config.image_start.as_ref() {
+        settings["image_start"] = json!(path.to_string_lossy().to_string());
+    }
+    if let Some(path) = config.image_end.as_ref() {
+        settings["image_end"] = json!(path.to_string_lossy().to_string());
+    }
+    if !config.image_refs.is_empty() {
+        settings["image_refs"] = json!(config.image_refs.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>());
+    }
+    if let Some(path) = config.video_source.as_ref() {
+        settings["video_source"] = json!(path.to_string_lossy().to_string());
+    }
+    if let Some(path) = config.audio_guide.as_ref() {
+        settings["audio_guide"] = json!(path.to_string_lossy().to_string());
+    }
     let settings_bytes = serde_json::to_vec_pretty(&settings)?;
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let temp = std::env::temp_dir();
