@@ -61,6 +61,58 @@ impl H3Scheduler {
     pub fn step_index(&self) -> usize { self.step_index }
     pub fn is_complete(&self) -> bool { self.step_index >= self.sigmas.len() - 1 }
 
+    /// Applies one Euler update to selected packed token rows only. The mask has
+    /// one entry per token and the sample/velocity are row-major [tokens, hidden].
+    /// Fixed conditioning rows are copied through unchanged. Callers use separate
+    /// scheduler instances and construct modality-specific masks for video/audio.
+    pub fn step_masked(
+        &mut self,
+        sample: &[f32],
+        velocity: &[f32],
+        update_mask: &[bool],
+        hidden_size: usize,
+    ) -> Result<Vec<f32>> {
+        if hidden_size == 0 || update_mask.is_empty() {
+            bail!("H3 masked scheduler requires nonzero hidden size and at least one token");
+        }
+        let expected = update_mask.len().checked_mul(hidden_size)
+            .ok_or_else(|| anyhow::anyhow!("H3 masked scheduler tensor size overflow"))?;
+        if sample.len() != expected || velocity.len() != expected {
+            bail!("H3 masked scheduler expects sample and velocity shaped [tokens, hidden]");
+        }
+        if !update_mask.iter().any(|selected| *selected) {
+            bail!("H3 masked scheduler has no selected generated rows");
+        }
+        if self.is_complete() {
+            bail!("H3 scheduler has no remaining steps");
+        }
+        if sample.iter().chain(velocity.iter()).any(|value| !value.is_finite()) {
+            bail!("H3 scheduler sample and velocity must contain only finite values");
+        }
+
+        let sigma = self.sigmas[self.step_index];
+        let sigma_next = self.sigmas[self.step_index + 1];
+        let ratio = sigma_next / sigma;
+        let keep = 1.0 - ratio;
+        let mut next = Vec::with_capacity(expected);
+        for (token, (sample_row, velocity_row)) in sample.chunks_exact(hidden_size)
+            .zip(velocity.chunks_exact(hidden_size)).enumerate() {
+            if update_mask[token] {
+                for (&x_t, &v) in sample_row.iter().zip(velocity_row) {
+                    let x0 = x_t + sigma * v;
+                    next.push(ratio * x_t + keep * x0);
+                }
+            } else {
+                next.extend_from_slice(sample_row);
+            }
+        }
+        if next.iter().any(|value| !value.is_finite()) {
+            bail!("H3 masked scheduler update produced a non-finite sample; step was not advanced");
+        }
+        self.step_index += 1;
+        Ok(next)
+    }
+
     /// Applies one H3 data-ward Euler update in FP32.
     /// x0 = xt + sigma * velocity; x_next = (sigma_next/sigma)*xt + (1-ratio)*x0.
     pub fn step(&mut self, sample: &[f32], velocity: &[f32]) -> Result<Vec<f32>> {
@@ -142,6 +194,27 @@ mod tests {
         assert_eq!(next, vec![5.0, 3.0]);
         assert!(scheduler.is_complete());
         assert!(scheduler.step(&[1.0], &[0.0]).is_err());
+    }
+
+    #[test]
+    fn masked_step_updates_generated_rows_and_preserves_conditions() {
+        let mut scheduler = H3Scheduler::new(3, 1.0).unwrap();
+        let next = scheduler.step_masked(
+            &[2.0, 4.0, 10.0, 20.0],
+            &[3.0, 5.0, 7.0, 9.0],
+            &[true, false],
+            2,
+        ).unwrap();
+        assert_eq!(next, vec![3.5, 6.5, 10.0, 20.0]);
+        assert_eq!(scheduler.step_index(), 1);
+    }
+
+    #[test]
+    fn masked_step_rejects_invalid_masks_without_advancing() {
+        let mut scheduler = H3Scheduler::new(3, 1.0).unwrap();
+        assert!(scheduler.step_masked(&[1.0, 2.0], &[1.0, 2.0], &[false], 2).is_err());
+        assert!(scheduler.step_masked(&[1.0, 2.0], &[1.0], &[true], 2).is_err());
+        assert_eq!(scheduler.step_index(), 0);
     }
 
     #[test]
