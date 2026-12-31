@@ -387,6 +387,8 @@ impl eframe::App for H3Studio {
                         match native_cuda::NativeCuda::load() {
                             Ok(runtime) => {
                                 self.cuda_report = runtime.report().to_owned();
+                                self.cuda_test_report = runtime.self_test()
+                                    .unwrap_or_else(|error| format!("cuBLAS self-test FAILED — {error:#}"));
                                 self.native_cuda = Some(runtime);
                                 self.gpu_memory_report = match self.native_cuda.as_ref().unwrap().memory_info(0) {
                                     Ok((free, total)) => format!("VRAM: {:.2} GiB free / {:.2} GiB total", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0),
