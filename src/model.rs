@@ -133,7 +133,7 @@ impl H3TransformerConfig {
             self.patch_size != [1, 2, 2] ||
             self.text_dim != 5120 || self.freq_dim != 256 ||
             self.time_embed_hidden_dim == 0 || self.time_embed_dim == 0 ||
-            self.rope_freq_dim != 16 {
+            self.rope_freq_dim != 16 || self.qk_norm_eps != self.norm_eps {
             return Err(anyhow!("transformer config is outside the currently supported MiniMax-H3 architecture"));
         }
         let attention_width = self.num_attention_heads.checked_mul(self.attention_head_dim)
