@@ -17,6 +17,10 @@ impl AppPaths {
     pub fn initialize() -> Result<Self> {
         let executable = std::env::current_exe().context("locating H3 Studio executable")?;
         let root = executable.parent().context("executable has no parent directory")?.to_path_buf();
+        Self::initialize_at(root)
+    }
+
+    fn initialize_at(root: PathBuf) -> Result<Self> {
         let conf = root.join("conf");
         let model_configs = conf.join("model-configs");
         let paths = Self {
@@ -37,8 +41,10 @@ impl AppPaths {
         let embedded = [
             ("FL2VA/transformer/config.json", include_str!("../assets/config/FL2VA/transformer/config.json")),
             ("Ref2VA/transformer/config.json", include_str!("../assets/config/Ref2VA/transformer/config.json")),
-            ("vae/config.json", include_str!("../assets/config/vae/config.json")),
-            ("audio_vae/config.json", include_str!("../assets/config/audio_vae/config.json")),
+            ("FL2VA/vae/config.json", include_str!("../assets/config/FL2VA/vae/config.json")),
+            ("FL2VA/audio_vae/config.json", include_str!("../assets/config/FL2VA/audio_vae/config.json")),
+            ("Ref2VA/vae/config.json", include_str!("../assets/config/Ref2VA/vae/config.json")),
+            ("Ref2VA/audio_vae/config.json", include_str!("../assets/config/Ref2VA/audio_vae/config.json")),
         ];
         for (relative, contents) in embedded {
             write_once(&model_configs.join(relative), contents)?;
@@ -56,7 +62,30 @@ fn write_once(path: &Path, contents: &str) -> Result<()> {
     std::fs::write(&temporary, contents).with_context(|| format!("writing {}", temporary.display()))?;
     match std::fs::rename(&temporary, path) {
         Ok(()) => Ok(()),
-        Err(error) if path.exists() => { let _ = std::fs::remove_file(&temporary); Ok(()) },
+        Err(_error) if path.exists() => { let _ = std::fs::remove_file(&temporary); Ok(()) },
         Err(error) => Err(error).with_context(|| format!("installing {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_start_materializes_portable_configuration_and_preserves_edits() {
+        let root = std::env::temp_dir().join(format!("h3studio_portable_config_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = AppPaths::initialize_at(root.clone()).unwrap();
+        for relative in [
+            "FL2VA/transformer/config.json", "FL2VA/vae/config.json", "FL2VA/audio_vae/config.json",
+            "Ref2VA/transformer/config.json", "Ref2VA/vae/config.json", "Ref2VA/audio_vae/config.json",
+        ] {
+            assert!(paths.model_configs.join(relative).is_file(), "missing {relative}");
+        }
+        let app_json = paths.conf.join("app.json");
+        std::fs::write(&app_json, "{\"user_setting\":true}").unwrap();
+        AppPaths::initialize_at(root.clone()).unwrap();
+        assert_eq!(std::fs::read_to_string(&app_json).unwrap(), "{\"user_setting\":true}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

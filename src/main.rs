@@ -245,8 +245,9 @@ impl H3Studio {
         match model::H3ModelConfigBundle::load(task_root, self.architecture) {
             Ok(configs) => {
                 self.model_config_report = format!(
-                    "H3 CONFIGS VALIDATED — {}\nTransformer: {} layers, hidden {}, {} heads × {}, FFN {}\nVisual VAE: {} latent channels, {} mean/std values\nAudio VAE: {} latent channels, {} mean/std values at {} Hz",
+                    "EMBEDDED H3 CONFIGS VALIDATED — {}\nConfiguration directory: {}\nTransformer: {} layers, hidden {}, {} heads × {}, FFN {}\nVisual VAE: {} latent channels, {} mean/std values\nAudio VAE: {} latent channels, {} mean/std values at {} Hz",
                     self.architecture.label(),
+                    repository_root.display(),
                     configs.transformer.num_layers,
                     configs.transformer.hidden_size,
                     configs.transformer.num_attention_heads,
@@ -457,9 +458,9 @@ impl eframe::App for H3Studio {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Discover WanGP model folder").clicked() {
+                    if ui.button("Select model directory").clicked() {
                         if let Some(root) = rfd::FileDialog::new().pick_folder() {
-                            let found = checkpoint::discover_wangp_components(&root);
+                            let found = checkpoint::discover_model_components(&root);
                             self.visual_vae_path = found.visual_vae.clone();
                             self.audio_vae_path = found.audio_vae.clone();
                             self.text_encoder_path = found.text_encoder.clone();

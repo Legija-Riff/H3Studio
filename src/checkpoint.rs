@@ -220,7 +220,7 @@ pub struct WanGpComponents {
     pub report: String,
 }
 
-pub fn discover_wangp_components(root: &std::path::Path) -> WanGpComponents {
+pub fn discover_model_components(root: &std::path::Path) -> WanGpComponents {
     use std::{collections::BTreeSet, fs, path::{Path, PathBuf}};
     fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
         if depth > 5 { return; }
@@ -296,7 +296,7 @@ pub fn discover_wangp_components(root: &std::path::Path) -> WanGpComponents {
     transformer_candidates.dedup();
     let transformer_count = transformer_candidates.len();
     let transformer = if transformer_count == 1 { transformer_candidates.first().cloned() } else { None };
-    let mut lines = vec![format!("WanGP model directory: {}", root.display())];
+    let mut lines = vec![format!("Model directory: {}", root.display())];
     lines.push(match transformer.as_ref() {
         Some(path) => format!("Transformer: {}", path.display()),
         None if transformer_candidates.is_empty() => "Transformer: NOT FOUND (no transformer anchor tensors detected)".to_owned(),
