@@ -579,6 +579,7 @@ impl NativeCuda {
                 let gate_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "gate_mlp")?;
                 let ffn_in = upload(zero_ffn_in.as_ptr().cast(), zero_ffn_in.len()*2, "ffn_in")?;
                 let ffn_out = upload(zero_ffn_out.as_ptr().cast(), zero_ffn_out.len()*2, "ffn_out")?;
+                drop(upload);
                 let output = (self.buffer_create)(0, output_host.len()*2);
                 if output.is_null() { return Err(anyhow!("H3 block output allocation failed: {}", read_error(self.last_error))); }
                 handles.push(output);
