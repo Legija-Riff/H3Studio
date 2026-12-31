@@ -635,7 +635,7 @@ impl NativeCuda {
         Ok(TransformerBlockWeights {
             norm1_weight, q_weight, k_weight, v_weight, q_norm_weight, k_norm_weight,
             out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
-            hidden_size, heads, ffn_size, total_bytes,
+            hidden_size, heads, ffn_size, total_bytes, ordinal,
         })
     }
 
