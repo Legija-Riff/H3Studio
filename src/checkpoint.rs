@@ -73,6 +73,7 @@ pub fn validate_pruned_h3_components(
         return Err(anyhow!("shared AdaLN table '{table_name}' must be F32 [grid>=2, rank=1..64], found {} {:?}", table.dtype, table.shape));
     }
     let rank = table.shape[1];
+    checked.push(table_name.to_owned());
     let adaln_width = 2 * hidden;
     checked.push(require(checkpoint, "final_layer.adaln_proj.linear.weight", "F32", &[adaln_width, rank])?);
     checked.push(require(checkpoint, "final_layer.adaln_proj.linear.bias", "F32", &[adaln_width])?);
