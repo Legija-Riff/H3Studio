@@ -63,6 +63,13 @@ struct TransformerBlockArgs {
     rope_theta: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceElementType {
+    Bf16,
+    F32,
+    I32,
+}
+
 pub struct DeviceTensor {
     _library: Arc<Library>,
     handle: *mut c_void,
@@ -70,6 +77,7 @@ pub struct DeviceTensor {
     pub bytes: usize,
     pub shape: Vec<u64>,
     pub ordinal: i32,
+    pub element_type: DeviceElementType,
 }
 
 impl Drop for DeviceTensor {
@@ -355,7 +363,7 @@ impl NativeCuda {
         Ok((free_bytes, total_bytes))
     }
 
-    fn upload_bf16_payload(&self, bytes: &[u8], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
+    fn upload_payload(&self, bytes: &[u8], shape: Vec<u64>, ordinal: i32, label: &str, element_type: DeviceElementType) -> Result<DeviceTensor> {
         if bytes.is_empty() { return Err(anyhow!("tensor {label} has an empty payload")); }
         let (free_bytes, total_bytes) = self.memory_info(ordinal)?;
         const RESERVED_BYTES: usize = 256 * 1024 * 1024;
@@ -380,6 +388,7 @@ impl NativeCuda {
             bytes: bytes.len(),
             shape,
             ordinal,
+            element_type,
         })
     }
 
@@ -394,11 +403,11 @@ impl NativeCuda {
         let bytes = unsafe {
             std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
         };
-        self.upload_bf16_payload(bytes, shape, ordinal, label)
+        self.upload_payload(bytes, shape, ordinal, label, DeviceElementType::Bf16)
     }
 
     fn upload_f32_payload(&self, bytes: &[u8], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
-        self.upload_bf16_payload(bytes, shape, ordinal, label)
+        self.upload_payload(bytes, shape, ordinal, label, DeviceElementType::F32)
     }
 
     pub fn upload_f32_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32) -> Result<DeviceTensor> {
@@ -433,13 +442,18 @@ impl NativeCuda {
         let bytes = unsafe {
             std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
         };
-        self.upload_bf16_payload(bytes, shape, ordinal, label)
+        self.upload_payload(bytes, shape, ordinal, label, DeviceElementType::I32)
     }
 
     /// Allocates an uninitialized device tensor for native inference output.
     pub fn allocate_device_tensor(&self, shape: Vec<u64>, element_bytes: usize, ordinal: i32, label: &str) -> Result<DeviceTensor> {
-        if shape.is_empty() || element_bytes == 0 {
-            return Err(anyhow!("invalid allocation shape or element size for {label}"));
+        let element_type = match element_bytes {
+            2 => DeviceElementType::Bf16,
+            4 => DeviceElementType::F32,
+            _ => return Err(anyhow!("unsupported device tensor element size {element_bytes} for {label}; expected BF16 (2) or FP32 (4)")),
+        };
+        if shape.is_empty() {
+            return Err(anyhow!("invalid allocation shape for {label}"));
         }
         let elements = shape.iter().try_fold(1usize, |count, &dimension| {
             count.checked_mul(usize::try_from(dimension).ok()?)
@@ -462,10 +476,14 @@ impl NativeCuda {
             bytes,
             shape,
             ordinal,
+            element_type,
         })
     }
 
     pub fn download_f32_tensor(&self, tensor: &DeviceTensor) -> Result<Vec<f32>> {
+        if tensor.element_type != DeviceElementType::F32 {
+            return Err(anyhow!("cannot download {:?} device tensor as FP32", tensor.element_type));
+        }
         if tensor.bytes % 4 != 0 { return Err(anyhow!("FP32 tensor byte size is not aligned")); }
         let mut values = vec![0.0f32; tensor.bytes / 4];
         let status = unsafe { (self.buffer_download)(tensor.handle, values.as_mut_ptr().cast(), tensor.bytes) };
@@ -539,6 +557,9 @@ impl NativeCuda {
     }
 
     pub fn download_bf16_tensor(&self, tensor: &DeviceTensor) -> Result<Vec<u16>> {
+        if tensor.element_type != DeviceElementType::Bf16 {
+            return Err(anyhow!("cannot download {:?} device tensor as BF16", tensor.element_type));
+        }
         if tensor.bytes % 2 != 0 { return Err(anyhow!("BF16 tensor byte size is not aligned")); }
         let mut values = vec![0u16; tensor.bytes / 2];
         let status = unsafe { (self.buffer_download)(tensor.handle, values.as_mut_ptr().cast(), tensor.bytes) };
@@ -551,7 +572,7 @@ impl NativeCuda {
         if info.dtype != "BF16" {
             return Err(anyhow!("tensor {name} has dtype {}; this upload path currently accepts BF16 tensors only", info.dtype));
         }
-        self.upload_bf16_payload(checkpoint.tensor_bytes(name)?, info.shape.clone(), ordinal, name)
+        self.upload_payload(checkpoint.tensor_bytes(name)?, info.shape.clone(), ordinal, name, DeviceElementType::Bf16)
     }
 
     /// Loads the checkpoint-wide pruned AdaLN timestep table to the selected GPU.
@@ -655,11 +676,12 @@ impl NativeCuda {
         let mut projections = Vec::with_capacity(3);
         for projection in 0..3 {
             let converted = split_original_qkv_projection(qkv_bytes, hidden_size, heads, projection, qkv_layout)?;
-            projections.push(self.upload_bf16_payload(
+            projections.push(self.upload_payload(
                 &converted,
                 vec![inner as u64, hidden_size as u64],
                 ordinal,
                 &format!("{}.attn.{}_proj.weight", prefix, ["q", "k", "v"][projection]),
+                DeviceElementType::Bf16,
             )?);
         }
         let q_weight = projections.remove(0);
@@ -668,11 +690,12 @@ impl NativeCuda {
 
         let ffn_source = checkpoint.tensor_bytes(&names[6].1)?;
         let ffn_converted = reorder_original_swiglu_projection(ffn_source, ffn_size, hidden_size)?;
-        let ffn_in_weight = self.upload_bf16_payload(
+        let ffn_in_weight = self.upload_payload(
             &ffn_converted,
             vec![(2 * ffn_size) as u64, hidden_size as u64],
             ordinal,
             &format!("{prefix}.mlp.fc1.weight (value/gate reordered)"),
+            DeviceElementType::Bf16,
         )?;
         let ffn_out_weight = self.upload_bf16_tensor(checkpoint, &names[7].1, ordinal)?;
         let adaln_proj_weight = self.upload_f32_tensor(checkpoint, &adaln_weight_name, ordinal)?;
