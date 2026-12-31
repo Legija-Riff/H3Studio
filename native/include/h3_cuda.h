@@ -29,6 +29,7 @@ typedef struct h3_cuda_device_info {
 /* Returns 0 on success; nonzero values are CUDA/cuBLAS status codes. */
 H3_CUDA_API int h3_cuda_get_device_count(int* count);
 H3_CUDA_API int h3_cuda_get_device_info(int ordinal, h3_cuda_device_info* info);
+H3_CUDA_API int h3_cuda_get_memory_info(int ordinal, size_t* free_bytes, size_t* total_bytes);
 
 /* Executes a real cuBLAS SGEMM on the selected GPU and validates the result. */
 H3_CUDA_API int h3_cuda_cublas_self_test(int ordinal, float* max_absolute_error);
