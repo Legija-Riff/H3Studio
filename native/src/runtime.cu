@@ -126,6 +126,14 @@ int h3_cuda_get_device_info(int ordinal, h3_cuda_device_info* info) {
     return 0;
 }
 
+int h3_cuda_get_memory_info(int ordinal, size_t* free_bytes, size_t* total_bytes) {
+    if (ordinal < 0 || !free_bytes || !total_bytes) { last_error = "invalid CUDA memory query arguments"; return -1; }
+    if (const int error = fail_cuda(cudaSetDevice(ordinal), "cudaSetDevice")) return error;
+    if (const int error = fail_cuda(cudaMemGetInfo(free_bytes, total_bytes), "cudaMemGetInfo")) return error;
+    last_error.clear();
+    return 0;
+}
+
 int h3_cuda_cublas_self_test(int ordinal, float* max_absolute_error) {
     if (!max_absolute_error || ordinal < 0) {
         last_error = "invalid self-test arguments";
