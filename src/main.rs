@@ -84,20 +84,94 @@ impl Default for H3Studio {
 }
 
 impl H3Studio {
-    fn open_checkpoint(&mut self, path: PathBuf) {
-        match safetensors::MappedSafetensorsSet::open(&path) {
+    fn is_h3_model_root(path: &std::path::Path) -> bool {
+        path.join("vae/config.json").is_file() && path.join("audio_vae/config.json").is_file()
+    }
+
+    fn resolve_checkpoint_selection(
+        selected: &std::path::Path,
+        architecture: Architecture,
+    ) -> (PathBuf, Option<PathBuf>) {
+        if selected.is_dir() {
+            let config = selected.join(architecture.transformer_config_relative_path());
+            if config.is_file() {
+                if let Some(component_dir) = config.parent() {
+                    return (component_dir.to_path_buf(), Some(selected.to_path_buf()));
+                }
+            }
+            if selected.join("config.json").is_file() {
+                if let Some(root) = selected.parent() {
+                    if Self::is_h3_model_root(root) {
+                        return (selected.to_path_buf(), Some(root.to_path_buf()));
+                    }
+                }
+            }
+        } else if selected.is_file() {
+            if let Some(component_dir) = selected.parent() {
+                if component_dir.join("config.json").is_file() {
+                    if let Some(root) = component_dir.parent() {
+                        if Self::is_h3_model_root(root) {
+                            return (selected.to_path_buf(), Some(root.to_path_buf()));
+                        }
+                    }
+                }
+            }
+        }
+        (selected.to_path_buf(), None)
+    }
+
+    fn reload_model_configs(&mut self) {
+        let Some(root) = self.model_root.as_ref() else {
+            self.model_configs = None;
+            self.model_config_architecture = None;
+            self.model_config_report = "No official H3 model root detected; transformer/VAE configs were not loaded.".to_owned();
+            return;
+        };
+        match model::H3ModelConfigBundle::load(root, self.architecture) {
+            Ok(configs) => {
+                self.model_config_report = format!(
+                    "H3 CONFIGS VALIDATED — {}\nTransformer: {} layers, hidden {}, {} heads × {}, FFN {}\nVisual VAE: {} latent channels, {} mean/std values\nAudio VAE: {} latent channels, {} mean/std values at {} Hz",
+                    self.architecture.label(),
+                    configs.transformer.num_layers,
+                    configs.transformer.hidden_size,
+                    configs.transformer.num_attention_heads,
+                    configs.transformer.attention_head_dim,
+                    configs.transformer.ffn_dim,
+                    configs.visual_vae.latent_channels,
+                    configs.visual_vae.latents_mean.len(),
+                    configs.audio_vae.latent_channels,
+                    configs.audio_vae.latents_mean.len(),
+                    configs.audio_vae.sampling_rate,
+                );
+                self.model_configs = Some(configs);
+                self.model_config_architecture = Some(self.architecture);
+            }
+            Err(error) => {
+                self.model_config_report = format!("H3 MODEL CONFIG INVALID — {error:#}");
+                self.model_configs = None;
+                self.model_config_architecture = Some(self.architecture);
+            }
+        }
+    }
+
+    fn open_checkpoint(&mut self, selected: PathBuf) {
+        let (checkpoint_path, model_root) = Self::resolve_checkpoint_selection(&selected, self.architecture);
+        self.model_root = model_root;
+        self.reload_model_configs();
+        match safetensors::MappedSafetensorsSet::open(&checkpoint_path) {
             Ok(mapped) => {
                 self.checkpoint_report = format!(
-                    "VALIDATED + MEMORY-MAPPED\n{} tensors across {} shard(s)\n{}\nPayload pages are loaded by Windows on demand; no full-checkpoint RAM copy.",
+                    "VALIDATED + MEMORY-MAPPED\nSource: {}\nMapped component: {}\n{} tensors across {} shard(s)\n{}\nPayload pages are loaded by Windows on demand; no full-checkpoint RAM copy.",
+                    selected.display(), checkpoint_path.display(),
                     mapped.tensor_count(), mapped.shard_count(), mapped.summary()
                 );
                 self.mapped_checkpoint = Some(mapped);
                 self.uploaded_tensor = None;
                 self.upload_report = "No checkpoint tensor uploaded.".to_owned();
-                self.checkpoint = Some(path);
+                self.checkpoint = Some(selected);
             }
             Err(error) => {
-                self.checkpoint_report = format!("INVALID CHECKPOINT\n{error:#}");
+                self.checkpoint_report = format!("INVALID CHECKPOINT\n{}\n{error:#}", checkpoint_path.display());
                 self.mapped_checkpoint = None;
                 self.uploaded_tensor = None;
                 self.upload_report = "No checkpoint tensor uploaded.".to_owned();
