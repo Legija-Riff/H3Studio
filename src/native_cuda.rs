@@ -859,11 +859,67 @@ impl NativeCuda {
                 return Err(anyhow!("H3 {label} tensor is on the wrong GPU or has insufficient capacity"));
             }
         }
-        if hidden.shape != vec![tokens as u64, weights.hidden_size as u64] ||
-            output.shape != vec![tokens as u64, weights.hidden_size as u64] ||
-            positions.shape != vec![tokens as u64, 3] {
+        let hidden_shape = vec![tokens as u64, weights.hidden_size as u64];
+        let modulation_shape = hidden_shape.clone();
+        for (label, tensor) in [
+            ("shift_msa", shift_msa),
+            ("scale_msa", scale_msa),
+            ("gate_msa", gate_msa),
+            ("shift_mlp", shift_mlp),
+            ("scale_mlp", scale_mlp),
+            ("gate_mlp", gate_mlp),
+        ] {
+            if tensor.shape != modulation_shape {
+                return Err(anyhow!("H3 {label} tensor must have shape [tokens, hidden]"));
+            }
+        }
+        if hidden.shape != hidden_shape || output.shape != hidden_shape || positions.shape != vec![tokens as u64, 3] {
             return Err(anyhow!("H3 hidden/output tensors must be [tokens, hidden] and positions [tokens, 3]"));
         }
+
+        // The CUDA block uses separate scratch/output storage and does not promise
+        // in-place operation. Reject aliases here rather than allowing a valid-looking
+        // DeviceTensor set to corrupt a later kernel's inputs.
+        let dynamic_handles = [
+            hidden.handle, shift_msa.handle, scale_msa.handle, gate_msa.handle,
+            shift_mlp.handle, scale_mlp.handle, gate_mlp.handle, positions.handle,
+            output.handle,
+        ];
+        for index in 0..dynamic_handles.len() {
+            if dynamic_handles[index].is_null() {
+                return Err(anyhow!("H3 block received a null dynamic device buffer"));
+            }
+            if dynamic_handles[..index].contains(&dynamic_handles[index]) {
+                return Err(anyhow!("H3 block dynamic tensors must use distinct device buffers"));
+            }
+        }
+
+        let attention_width = weights.heads.checked_mul(128)
+            .ok_or_else(|| anyhow!("H3 attention width overflow"))?;
+        let static_specs = [
+            ("norm1_weight", &weights.norm1_weight, vec![weights.hidden_size as u64]),
+            ("q_weight", &weights.q_weight, vec![attention_width as u64, weights.hidden_size as u64]),
+            ("k_weight", &weights.k_weight, vec![attention_width as u64, weights.hidden_size as u64]),
+            ("v_weight", &weights.v_weight, vec![attention_width as u64, weights.hidden_size as u64]),
+            ("q_norm_weight", &weights.q_norm_weight, vec![128]),
+            ("k_norm_weight", &weights.k_norm_weight, vec![128]),
+            ("out_weight", &weights.out_weight, vec![weights.hidden_size as u64, attention_width as u64]),
+            ("norm2_weight", &weights.norm2_weight, vec![weights.hidden_size as u64]),
+            ("ffn_in_weight", &weights.ffn_in_weight, vec![(2 * weights.ffn_size) as u64, weights.hidden_size as u64]),
+            ("ffn_out_weight", &weights.ffn_out_weight, vec![weights.hidden_size as u64, weights.ffn_size as u64]),
+        ];
+        for (label, tensor, expected_shape) in static_specs {
+            let expected_bytes = expected_shape.iter().try_fold(2usize, |bytes, dimension| {
+                bytes.checked_mul(usize::try_from(*dimension).ok()?)
+            }).ok_or_else(|| anyhow!("H3 {label} expected byte count overflow"))?;
+            if tensor.ordinal != weights.ordinal || tensor.shape != expected_shape || tensor.bytes < expected_bytes || tensor.handle.is_null() {
+                return Err(anyhow!("H3 {label} weight has an invalid device, shape, or capacity"));
+            }
+        }
+        if weights.hidden_size == 0 || weights.heads == 0 || weights.ffn_size == 0 {
+            return Err(anyhow!("H3 transformer block weights contain zero dimensions"));
+        }
+
         let tokens_i32 = i32::try_from(tokens).map_err(|_| anyhow!("token count exceeds native ABI range"))?;
         let hidden_i32 = i32::try_from(weights.hidden_size).map_err(|_| anyhow!("hidden size exceeds native ABI range"))?;
         let heads_i32 = i32::try_from(weights.heads).map_err(|_| anyhow!("head count exceeds native ABI range"))?;
