@@ -55,6 +55,9 @@ impl Default for H3Studio {
                 Err(error) => format!("GPU memory query failed: {error:#}"),
             }
         } else { "CUDA memory unavailable.".to_owned() };
+        let cuda_test_report = if let Some(runtime) = native_cuda.as_ref() {
+            runtime.self_test().unwrap_or_else(|error| format!("cuBLAS self-test FAILED — {error:#}"))
+        } else { "cuBLAS self-test unavailable because the CUDA backend did not load.".to_owned() };
         Self {
             architecture: Architecture::Fl2va,
             logo_texture: None,
@@ -68,7 +71,7 @@ impl Default for H3Studio {
             native_cuda,
             cuda_report,
             gpu_memory_report,
-            cuda_test_report: "cuBLAS self-test has not been run.".to_owned(),
+            cuda_test_report,
             tensor_test_report: "Tensor upload/GEMM/download test has not been run.".to_owned(),
             bf16_test_report: "BF16 Tensor Core GEMM test has not been run.".to_owned(),
             rmsnorm_test_report: "BF16 RMSNorm test has not been run.".to_owned(),
@@ -400,6 +403,7 @@ impl eframe::App for H3Studio {
                 });
                 ui.label(if self.native_cuda.is_some() { "Native CUDA backend loaded" } else { "Native CUDA backend not loaded" });
                 ui.label(&self.gpu_memory_report);
+                ui.label(&self.cuda_test_report);
                 egui::CollapsingHeader::new("CUDA details and errors").default_open(false).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.cuda_report)
                         .desired_rows(6).desired_width(ui.available_width()).interactive(true));
