@@ -195,5 +195,7 @@ mod tests {
         assert!(H3TransformerConfig::from_json(r#"{"_class_name":"Other"}"#).is_err());
         let unsupported = OFFICIAL_CONFIG.replace("[1,2,2]", "[1,1,1]");
         assert!(H3TransformerConfig::from_json(&unsupported).is_err());
+        let unsupported_norm = OFFICIAL_CONFIG.replace("\"qk_norm_eps\":0.00001", "\"qk_norm_eps\":0.00002");
+        assert!(H3TransformerConfig::from_json(&unsupported_norm).is_err());
     }
 }
