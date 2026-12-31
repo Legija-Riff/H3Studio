@@ -299,19 +299,6 @@ impl NativeCuda {
     pub fn load() -> Result<Self> {
         let exe = std::env::current_exe().context("locating H3Studio executable")?;
         let root = exe.parent().context("executable has no parent directory")?;
-        #[cfg(windows)]
-        {
-            let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
-            wide.push(0);
-            // CUDA/cuBLAS dependencies are staged beside the executable. Explicitly
-            // add that directory to the Windows DLL dependency search path before
-            // loading h3_cuda.dll; otherwise the primary DLL can exist but fail to load.
-            let ok = unsafe { SetDllDirectoryW(wide.as_ptr()) };
-            if ok == 0 {
-                let code = unsafe { GetLastError() };
-                return Err(anyhow!("Windows refused to register the application DLL directory (error {code}): {}", root.display()));
-            }
-        }
         let candidates = [
             root.join("h3_cuda.dll"),
             root.join("runtime").join("h3_cuda.dll"),
@@ -319,8 +306,20 @@ impl NativeCuda {
             root.join("bin").join("h3_cuda.dll"),
         ];
         let path = candidates.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
-            anyhow!("h3_cuda.dll not found beside the application or in its runtime/native folder")
+            anyhow!("h3_cuda.dll not found beside the application or in its runtime/native/bin folder")
         })?;
+        #[cfg(windows)]
+        {
+            let dll_dir = path.parent().unwrap_or(root);
+            let mut wide: Vec<u16> = dll_dir.as_os_str().encode_wide().collect();
+            wide.push(0);
+            // CUDA/cuBLAS dependencies must be searched beside the exact DLL loaded.
+            let ok = unsafe { SetDllDirectoryW(wide.as_ptr()) };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                return Err(anyhow!("Windows refused to register the CUDA DLL directory (error {code}): {}", dll_dir.display()));
+            }
+        }
 
         unsafe {
             let library = Arc::new(Library::new(&path).map_err(|error| {
