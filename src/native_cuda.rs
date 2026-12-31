@@ -522,6 +522,98 @@ impl NativeCuda {
         })
     }
 
+    /// Executes row-major BF16 linear projection: output = input @ weight.T.
+    /// Shapes are input [rows,in], weight [out,in], output [rows,out].
+    pub fn run_linear_bf16(
+        &self,
+        input: &DeviceTensor,
+        weight: &DeviceTensor,
+        output: &DeviceTensor,
+        rows: usize,
+        in_features: usize,
+        out_features: usize,
+    ) -> Result<()> {
+        if rows == 0 || in_features == 0 || out_features == 0 ||
+            rows > i32::MAX as usize || in_features > i32::MAX as usize || out_features > i32::MAX as usize {
+            return Err(anyhow!("invalid BF16 linear dimensions"));
+        }
+        let input_shape = vec![rows as u64, in_features as u64];
+        let weight_shape = vec![out_features as u64, in_features as u64];
+        let output_shape = vec![rows as u64, out_features as u64];
+        let required_input = rows.checked_mul(in_features).and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| anyhow!("BF16 linear input size overflow"))?;
+        let required_weight = out_features.checked_mul(in_features).and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| anyhow!("BF16 linear weight size overflow"))?;
+        let required_output = rows.checked_mul(out_features).and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| anyhow!("BF16 linear output size overflow"))?;
+        for (label, tensor, shape, bytes) in [
+            ("input", input, input_shape, required_input),
+            ("weight", weight, weight_shape, required_weight),
+            ("output", output, output_shape, required_output),
+        ] {
+            if tensor.element_type != DeviceElementType::Bf16 || tensor.ordinal != input.ordinal ||
+                tensor.shape != shape || tensor.bytes < bytes || tensor.handle.is_null() {
+                return Err(anyhow!("BF16 linear {label} has an invalid device, dtype, shape, or capacity"));
+            }
+        }
+        if input.handle == output.handle || weight.handle == output.handle || input.handle == weight.handle {
+            return Err(anyhow!("BF16 linear input, weight, and output buffers must not alias"));
+        }
+        let status = unsafe {
+            (self.linear_bf16)(
+                input.handle, weight.handle, output.handle,
+                rows as i32, in_features as i32, out_features as i32,
+            )
+        };
+        if status != 0 {
+            return Err(anyhow!("BF16 linear projection failed ({status}): {}", unsafe { read_error(self.last_error) }));
+        }
+        Ok(())
+    }
+
+    /// Executes row-major FP32 GEMM: output = a @ b. Shapes are [m,k], [k,n], [m,n].
+    pub fn run_sgemm_f32(
+        &self,
+        a: &DeviceTensor,
+        b: &DeviceTensor,
+        output: &DeviceTensor,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 ||
+            m > i32::MAX as usize || n > i32::MAX as usize || k > i32::MAX as usize {
+            return Err(anyhow!("invalid FP32 GEMM dimensions"));
+        }
+        let a_shape = vec![m as u64, k as u64];
+        let b_shape = vec![k as u64, n as u64];
+        let output_shape = vec![m as u64, n as u64];
+        let required_a = m.checked_mul(k).and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| anyhow!("FP32 GEMM A size overflow"))?;
+        let required_b = k.checked_mul(n).and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| anyhow!("FP32 GEMM B size overflow"))?;
+        let required_output = m.checked_mul(n).and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| anyhow!("FP32 GEMM output size overflow"))?;
+        for (label, tensor, shape, bytes) in [
+            ("A", a, a_shape, required_a),
+            ("B", b, b_shape, required_b),
+            ("output", output, output_shape, required_output),
+        ] {
+            if tensor.element_type != DeviceElementType::F32 || tensor.ordinal != a.ordinal ||
+                tensor.shape != shape || tensor.bytes < bytes || tensor.handle.is_null() {
+                return Err(anyhow!("FP32 GEMM {label} has an invalid device, dtype, shape, or capacity"));
+            }
+        }
+        if a.handle == output.handle || b.handle == output.handle || a.handle == b.handle {
+            return Err(anyhow!("FP32 GEMM A, B, and output buffers must not alias"));
+        }
+        let status = unsafe { (self.sgemm_f32)(a.handle, b.handle, output.handle, m as i32, n as i32, k as i32) };
+        if status != 0 {
+            return Err(anyhow!("FP32 GEMM failed ({status}): {}", unsafe { read_error(self.last_error) }));
+        }
+        Ok(())
+    }
+
     pub fn download_f32_tensor(&self, tensor: &DeviceTensor) -> Result<Vec<f32>> {
         if tensor.element_type != DeviceElementType::F32 {
             return Err(anyhow!("cannot download {:?} device tensor as FP32", tensor.element_type));
