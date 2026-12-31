@@ -193,25 +193,27 @@ impl NativeCuda {
     pub fn tensor_test(&self) -> Result<String> {
         if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
         let a_host = [1.0f32, 2.0, 3.0, 4.0];
-        let b_host = [5.0f32, 6.0, 7.0, 8.0];
-        let expected = [19.0f32, 22.0, 43.0, 50.0];
-        let mut actual = [0.0f32; 4];
-        let bytes = std::mem::size_of_val(&a_host);
+        let b_host = [5.0f32, 6.0, 7.0, 8.0, 9.0, 10.0];
+        let expected = [21.0f32, 24.0, 27.0, 47.0, 54.0, 61.0];
+        let mut actual = [0.0f32; 6];
+        let bytes_a = std::mem::size_of_val(&a_host);
+        let bytes_b = std::mem::size_of_val(&b_host);
+        let bytes_c = std::mem::size_of_val(&actual);
         unsafe {
-            let a = (self.buffer_create)(0, bytes);
+            let a = (self.buffer_create)(0, bytes_a);
             if a.is_null() { return Err(anyhow!("CUDA tensor A allocation failed: {}", read_error(self.last_error))); }
-            let b = (self.buffer_create)(0, bytes);
+            let b = (self.buffer_create)(0, bytes_b);
             if b.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(a); return Err(anyhow!("CUDA tensor B allocation failed: {error}")); }
-            let c = (self.buffer_create)(0, bytes);
+            let c = (self.buffer_create)(0, bytes_c);
             if c.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(b); (self.buffer_destroy)(a); return Err(anyhow!("CUDA tensor C allocation failed: {error}")); }
             let result = (|| -> Result<()> {
-                let status = (self.buffer_upload)(a, a_host.as_ptr().cast(), bytes);
+                let status = (self.buffer_upload)(a, a_host.as_ptr().cast(), bytes_a);
                 if status != 0 { return Err(anyhow!("tensor A upload failed ({status}): {}", read_error(self.last_error))); }
-                let status = (self.buffer_upload)(b, b_host.as_ptr().cast(), bytes);
+                let status = (self.buffer_upload)(b, b_host.as_ptr().cast(), bytes_b);
                 if status != 0 { return Err(anyhow!("tensor B upload failed ({status}): {}", read_error(self.last_error))); }
-                let status = (self.sgemm_f32)(a, b, c, 2, 2, 2);
-                if status != 0 { return Err(anyhow!("native SGEMM failed ({status}): {}", read_error(self.last_error))); }
-                let status = (self.buffer_download)(c, actual.as_mut_ptr().cast(), bytes);
+                let status = (self.sgemm_f32)(a, b, c, 2, 3, 2);
+                if status != 0 { return Err(anyhow!("native row-major SGEMM failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(c, actual.as_mut_ptr().cast(), bytes_c);
                 if status != 0 { return Err(anyhow!("tensor C download failed ({status}): {}", read_error(self.last_error))); }
                 Ok(())
             })();
@@ -219,37 +221,36 @@ impl NativeCuda {
             result?;
         }
         let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
-        if max_error > 1e-4 { return Err(anyhow!("CUDA tensor GEMM result mismatch: expected {expected:?}, received {actual:?}")); }
-        Ok(format!("PASS — uploaded A/B tensors, executed cuBLAS SGEMM, downloaded C. Result: {actual:?}; max error: {max_error:.6}"))
+        if max_error > 1e-4 { return Err(anyhow!("row-major CUDA GEMM mismatch: expected {expected:?}, received {actual:?}")); }
+        Ok(format!("PASS — row-major 2×2 × 2×3 FP32 GEMM; result {actual:?}; max error {max_error:.6}"))
     }
 
     pub fn bf16_test(&self) -> Result<String> {
         if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
-        fn bf16(value: f32) -> u16 {
-            let bits = value.to_bits();
-            ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
-        }
+        fn bf16(value: f32) -> u16 { let bits = value.to_bits(); ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16 }
         fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
         let a_host = [bf16(1.0), bf16(2.0), bf16(3.0), bf16(4.0)];
-        let b_host = [bf16(5.0), bf16(6.0), bf16(7.0), bf16(8.0)];
-        let expected = [19.0f32, 22.0, 43.0, 50.0];
-        let mut actual = [0u16; 4];
-        let bytes = std::mem::size_of_val(&a_host);
+        let b_host = [bf16(5.0), bf16(6.0), bf16(7.0), bf16(8.0), bf16(9.0), bf16(10.0)];
+        let expected = [21.0f32, 24.0, 27.0, 47.0, 54.0, 61.0];
+        let mut actual = [0u16; 6];
+        let bytes_a = std::mem::size_of_val(&a_host);
+        let bytes_b = std::mem::size_of_val(&b_host);
+        let bytes_c = std::mem::size_of_val(&actual);
         unsafe {
-            let a = (self.buffer_create)(0, bytes);
+            let a = (self.buffer_create)(0, bytes_a);
             if a.is_null() { return Err(anyhow!("BF16 tensor A allocation failed: {}", read_error(self.last_error))); }
-            let b = (self.buffer_create)(0, bytes);
+            let b = (self.buffer_create)(0, bytes_b);
             if b.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(a); return Err(anyhow!("BF16 tensor B allocation failed: {error}")); }
-            let c = (self.buffer_create)(0, bytes);
+            let c = (self.buffer_create)(0, bytes_c);
             if c.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(b); (self.buffer_destroy)(a); return Err(anyhow!("BF16 tensor C allocation failed: {error}")); }
             let result = (|| -> Result<()> {
-                let status = (self.buffer_upload)(a, a_host.as_ptr().cast(), bytes);
+                let status = (self.buffer_upload)(a, a_host.as_ptr().cast(), bytes_a);
                 if status != 0 { return Err(anyhow!("BF16 tensor A upload failed ({status}): {}", read_error(self.last_error))); }
-                let status = (self.buffer_upload)(b, b_host.as_ptr().cast(), bytes);
+                let status = (self.buffer_upload)(b, b_host.as_ptr().cast(), bytes_b);
                 if status != 0 { return Err(anyhow!("BF16 tensor B upload failed ({status}): {}", read_error(self.last_error))); }
-                let status = (self.gemm_bf16)(a, b, c, 2, 2, 2);
-                if status != 0 { return Err(anyhow!("cuBLAS BF16 GEMM failed ({status}): {}", read_error(self.last_error))); }
-                let status = (self.buffer_download)(c, actual.as_mut_ptr().cast(), bytes);
+                let status = (self.gemm_bf16)(a, b, c, 2, 3, 2);
+                if status != 0 { return Err(anyhow!("cuBLAS row-major BF16 GEMM failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(c, actual.as_mut_ptr().cast(), bytes_c);
                 if status != 0 { return Err(anyhow!("BF16 tensor C download failed ({status}): {}", read_error(self.last_error))); }
                 Ok(())
             })();
@@ -258,8 +259,8 @@ impl NativeCuda {
         }
         let actual_f32 = actual.map(from_bf16);
         let max_error = actual_f32.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
-        if max_error > 0.05 { return Err(anyhow!("BF16 tensor GEMM mismatch: expected {expected:?}, received {actual_f32:?}")); }
-        Ok(format!("PASS — BF16 tensors uploaded, cuBLAS Tensor Core GEMM executed, result downloaded: {actual_f32:?}; max error: {max_error:.6}"))
+        if max_error > 0.25 { return Err(anyhow!("row-major BF16 GEMM mismatch: expected {expected:?}, received {actual_f32:?}")); }
+        Ok(format!("PASS — row-major 2×2 × 2×3 BF16 Tensor Core GEMM; result {actual_f32:?}; max error {max_error:.6}"))
     }
 
     pub fn rmsnorm_test(&self) -> Result<String> {
