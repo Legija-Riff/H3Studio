@@ -182,6 +182,41 @@ fn required_f32_vec(root: &serde_json::Value, key: &str) -> Result<Vec<f32>> {
     }).collect()
 }
 
+fn apply_channel_latent_stats(
+    values: &[f32],
+    means: &[f32],
+    stds: &[f32],
+    batch_size: usize,
+    denormalize: bool,
+) -> Result<Vec<f32>> {
+    if batch_size == 0 || means.is_empty() || means.len() != stds.len() ||
+        values.len() % batch_size.checked_mul(means.len()).ok_or_else(|| anyhow!("latent normalization shape overflow"))? != 0 {
+        return Err(anyhow!("latent values must be contiguous channel-first [batch, channels, ...] data"));
+    }
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow!("latent values contain non-finite elements"));
+    }
+    let channels = means.len();
+    let per_channel = values.len() / (batch_size * channels);
+    if per_channel == 0 {
+        return Err(anyhow!("latent tensor has no spatial/temporal elements"));
+    }
+    let mut output = Vec::with_capacity(values.len());
+    for (index, value) in values.iter().enumerate() {
+        let channel = (index / per_channel) % channels;
+        let transformed = if denormalize {
+            *value * stds[channel] + means[channel]
+        } else {
+            (*value - means[channel]) / stds[channel]
+        };
+        if !transformed.is_finite() {
+            return Err(anyhow!("latent channel normalization produced a non-finite value"));
+        }
+        output.push(transformed);
+    }
+    Ok(output)
+}
+
 /// H3 visual VAE configuration, including the per-channel latent normalization
 /// vectors. These values must come from the selected model's config, never defaults.
 #[derive(Clone, Debug, PartialEq)]
@@ -211,6 +246,17 @@ pub struct H3VisualVaeConfig {
 }
 
 impl H3VisualVaeConfig {
+    /// Normalizes channel-first [batch, 24, ...] VAE latents using the model's
+    /// exact per-channel (latent - mean) / std convention.
+    pub fn normalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
+        apply_channel_latent_stats(values, &self.latents_mean, &self.latents_std, batch_size, false)
+    }
+
+    /// Reverses normalize_latents before decoding: latent * std + mean.
+    pub fn denormalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
+        apply_channel_latent_stats(values, &self.latents_mean, &self.latents_std, batch_size, true)
+    }
+
     pub fn from_json(source: &str) -> Result<Self> {
         let root: serde_json::Value = serde_json::from_str(source).context("parsing H3 visual VAE config JSON")?;
         if root.get("_class_name").and_then(serde_json::Value::as_str) != Some("AutoencoderKLMiniMaxH3") {
@@ -297,6 +343,17 @@ pub struct H3AudioVaeConfig {
 }
 
 impl H3AudioVaeConfig {
+    /// Normalizes channel-first [batch, 32, ...] audio latents using the
+    /// model's exact per-channel (latent - mean) / std convention.
+    pub fn normalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
+        apply_channel_latent_stats(values, &self.latents_mean, &self.latents_std, batch_size, false)
+    }
+
+    /// Reverses normalize_latents before decoding: latent * std + mean.
+    pub fn denormalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
+        apply_channel_latent_stats(values, &self.latents_mean, &self.latents_std, batch_size, true)
+    }
+
     pub fn from_json(source: &str) -> Result<Self> {
         let root: serde_json::Value = serde_json::from_str(source).context("parsing H3 audio VAE config JSON")?;
         if root.get("_class_name").and_then(serde_json::Value::as_str) != Some("AutoencoderKLMiniMaxH3Audio") {
