@@ -124,6 +124,9 @@ impl H3Scheduler {
     /// Applies one H3 data-ward Euler update in FP32.
     /// x0 = xt + sigma * velocity; x_next = (sigma_next/sigma)*xt + (1-ratio)*x0.
     pub fn step(&mut self, sample: &[f32], velocity: &[f32]) -> Result<Vec<f32>> {
+        if sample.is_empty() {
+            bail!("H3 scheduler cannot update an empty sample");
+        }
         if sample.len() != velocity.len() {
             bail!("sample and velocity tensor lengths differ");
         }
@@ -233,6 +236,7 @@ mod tests {
         assert!(H3Scheduler::new(4, f32::from_bits(1)).is_err());
         assert_eq!(H3Scheduler::new(5, 0.1).unwrap().sigmas()[0], 1.0);
         let mut scheduler = H3Scheduler::video(4).unwrap();
+        assert!(scheduler.step(&[], &[]).is_err());
         assert!(scheduler.step(&[1.0], &[1.0, 2.0]).is_err());
         assert!(scheduler.step(&[f32::NAN], &[1.0]).is_err());
         assert!(scheduler.step(&[1.0], &[f32::INFINITY]).is_err());
