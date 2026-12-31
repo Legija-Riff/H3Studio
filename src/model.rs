@@ -30,6 +30,95 @@ impl ModelVariant {
     pub fn label(self) -> &'static str { match self { Self::Pruned20B => "Pruned 20B", Self::Original33B => "Original 33B" } }
 }
 
+/// WanGP's checkpoint-to-model registry entry. These values mirror
+/// minimax_h3_handler.py and the minimax_h3_fl2va/ref2va default model files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WanGpModelDefinition {
+    pub architecture: Architecture,
+    pub variant: ModelVariant,
+    pub model_id: &'static str,
+    pub display_name: &'static str,
+    pub qkv_splitting: bool,
+    pub qkv_layout: &'static str,
+    pub vdn: bool,
+    pub returns_audio: bool,
+    pub fps: u32,
+    pub text_encoder_folder: &'static str,
+    pub text_encoder_variant: &'static str,
+}
+
+impl WanGpModelDefinition {
+    pub fn from_checkpoint_path(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        let (architecture, variant) = if name.contains("minimax-h3-fl2va-pruned_rank8_") {
+            (Architecture::Fl2va, ModelVariant::Pruned20B)
+        } else if name.contains("minimax-h3-ref2va-pruned_rank8_") {
+            (Architecture::Ref2va, ModelVariant::Pruned20B)
+        } else if name.contains("minimax-h3-fl2va_") {
+            (Architecture::Fl2va, ModelVariant::Original33B)
+        } else if name.contains("minimax-h3-ref2va_") {
+            (Architecture::Ref2va, ModelVariant::Original33B)
+        } else {
+            return None;
+        };
+        if name.contains("image") || name.contains("vdn_module") { return None; }
+        Some(Self {
+            architecture,
+            variant,
+            model_id: architecture.id(variant),
+            display_name: match (architecture, variant) {
+                (Architecture::Fl2va, ModelVariant::Pruned20B) => "MiniMax H3 FL2VA Pruned 20B",
+                (Architecture::Ref2va, ModelVariant::Pruned20B) => "MiniMax H3 Ref2VA Pruned 20B",
+                (Architecture::Fl2va, ModelVariant::Original33B) => "MiniMax H3 FL2VA 33B",
+                (Architecture::Ref2va, ModelVariant::Original33B) => "MiniMax H3 Ref2VA 33B",
+            },
+            // WanGP model_factory defaults: qkv_splitting=True, qkv_layout="interleaved".
+            qkv_splitting: true,
+            qkv_layout: "interleaved",
+            // VDN is an explicit model-definition flag; a separate VDN file does
+            // not silently turn it on for a base FL2VA/Ref2VA checkpoint.
+            vdn: false,
+            returns_audio: true,
+            fps: 24,
+            text_encoder_folder: "Qwen3-VL-32B-Instruct",
+            text_encoder_variant: "int8",
+        })
+    }
+}
+
+/// Install the exact public H3 component configs into a private cache beside
+/// the WanGP checkpoint directory. WanGP's model registry defines the task and
+/// loading options; the official MiniMax-H3 repository supplies the component
+/// architecture/latent-stat JSON consumed by the config validators.
+pub fn ensure_official_configs(cache_root: &Path, architecture: Architecture) -> Result<()> {
+    use std::time::Duration;
+
+    let task = architecture.label();
+    let files = [
+        (format!("{task}/transformer/config.json"),
+         format!("https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/{task}/transformer/config.json")),
+        ("vae/config.json".to_owned(),
+         "https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/vae/config.json".to_owned()),
+        ("audio_vae/config.json".to_owned(),
+         "https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/audio_vae/config.json".to_owned()),
+    ];
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(45)).build();
+    for (relative, url) in files {
+        let destination = cache_root.join(&relative);
+        if destination.is_file() { continue; }
+        let response = agent.get(&url).call()
+            .map_err(|error| anyhow!("downloading official H3 config {url}: {error}"))?;
+        let body = response.into_string()
+            .map_err(|error| anyhow!("reading official H3 config response {url}: {error}"))?;
+        let parent = destination.parent().ok_or_else(|| anyhow!("invalid config cache path {}", destination.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        let temporary = destination.with_extension("json.download");
+        std::fs::write(&temporary, body).with_context(|| format!("writing {}", temporary.display()))?;
+        std::fs::rename(&temporary, &destination).with_context(|| format!("installing {}", destination.display()))?;
+    }
+    Ok(())
+}
+
 /// Validated subset of the official MiniMax-H3 transformer/config.json contract.
 /// Unknown JSON keys are ignored, but every field consumed by the native runtime
 /// is required and range-checked before it can configure a CUDA stack.
