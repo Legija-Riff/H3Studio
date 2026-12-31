@@ -13,6 +13,47 @@ use eframe::egui;
 use model::Architecture;
 use std::path::PathBuf;
 
+#[derive(Clone, Debug)]
+struct GenerationSettings {
+    duration_seconds: f32,
+    width: u32,
+    height: u32,
+    frame_rate: u32,
+    inference_steps: u32,
+    guidance_scale: f32,
+    flow_shift: f32,
+    sample_solver: String,
+    sliding_window_size: u32,
+    sliding_window_overlap: u32,
+    discard_last_frames: u32,
+    seed: i64,
+}
+
+impl Default for GenerationSettings {
+    fn default() -> Self {
+        Self {
+            duration_seconds: 124.0 / 24.0,
+            width: 832,
+            height: 480,
+            frame_rate: 24,
+            inference_steps: 20,
+            guidance_scale: 1.0,
+            flow_shift: 12.0,
+            sample_solver: "euler".to_owned(),
+            sliding_window_size: 362,
+            sliding_window_overlap: 18,
+            discard_last_frames: 5,
+            seed: -1,
+        }
+    }
+}
+
+impl GenerationSettings {
+    fn frame_count(&self) -> u32 {
+        (self.duration_seconds * self.frame_rate as f32).round().max(1.0) as u32
+    }
+}
+
 struct H3Studio {
     app_paths: app_config::AppPaths,
     architecture: Architecture,
@@ -31,6 +72,7 @@ struct H3Studio {
     mapped_vdn_module: Option<safetensors::MappedSafetensorsSet>,
     prompt: String,
     negative_prompt: String,
+    generation: GenerationSettings,
     reference_images: Vec<PathBuf>,
     preparation_report: String,
     model_root: Option<PathBuf>,
@@ -93,6 +135,7 @@ impl Default for H3Studio {
             mapped_vdn_module: None,
             prompt: String::new(),
             negative_prompt: String::new(),
+            generation: GenerationSettings::default(),
             reference_images: Vec::new(),
             preparation_report: "Model not loaded. Select components, then run Load components.".to_owned(),
             model_root: None,
@@ -306,7 +349,7 @@ impl H3Studio {
         checks.push(format!("CUDA runtime: {}", if self.native_cuda.is_some() { "available" } else { "unavailable" }));
         let complete = self.mapped_checkpoint.is_some() && self.model_configs.is_some() && self.mapped_visual_vae.is_some() && self.mapped_audio_vae.is_some() && self.mapped_text_encoder.is_some() && self.native_cuda.is_some();
         let memory = self.native_cuda.as_ref().and_then(|cuda| cuda.memory_info(0).ok()).map(|(free,total)| format!("GPU memory available: {:.2} GiB / {:.2} GiB", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0)).unwrap_or_else(|| "GPU memory query unavailable".to_owned());
-        self.preparation_report = format!("H3 INFERENCE PREPARATION DRY RUN\n{}\n{}\nPrompt: {} characters\nReference images: {}\n\n{}\n\n{}", checks.join("\n"), memory, self.prompt.chars().count(), self.reference_images.len(), if complete { "All component files are indexed, but this is not a generation-ready state: model weight conversion, text processing, VAE execution, scheduler orchestration and video/audio decoding are not implemented." } else { "BLOCKED — one or more required components/configurations are missing or unsupported. No inference can start." }, "CPU offload status: NOT IMPLEMENTED. Memory mapping is file-backed access, not an actual CPU-offload execution engine.");
+        self.preparation_report = format!("H3 INFERENCE PREPARATION DRY RUN\n{}\n{}\nPrompt: {} characters\nReference images: {}\n\nGENERATION SETTINGS\nDuration: {:.2} seconds ({} frames)\nResolution: {}x{}\nFrame rate: {} fps\nInference steps: {}\nGuidance scale: {:.2}\nFlow shift: {:.2}\nSampler: {}\nSliding window: {} frames | overlap: {} frames\nDiscard last frames: {}\nSeed: {}\n\n{}\n\n{}", checks.join("\n"), memory, self.prompt.chars().count(), self.reference_images.len(), self.generation.duration_seconds, self.generation.frame_count(), self.generation.width, self.generation.height, self.generation.frame_rate, self.generation.inference_steps, self.generation.guidance_scale, self.generation.flow_shift, self.generation.sample_solver, self.generation.sliding_window_size, self.generation.sliding_window_overlap, self.generation.discard_last_frames, if self.generation.seed < 0 { "Random".to_owned() } else { self.generation.seed.to_string() }, if complete { "All component files are indexed, but this is not a generation-ready state: model weight conversion, text processing, VAE execution, scheduler orchestration and video/audio decoding are not implemented." } else { "BLOCKED — one or more required components/configurations are missing or unsupported. No inference can start." }, "CPU offload status: NOT IMPLEMENTED. Memory mapping is file-backed access, not an actual CPU-offload execution engine.");
     }
 
     fn open_checkpoint(&mut self, selected: PathBuf) {
@@ -549,6 +592,51 @@ impl eframe::App for H3Studio {
                 ui.add(egui::TextEdit::multiline(&mut self.prompt).hint_text("Describe the video to generate…").desired_rows(4).desired_width(ui.available_width()));
                 ui.label("Negative prompt");
                 ui.add(egui::TextEdit::multiline(&mut self.negative_prompt).hint_text("Optional exclusions…").desired_rows(2).desired_width(ui.available_width()));
+                egui::CollapsingHeader::new("Generation settings").default_open(true).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Video length");
+                        ui.add(egui::DragValue::new(&mut self.generation.duration_seconds).speed(0.1).clamp_range(4.0..=120.0).suffix(" s"));
+                        ui.label(format!("{} frames", self.generation.frame_count()));
+                        ui.label("FPS");
+                        ui.add(egui::DragValue::new(&mut self.generation.frame_rate).clamp_range(12..=60));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Output size");
+                        ui.add(egui::DragValue::new(&mut self.generation.width).clamp_range(256..=4096).speed(8).suffix(" px"));
+                        ui.label("×");
+                        ui.add(egui::DragValue::new(&mut self.generation.height).clamp_range(256..=4096).speed(8).suffix(" px"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Inference steps");
+                        ui.add(egui::DragValue::new(&mut self.generation.inference_steps).clamp_range(1..=100));
+                        ui.label("Guidance scale");
+                        ui.add(egui::DragValue::new(&mut self.generation.guidance_scale).speed(0.05).clamp_range(0.0..=20.0));
+                        ui.label("Flow shift");
+                        ui.add(egui::DragValue::new(&mut self.generation.flow_shift).speed(0.1).clamp_range(0.1..=50.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Sampler");
+                        egui::ComboBox::from_id_salt("h3_sample_solver").selected_text(match self.generation.sample_solver.as_str() { "res_multistep" => "RES Multistep", "ralston_2s" => "Ralston 2S", _ => "Euler" }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.generation.sample_solver, "euler".to_owned(), "Euler");
+                            ui.selectable_value(&mut self.generation.sample_solver, "res_multistep".to_owned(), "RES Multistep");
+                            ui.selectable_value(&mut self.generation.sample_solver, "ralston_2s".to_owned(), "Ralston 2S (slower)");
+                        });
+                        ui.label("Seed");
+                        ui.add(egui::DragValue::new(&mut self.generation.seed).speed(1.0).clamp_range(-1..=i64::MAX));
+                        ui.label("(-1 = random)");
+                    });
+                    ui.separator();
+                    ui.label("Long video / sliding-window controls");
+                    ui.horizontal(|ui| {
+                        ui.label("Window size");
+                        ui.add(egui::DragValue::new(&mut self.generation.sliding_window_size).clamp_range(17..=362));
+                        ui.label("Overlap");
+                        ui.add(egui::DragValue::new(&mut self.generation.sliding_window_overlap).clamp_range(1..=107));
+                        ui.label("Discard tail");
+                        ui.add(egui::DragValue::new(&mut self.generation.discard_last_frames).clamp_range(0..=30));
+                    });
+                    ui.label("H3-compatible overlap values are rounded by WanGP; common values are 1, 18, 35, 52… frames.");
+                });
                 ui.horizontal(|ui| {
                     if ui.button("Add reference images…").clicked() {
                         self.reference_images.extend(rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_files().unwrap_or_default());
