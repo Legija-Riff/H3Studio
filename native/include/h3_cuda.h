@@ -1,0 +1,42 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#if defined(_WIN32)
+  #if defined(H3_CUDA_BUILD)
+    #define H3_CUDA_API __declspec(dllexport)
+  #else
+    #define H3_CUDA_API __declspec(dllimport)
+  #endif
+#else
+  #define H3_CUDA_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct h3_cuda_device_info {
+    char name[256];
+    int compute_major;
+    int compute_minor;
+    int multiprocessor_count;
+    size_t total_global_memory;
+    int runtime_version;
+    int driver_version;
+} h3_cuda_device_info;
+
+/* Returns 0 on success; nonzero values are CUDA/cuBLAS status codes. */
+H3_CUDA_API int h3_cuda_get_device_count(int* count);
+H3_CUDA_API int h3_cuda_get_device_info(int ordinal, h3_cuda_device_info* info);
+
+/* Executes a real cuBLAS SGEMM on the selected GPU and validates the result. */
+H3_CUDA_API int h3_cuda_cublas_self_test(int ordinal, float* max_absolute_error);
+
+/* Thread-local diagnostic for the last failed API call. */
+H3_CUDA_API const char* h3_cuda_last_error(void);
+H3_CUDA_API uint32_t h3_cuda_abi_version(void);
+
+#ifdef __cplusplus
+}
+#endif
