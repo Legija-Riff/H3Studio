@@ -249,11 +249,13 @@ impl H3VisualVaeConfig {
     /// Normalizes channel-first [batch, 24, ...] VAE latents using the model's
     /// exact per-channel (latent - mean) / std convention.
     pub fn normalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
+        self.validate_supported()?;
         apply_channel_latent_stats(values, &self.latents_mean, &self.latents_std, batch_size, false)
     }
 
     /// Reverses normalize_latents before decoding: latent * std + mean.
     pub fn denormalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
+        self.validate_supported()?;
         apply_channel_latent_stats(values, &self.latents_mean, &self.latents_std, batch_size, true)
     }
 
@@ -346,11 +348,13 @@ impl H3AudioVaeConfig {
     /// Normalizes channel-first [batch, 32, ...] audio latents using the
     /// model's exact per-channel (latent - mean) / std convention.
     pub fn normalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
+        self.validate_supported()?;
         apply_channel_latent_stats(values, &self.latents_mean, &self.latents_std, batch_size, false)
     }
 
     /// Reverses normalize_latents before decoding: latent * std + mean.
     pub fn denormalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
+        self.validate_supported()?;
         apply_channel_latent_stats(values, &self.latents_mean, &self.latents_std, batch_size, true)
     }
 
