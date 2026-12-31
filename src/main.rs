@@ -191,6 +191,27 @@ impl H3Studio {
     }
 }
 
+#[cfg(test)]
+mod model_root_selection_tests {
+    use super::*;
+
+    #[test]
+    fn transformer_component_selection_matches_pipeline() {
+        assert!(H3Studio::is_expected_transformer_component(
+            std::path::Path::new("transformer"), Architecture::Fl2va,
+        ));
+        assert!(!H3Studio::is_expected_transformer_component(
+            std::path::Path::new("transformer_ref"), Architecture::Fl2va,
+        ));
+        assert!(H3Studio::is_expected_transformer_component(
+            std::path::Path::new("transformer_ref"), Architecture::Ref2va,
+        ));
+        assert!(!H3Studio::is_expected_transformer_component(
+            std::path::Path::new("transformer"), Architecture::Ref2va,
+        ));
+    }
+}
+
 impl eframe::App for H3Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ctx, |ui| {
