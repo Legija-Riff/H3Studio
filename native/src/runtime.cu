@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <new>
+#include <limits>
 
 namespace {
 thread_local std::string last_error;
@@ -105,6 +107,99 @@ int h3_cuda_cublas_self_test(int ordinal, float* max_absolute_error) {
     }
     last_error.clear();
     return 0;
+}
+
+void* h3_cuda_buffer_create(int ordinal, size_t bytes) {
+    if (ordinal < 0 || bytes == 0) {
+        last_error = "invalid device buffer allocation arguments";
+        return nullptr;
+    }
+    auto* buffer = new (std::nothrow) DeviceBuffer{};
+    if (!buffer) {
+        last_error = "host allocation for device buffer handle failed";
+        return nullptr;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(ordinal), "cudaSetDevice")) {
+        delete buffer;
+        return nullptr;
+    }
+    if (const int error = fail_cuda(cudaMalloc(&buffer->data, bytes), "cudaMalloc(device tensor)")) {
+        delete buffer;
+        return nullptr;
+    }
+    buffer->bytes = bytes;
+    buffer->ordinal = ordinal;
+    last_error.clear();
+    return buffer;
+}
+
+int h3_cuda_buffer_upload(void* opaque, const void* source, size_t bytes) {
+    auto* buffer = static_cast<DeviceBuffer*>(opaque);
+    if (!buffer || !source || bytes == 0 || bytes > buffer->bytes) {
+        last_error = "invalid device buffer upload arguments or size";
+        return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(buffer->ordinal), "cudaSetDevice")) return error;
+    if (const int error = fail_cuda(cudaMemcpy(buffer->data, source, bytes, cudaMemcpyHostToDevice), "cudaMemcpy(host to device)")) return error;
+    last_error.clear();
+    return 0;
+}
+
+int h3_cuda_buffer_download(void* opaque, void* destination, size_t bytes) {
+    auto* buffer = static_cast<DeviceBuffer*>(opaque);
+    if (!buffer || !destination || bytes == 0 || bytes > buffer->bytes) {
+        last_error = "invalid device buffer download arguments or size";
+        return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(buffer->ordinal), "cudaSetDevice")) return error;
+    if (const int error = fail_cuda(cudaMemcpy(destination, buffer->data, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy(device to host)")) return error;
+    last_error.clear();
+    return 0;
+}
+
+int h3_cuda_buffer_destroy(void* opaque) {
+    auto* buffer = static_cast<DeviceBuffer*>(opaque);
+    if (!buffer) return 0;
+    int result = 0;
+    if (buffer->data) {
+        if (const int error = fail_cuda(cudaSetDevice(buffer->ordinal), "cudaSetDevice")) result = error;
+        else result = fail_cuda(cudaFree(buffer->data), "cudaFree(device tensor)");
+    }
+    delete buffer;
+    if (result == 0) last_error.clear();
+    return result;
+}
+
+int h3_cuda_sgemm_f32(void* opaque_a, void* opaque_b, void* opaque_c, int m, int n, int k) {
+    auto* a = static_cast<DeviceBuffer*>(opaque_a);
+    auto* b = static_cast<DeviceBuffer*>(opaque_b);
+    auto* c = static_cast<DeviceBuffer*>(opaque_c);
+    if (!a || !b || !c || m <= 0 || n <= 0 || k <= 0) {
+        last_error = "invalid SGEMM arguments";
+        return -1;
+    }
+    const auto required_a = static_cast<size_t>(m) * static_cast<size_t>(k) * sizeof(float);
+    const auto required_b = static_cast<size_t>(k) * static_cast<size_t>(n) * sizeof(float);
+    const auto required_c = static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(float);
+    if (a->ordinal != b->ordinal || a->ordinal != c->ordinal ||
+        a->bytes < required_a || b->bytes < required_b || c->bytes < required_c) {
+        last_error = "SGEMM device buffers have mismatched devices or insufficient capacity";
+        return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(a->ordinal), "cudaSetDevice")) return error;
+
+    cublasHandle_t handle = nullptr;
+    if (const int error = fail_cublas(cublasCreate(&handle), "cublasCreate")) return error;
+    const float alpha = 1.0f, beta = 0.0f;
+    const auto status = cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+        m, n, k, &alpha, static_cast<const float*>(a->data), m,
+        static_cast<const float*>(b->data), k, &beta, static_cast<float*>(c->data), m);
+    int result = fail_cublas(status, "cublasSgemm");
+    if (result == 0) result = fail_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+    const auto destroy_status = cublasDestroy(handle);
+    if (result == 0) result = fail_cublas(destroy_status, "cublasDestroy");
+    if (result == 0) last_error.clear();
+    return result;
 }
 
 const char* h3_cuda_last_error(void) {
