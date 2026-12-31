@@ -14,6 +14,7 @@ use model::Architecture;
 use std::path::PathBuf;
 
 struct H3Studio {
+    app_paths: app_config::AppPaths,
     architecture: Architecture,
     logo_texture: Option<egui::TextureHandle>,
     checkpoint: Option<PathBuf>,
@@ -57,6 +58,7 @@ struct H3Studio {
 
 impl Default for H3Studio {
     fn default() -> Self {
+        let app_paths = app_config::AppPaths::initialize().expect("H3 Studio could not initialize its portable application directory");
         let (native_cuda, cuda_report) = match native_cuda::NativeCuda::load() {
             Ok(runtime) => {
                 let report = runtime.report().to_owned();
@@ -73,7 +75,8 @@ impl Default for H3Studio {
         let cuda_test_report = if let Some(runtime) = native_cuda.as_ref() {
             runtime.self_test().unwrap_or_else(|error| format!("cuBLAS self-test FAILED — {error:#}"))
         } else { "cuBLAS self-test unavailable because the CUDA backend did not load.".to_owned() };
-        Self {
+        let mut app = Self {
+            app_paths,
             architecture: Architecture::Fl2va,
             logo_texture: None,
             checkpoint: None,
@@ -113,7 +116,10 @@ impl Default for H3Studio {
             tensor_name: String::new(),
             uploaded_tensor: None,
             upload_report: "No checkpoint tensor uploaded.".to_owned(),
-        }
+        };
+        app.model_root = Some(app.app_paths.model_configs.clone());
+        app.reload_model_configs();
+        app
     }
 }
 
@@ -216,12 +222,6 @@ impl H3Studio {
             self.model_config_report = "No official H3 model root detected; transformer/VAE configs were not loaded.".to_owned();
             return;
         };
-        if let Err(error) = model::ensure_official_configs(repository_root, self.architecture) {
-            self.model_configs = None;
-            self.model_config_architecture = Some(self.architecture);
-            self.model_config_report = format!("WAN-GP MODEL IDENTIFIED, BUT OFFICIAL CONFIG DOWNLOAD FAILED — {error:#}");
-            return;
-        }
         let config_path = self.architecture.transformer_config_candidates().iter()
             .map(|relative| repository_root.join(relative))
             .find(|candidate| candidate.is_file());
@@ -319,7 +319,8 @@ impl H3Studio {
             return;
         }
         let (checkpoint_path, model_root) = Self::resolve_checkpoint_selection(&selected, self.architecture);
-        self.model_root = model_root;
+        let _selected_model_root = model_root;
+        self.model_root = Some(self.app_paths.model_configs.clone());
         self.reload_model_configs();
         match safetensors::MappedSafetensorsSet::open(&checkpoint_path) {
             Ok(mapped) => {
