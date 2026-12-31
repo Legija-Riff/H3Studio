@@ -124,7 +124,15 @@ impl H3Studio {
                 if component_dir.join("config.json").is_file() {
                     if let Some(root) = component_dir.parent() {
                         if Self::is_h3_model_root(root) {
-                            return (selected.to_path_buf(), Some(root.to_path_buf()));
+                            // Selecting one shard of a Hugging Face checkpoint must
+                            // map the complete indexed shard set, not silently load
+                            // only the clicked file.
+                            let has_index = component_dir.join("model.safetensors.index.json").is_file()
+                                || std::fs::read_dir(component_dir).ok().into_iter().flatten()
+                                    .filter_map(Result::ok)
+                                    .any(|entry| entry.file_name().to_string_lossy().ends_with(".safetensors.index.json"));
+                            let checkpoint = if has_index { component_dir.to_path_buf() } else { selected.to_path_buf() };
+                            return (checkpoint, Some(root.to_path_buf()));
                         }
                     }
                 }
