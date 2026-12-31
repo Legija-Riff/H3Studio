@@ -190,6 +190,56 @@ fn reorder_original_swiglu_projection(source: &[u8], ffn_size: usize, hidden_siz
     Ok(converted)
 }
 
+/// Metadata-only preflight for a pruned original-format H3 block.
+/// This deliberately performs no GPU allocation, so the complete stack can be
+/// checked before the first layer mutates either caller-owned activation buffer.
+fn validate_original_transformer_block_checkpoint(
+    checkpoint: &crate::safetensors::MappedSafetensorsSet,
+    layer_index: usize,
+    hidden_size: usize,
+    heads: usize,
+    ffn_size: usize,
+) -> Result<usize> {
+    let inner = heads.checked_mul(128).ok_or_else(|| anyhow!("attention width overflow"))?;
+    let suffix = format!("blocks.{layer_index}.norm1.weight");
+    let norm1 = checkpoint.find_unique_tensor_suffix(&suffix)?;
+    let prefix = norm1.strip_suffix(".norm1.weight")
+        .ok_or_else(|| anyhow!("resolved layer norm1 key has an unexpected suffix"))?;
+    let specs = [
+        ("norm1", norm1.to_owned(), "BF16", vec![hidden_size as u64]),
+        ("qkv", format!("{prefix}.attn.qkv_proj.weight"), "BF16", vec![(3 * inner) as u64, hidden_size as u64]),
+        ("q_norm", format!("{prefix}.attn.q_norm.weight"), "BF16", vec![128]),
+        ("k_norm", format!("{prefix}.attn.k_norm.weight"), "BF16", vec![128]),
+        ("attention output", format!("{prefix}.attn.out_proj.weight"), "BF16", vec![hidden_size as u64, inner as u64]),
+        ("norm2", format!("{prefix}.norm2.weight"), "BF16", vec![hidden_size as u64]),
+        ("FFN input", format!("{prefix}.mlp.fc1.weight"), "BF16", vec![(2 * ffn_size) as u64, hidden_size as u64]),
+        ("FFN output", format!("{prefix}.mlp.fc2.weight"), "BF16", vec![hidden_size as u64, ffn_size as u64]),
+    ];
+    for (role, name, dtype, shape) in specs {
+        let info = checkpoint.tensor_info(&name)
+            .ok_or_else(|| anyhow!("checkpoint is missing layer {layer_index} {role} tensor '{name}'"))?;
+        if info.dtype != dtype || info.shape != shape {
+            return Err(anyhow!("layer {layer_index} {role} tensor '{name}' has {} {:?}; expected {dtype} {:?}", info.dtype, info.shape, shape));
+        }
+    }
+    let adaln_weight_name = format!("{prefix}.adaln_proj.linear.weight");
+    let adaln_weight = checkpoint.tensor_info(&adaln_weight_name)
+        .ok_or_else(|| anyhow!("checkpoint is missing layer {layer_index} pruned AdaLN weight '{adaln_weight_name}'"))?;
+    let rank = adaln_weight.shape.get(1).copied().unwrap_or(0) as usize;
+    let output_size = 18usize.checked_mul(hidden_size).ok_or_else(|| anyhow!("AdaLN output dimension overflow"))?;
+    if adaln_weight.dtype != "F32" || adaln_weight.shape.len() != 2 ||
+        adaln_weight.shape[0] != output_size as u64 || !(1..=64).contains(&rank) {
+        return Err(anyhow!("layer {layer_index} AdaLN weight must be F32 [{output_size}, rank=1..64], found {} {:?}", adaln_weight.dtype, adaln_weight.shape));
+    }
+    let adaln_bias_name = format!("{prefix}.adaln_proj.linear.bias");
+    let adaln_bias = checkpoint.tensor_info(&adaln_bias_name)
+        .ok_or_else(|| anyhow!("checkpoint is missing layer {layer_index} pruned AdaLN bias '{adaln_bias_name}'"))?;
+    if adaln_bias.dtype != "F32" || adaln_bias.shape != vec![output_size as u64] {
+        return Err(anyhow!("layer {layer_index} AdaLN bias must be F32 [{output_size}], found {} {:?}", adaln_bias.dtype, adaln_bias.shape));
+    }
+    Ok(rank)
+}
+
 pub struct NativeCuda {
     _library: Arc<Library>,
     self_test: SelfTest,
@@ -793,6 +843,18 @@ impl NativeCuda {
         }
         if table.ordinal != ordinal {
             return Err(anyhow!("pruned AdaLN table and transformer stack must use the same GPU"));
+        }
+
+        // Validate every layer's tensor inventory and AdaLN rank before the first
+        // GPU weight upload or activation write. A malformed late layer must not
+        // leave a partially executed stack in the caller's hidden buffers.
+        for layer_index in 0..layer_count {
+            let rank = validate_original_transformer_block_checkpoint(
+                checkpoint, layer_index, hidden_size, heads, ffn_size,
+            )?;
+            if table.shape[1] != rank as u64 {
+                return Err(anyhow!("layer {layer_index} AdaLN rank {rank} does not match checkpoint table rank {}", table.shape[1]));
+            }
         }
 
         let mut current = hidden_a;
