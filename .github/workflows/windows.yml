@@ -1,16 +1,23 @@
 name: Windows build
 on:
   push:
+    branches: ["**"]
   pull_request:
+    branches: ["main"]
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test
-      - run: cargo build --release
+      - name: Test
+        run: cargo test
+      - name: Build release
+        run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
           name: h3-studio-windows-x64
           path: target/release/h3-studio.exe
+          if-no-files-found: error
