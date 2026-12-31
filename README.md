@@ -25,7 +25,7 @@ Diffusers is a design reference for modular pipeline orchestration, not a runtim
 
 ## Portable deployment boundary
 
-The release will bundle only the redistributable CUDA/cuBLAS runtime DLLs required by the backend, built and packaged from one pinned CUDA Toolkit version. Users will not need the CUDA Toolkit or nvcc installed. They **will** need a compatible NVIDIA driver and supported Microsoft Visual C++ runtime. The driver-provided `nvcuda.dll` must never be bundled.
+The release will bundle only the redistributable CUDA/cuBLAS runtime DLLs required by the backend, built and packaged from one pinned CUDA Toolkit version. Users will not need the CUDA Toolkit or nvcc installed. The package also carries the matching app-local Microsoft Visual C++ runtime DLLs. Users need a compatible NVIDIA display driver only; the driver-provided `nvcuda.dll` must never be bundled.
 
 The native backend is initially pinned to CUDA 12.8.1 and targets common NVIDIA architectures including SM 86 (RTX 3060). Runtime DLL versions must not be mixed across toolkit releases.
 
