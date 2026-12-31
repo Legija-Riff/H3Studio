@@ -214,7 +214,7 @@ fn reorder_original_swiglu_projection(source: &[u8], ffn_size: usize, hidden_siz
 /// Metadata-only preflight for a pruned original-format H3 block.
 /// This deliberately performs no GPU allocation, so the complete stack can be
 /// checked before the first layer mutates either caller-owned activation buffer.
-fn validate_original_transformer_block_checkpoint(
+fn validate_pruned_transformer_block_checkpoint(
     checkpoint: &crate::safetensors::MappedSafetensorsSet,
     layer_index: usize,
     hidden_size: usize,
@@ -694,11 +694,11 @@ impl NativeCuda {
         self.upload_f32_tensor(checkpoint, name, ordinal)
     }
 
-    /// Loads one layer from the original MiniMax H3 block naming scheme.
+    /// Loads one layer from the WanGP-style pruned MiniMax-H3 checkpoint layout.
     /// QKV is explicitly split according to the selected source layout, and the
-    /// original [gate; value] FFN rows are reordered to native [value; gate].
-    /// All source tensors must be present in this mapped safetensors file.
-    pub fn load_original_transformer_block_weights(
+    /// source [gate; value] FFN rows are reordered to native [value; gate].
+    /// The per-layer AdaLN projection and shared FP32 timestep table are required.
+    pub fn load_pruned_transformer_block_weights(
         &self,
         checkpoint: &crate::safetensors::MappedSafetensorsSet,
         layer_index: usize,
@@ -1070,7 +1070,7 @@ impl NativeCuda {
         // GPU weight upload or activation write. A malformed late layer must not
         // leave a partially executed stack in the caller's hidden buffers.
         for layer_index in 0..layer_count {
-            let rank = validate_original_transformer_block_checkpoint(
+            let rank = validate_pruned_transformer_block_checkpoint(
                 checkpoint, layer_index, hidden_size, heads, ffn_size,
             )?;
             if table.shape[1] != rank as u64 {
@@ -1092,7 +1092,7 @@ impl NativeCuda {
             let next = if current.handle == hidden_a.handle { hidden_b } else { hidden_a };
             // The weight set and generated modulation are intentionally scoped to this
             // iteration. They are dropped before the next layer is uploaded.
-            let weights = self.load_original_transformer_block_weights(
+            let weights = self.load_pruned_transformer_block_weights(
                 checkpoint, layer_index, ordinal, hidden_size, heads, ffn_size, qkv_layout,
             )?;
             let modulation = self.generate_pruned_adaln_from_device(
