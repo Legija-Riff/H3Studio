@@ -218,6 +218,19 @@ impl MappedSafetensorsSet {
         self.tensor_names.iter().map(String::as_str)
     }
 
+    /// Finds exactly one tensor whose full name equals `suffix` or ends in `.{suffix}`.
+    /// This supports checkpoint-wide model prefixes without silently choosing among matches.
+    pub fn find_unique_tensor_suffix(&self, suffix: &str) -> Result<&str> {
+        let mut matches = self.tensor_names.iter()
+            .filter(|name| name.as_str() == suffix || name.ends_with(&format!(".{suffix}")));
+        let first = matches.next().map(String::as_str)
+            .ok_or_else(|| anyhow::anyhow!("checkpoint has no tensor matching suffix '{suffix}'"))?;
+        if matches.next().is_some() {
+            anyhow::bail!("checkpoint has multiple tensors matching suffix '{suffix}'; refusing an ambiguous lookup");
+        }
+        Ok(first)
+    }
+
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
         let shard = *self.tensor_to_shard.get(name)
             .with_context(|| format!("tensor {name} does not exist in the mapped checkpoint set"))?;
