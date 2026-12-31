@@ -180,6 +180,12 @@ mod tests {
     }
 
     #[test]
+    fn architecture_config_paths_are_task_specific() {
+        assert_eq!(Architecture::Fl2va.transformer_config_relative_path(), "transformer/config.json");
+        assert_eq!(Architecture::Ref2va.transformer_config_relative_path(), "transformer_ref/config.json");
+    }
+
+    #[test]
     fn parses_official_transformer_config_contract() {
         let config = H3TransformerConfig::from_json(OFFICIAL_CONFIG).unwrap();
         assert_eq!(config.hidden_size, 5376);
