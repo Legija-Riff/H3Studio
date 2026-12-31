@@ -1,6 +1,7 @@
 #include "h3_cuda.h"
 
 #include <cuda_runtime.h>
+#include <cuda_bf16.h>
 #include <cublas_v2.h>
 
 #include <cmath>
@@ -18,6 +19,30 @@ struct DeviceBuffer {
     size_t bytes = 0;
     int ordinal = -1;
 };
+
+__global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloat16* weight, __nv_bfloat16* output, int columns, float epsilon) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ float partial[256];
+    float sum = 0.0f;
+    for (int col = tid; col < columns; col += blockDim.x) {
+        const float value = __bfloat162float(input[static_cast<size_t>(row) * columns + col]);
+        sum += value * value;
+    }
+    partial[tid] = sum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) partial[tid] += partial[tid + stride];
+        __syncthreads();
+    }
+    const float inverse_rms = rsqrtf(partial[0] / static_cast<float>(columns) + epsilon);
+    for (int col = tid; col < columns; col += blockDim.x) {
+        const size_t index = static_cast<size_t>(row) * columns + col;
+        const float value = __bfloat162float(input[index]);
+        const float scale = __bfloat162float(weight[col]);
+        output[index] = __float2bfloat16_rn(value * inverse_rms * scale);
+    }
+}
 
 int fail_cuda(cudaError_t status, const char* operation) {
     if (status == cudaSuccess) return 0;
@@ -243,3 +268,23 @@ uint32_t h3_cuda_abi_version(void) {
 }
 
 }
+int h3_cuda_rmsnorm_bf16(void* opaque_input, void* opaque_weight, void* opaque_output, int rows, int columns, float epsilon) {
+    auto* input = static_cast<DeviceBuffer*>(opaque_input);
+    auto* weight = static_cast<DeviceBuffer*>(opaque_weight);
+    auto* output = static_cast<DeviceBuffer*>(opaque_output);
+    if (!input || !weight || !output || rows <= 0 || columns <= 0 || !std::isfinite(epsilon) || epsilon <= 0.0f) {
+        last_error = "invalid BF16 RMSNorm arguments"; return -1;
+    }
+    const size_t matrix_bytes = static_cast<size_t>(rows) * static_cast<size_t>(columns) * sizeof(uint16_t);
+    const size_t weight_bytes = static_cast<size_t>(columns) * sizeof(uint16_t);
+    if (input->ordinal != weight->ordinal || input->ordinal != output->ordinal || input->bytes < matrix_bytes || output->bytes < matrix_bytes || weight->bytes < weight_bytes) {
+        last_error = "BF16 RMSNorm buffers have mismatched devices or insufficient capacity"; return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(input->ordinal), "cudaSetDevice")) return error;
+    rmsnorm_bf16_kernel<<<rows, 256>>>(static_cast<const __nv_bfloat16*>(input->data), static_cast<const __nv_bfloat16*>(weight->data), static_cast<__nv_bfloat16*>(output->data), columns, epsilon);
+    if (const int error = fail_cuda(cudaGetLastError(), "RMSNorm kernel launch")) return error;
+    if (const int error = fail_cuda(cudaDeviceSynchronize(), "RMSNorm kernel synchronize")) return error;
+    last_error.clear();
+    return 0;
+}
+
