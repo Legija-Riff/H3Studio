@@ -132,9 +132,11 @@ impl H3Studio {
 
     fn checkpoint_stack_compatibility(mapped: &safetensors::MappedSafetensorsSet) -> &'static str {
         let has_pruned_blocks = mapped.find_unique_tensor_suffix("blocks.0.norm1.weight").is_ok();
+        let has_pruned_adaln = mapped.find_unique_tensor_suffix("blocks.0.adaln_proj.linear.weight").is_ok() &&
+            mapped.find_unique_tensor_suffix("blocks.0.adaln_proj.linear.bias").is_ok();
         let has_adaln_table = mapped.find_unique_tensor_suffix("adaln_t_table").is_ok();
-        if has_pruned_blocks && has_adaln_table {
-            "PRUNED H3 STACK LAYOUT DETECTED — per-layer AdaLN projections and shared timestep table are present."
+        if has_pruned_blocks && has_pruned_adaln && has_adaln_table {
+            "PRUNED H3 KEY LAYOUT DETECTED — first-block AdaLN keys and shared timestep table found; full per-layer shape/dtype preflight runs before inference."
         } else if mapped.find_unique_tensor_suffix("transformer_blocks.0.norm1.weight").is_ok() {
             "DIFFUSERS H3 LAYOUT — checkpoint is structurally valid, but the current native pruned stack loader expects WanGP-style blocks.* keys and adaln_t_table."
         } else if has_pruned_blocks {
