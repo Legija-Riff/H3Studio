@@ -28,7 +28,7 @@ install(TARGETS h3_cuda
 )
 install(RUNTIME_DEPENDENCY_SET h3_cuda_runtime_deps
   DIRECTORIES "${CUDAToolkit_BIN_DIR}"
-  PRE_EXCLUDE_REGEXES "api-ms-win-.*" "ext-ms-win-.*"
+  PRE_EXCLUDE_REGEXES "api-ms-.*" "ext-ms-.*"
   POST_EXCLUDE_REGEXES ".*[Ww]indows[/\\\\]System32[/\\\\].*" ".*[Ww]indows[/\\\\]SysWOW64[/\\\\].*"
   RUNTIME DESTINATION .
 )
