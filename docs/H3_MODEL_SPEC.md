@@ -132,6 +132,8 @@ Reference conversion contract: https://github.com/huggingface/diffusers/blob/mai
 8. FL2VA end-to-end video+audio.
 9. Ref2VA reference conditioning and end-to-end output.
 
+The native configuration layer now parses the official transformer, visual VAE and audio VAE JSON contracts, validates supported architecture layouts, and retains the VAE per-channel latent normalization statistics. These readers do not yet execute the VAEs or load the Qwen3-VL encoder.
+
 No UI control should claim model loading or generation until the corresponding native milestone passes.
 
 ## Transformer execution semantics verified against the reference implementation
