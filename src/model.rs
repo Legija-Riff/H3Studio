@@ -539,6 +539,15 @@ mod tests {
         let restored = config.denormalize_latents(&normalized, 1).unwrap();
         assert_eq!(restored, latent);
         assert!(config.normalize_latents(&latent, 0).is_err());
+
+        let mut batched = vec![0.0f32; 96];
+        batched[0] = 5.0;
+        batched[1] = 7.0;
+        batched[48] = 9.0;
+        batched[49] = 11.0;
+        let batched_normalized = config.normalize_latents(&batched, 2).unwrap();
+        assert_eq!(&batched_normalized[..2], &[2.0, 3.0]);
+        assert_eq!(&batched_normalized[48..50], &[4.0, 5.0]);
     }
 
     #[test]
