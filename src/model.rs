@@ -145,6 +145,214 @@ impl H3TransformerConfig {
     }
 }
 
+fn required_usize(root: &serde_json::Value, key: &str) -> Result<usize> {
+    let value = root.get(key).and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| anyhow!("model config is missing nonnegative integer '{key}'"))?;
+    usize::try_from(value).map_err(|_| anyhow!("model config value '{key}' exceeds addressable range"))
+}
+
+fn required_f32(root: &serde_json::Value, key: &str) -> Result<f32> {
+    let value = root.get(key).and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| anyhow!("model config is missing numeric '{key}'"))? as f32;
+    if !value.is_finite() { return Err(anyhow!("model config value '{key}' must be finite")); }
+    Ok(value)
+}
+
+fn required_string(root: &serde_json::Value, key: &str) -> Result<String> {
+    root.get(key).and_then(serde_json::Value::as_str).map(str::to_owned)
+        .ok_or_else(|| anyhow!("model config is missing string '{key}'"))
+}
+
+fn required_usize_vec(root: &serde_json::Value, key: &str) -> Result<Vec<usize>> {
+    let values = root.get(key).and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("model config is missing array '{key}'"))?;
+    values.iter().enumerate().map(|(index, value)| {
+        let raw = value.as_u64().ok_or_else(|| anyhow!("model config '{key}[{index}]' must be a nonnegative integer"))?;
+        usize::try_from(raw).map_err(|_| anyhow!("model config '{key}[{index}]' exceeds addressable range"))
+    }).collect()
+}
+
+fn required_f32_vec(root: &serde_json::Value, key: &str) -> Result<Vec<f32>> {
+    let values = root.get(key).and_then(serde_json::Value::as_array)
+        .ok_or_else(|| anyhow!("model config is missing array '{key}'"))?;
+    values.iter().enumerate().map(|(index, value)| {
+        let raw = value.as_f64().ok_or_else(|| anyhow!("model config '{key}[{index}]' must be numeric"))? as f32;
+        if !raw.is_finite() { return Err(anyhow!("model config '{key}[{index}]' must be finite")); }
+        Ok(raw)
+    }).collect()
+}
+
+/// H3 visual VAE configuration, including the per-channel latent normalization
+/// vectors. These values must come from the selected model's config, never defaults.
+#[derive(Clone, Debug, PartialEq)]
+pub struct H3VisualVaeConfig {
+    pub latent_channels: usize,
+    pub block_out_channels: Vec<usize>,
+    pub layers_per_block: usize,
+    pub spatial_downsample_factors: Vec<usize>,
+    pub temporal_downsample_factors: Vec<usize>,
+    pub norm_num_groups: usize,
+    pub norm_eps: f32,
+    pub spatial_padding_mode: String,
+    pub decoder_num_layers: usize,
+    pub decoder_num_attention_heads: usize,
+    pub decoder_attention_head_dim: usize,
+    pub decoder_num_register_tokens: usize,
+    pub decoder_ffn_mult: usize,
+    pub decoder_rope_theta: f32,
+    pub decoder_rope_dim_ratio: f32,
+    pub decoder_norm_eps: f32,
+    pub clip_length: usize,
+    pub token_drop: usize,
+    pub latents_mean: Vec<f32>,
+    pub latents_std: Vec<f32>,
+}
+
+impl H3VisualVaeConfig {
+    pub fn from_json(source: &str) -> Result<Self> {
+        let root: serde_json::Value = serde_json::from_str(source).context("parsing H3 visual VAE config JSON")?;
+        if root.get("_class_name").and_then(serde_json::Value::as_str) != Some("AutoencoderKLMiniMaxH3") {
+            return Err(anyhow!("unsupported H3 visual VAE config class"));
+        }
+        let config = Self {
+            latent_channels: required_usize(&root, "latent_channels")?,
+            block_out_channels: required_usize_vec(&root, "block_out_channels")?,
+            layers_per_block: required_usize(&root, "layers_per_block")?,
+            spatial_downsample_factors: required_usize_vec(&root, "spatial_downsample_factors")?,
+            temporal_downsample_factors: required_usize_vec(&root, "temporal_downsample_factors")?,
+            norm_num_groups: required_usize(&root, "norm_num_groups")?,
+            norm_eps: required_f32(&root, "norm_eps")?,
+            spatial_padding_mode: required_string(&root, "spatial_padding_mode")?,
+            decoder_num_layers: required_usize(&root, "decoder_num_layers")?,
+            decoder_num_attention_heads: required_usize(&root, "decoder_num_attention_heads")?,
+            decoder_attention_head_dim: required_usize(&root, "decoder_attention_head_dim")?,
+            decoder_num_register_tokens: required_usize(&root, "decoder_num_register_tokens")?,
+            decoder_ffn_mult: required_usize(&root, "decoder_ffn_mult")?,
+            decoder_rope_theta: required_f32(&root, "decoder_rope_theta")?,
+            decoder_rope_dim_ratio: required_f32(&root, "decoder_rope_dim_ratio")?,
+            decoder_norm_eps: required_f32(&root, "decoder_norm_eps")?,
+            clip_length: required_usize(&root, "clip_length")?,
+            token_drop: required_usize(&root, "token_drop")?,
+            latents_mean: required_f32_vec(&root, "latents_mean")?,
+            latents_std: required_f32_vec(&root, "latents_std")?,
+        };
+        config.validate_supported()?;
+        Ok(config)
+    }
+
+    pub fn load(model_root: &Path) -> Result<Self> {
+        let path = model_root.join("vae/config.json");
+        let source = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_json(&source).with_context(|| format!("validating {}", path.display()))
+    }
+
+    pub fn validate_supported(&self) -> Result<()> {
+        let spatial_factor = self.spatial_downsample_factors.iter().try_fold(1usize, |total, value| total.checked_mul(*value))
+            .ok_or_else(|| anyhow!("H3 visual VAE spatial downsample product overflow"))?;
+        let temporal_factor = self.temporal_downsample_factors.iter().try_fold(1usize, |total, value| total.checked_mul(*value))
+            .ok_or_else(|| anyhow!("H3 visual VAE temporal downsample product overflow"))?;
+        if self.latent_channels != 24 || self.block_out_channels.len() != 6 ||
+            self.spatial_downsample_factors.len() != self.block_out_channels.len() ||
+            self.temporal_downsample_factors.len() != self.block_out_channels.len() ||
+            self.block_out_channels.iter().any(|value| *value == 0) ||
+            self.spatial_downsample_factors.iter().any(|value| *value == 0) ||
+            self.temporal_downsample_factors.iter().any(|value| *value == 0) ||
+            spatial_factor != 16 || temporal_factor != 4 ||
+            self.layers_per_block == 0 || self.norm_num_groups == 0 ||
+            self.spatial_padding_mode != "reflect" ||
+            self.decoder_num_layers != 36 || self.decoder_num_attention_heads != 32 ||
+            self.decoder_attention_head_dim == 0 || self.decoder_ffn_mult == 0 ||
+            !self.norm_eps.is_finite() || self.norm_eps <= 0.0 ||
+            !self.decoder_norm_eps.is_finite() || self.decoder_norm_eps <= 0.0 ||
+            !self.decoder_rope_theta.is_finite() || self.decoder_rope_theta <= 0.0 ||
+            !self.decoder_rope_dim_ratio.is_finite() || !(0.0..=1.0).contains(&self.decoder_rope_dim_ratio) ||
+            self.clip_length == 0 || self.latents_mean.len() != 24 || self.latents_std.len() != 24 ||
+            self.latents_mean.iter().any(|value| !value.is_finite()) ||
+            self.latents_std.iter().any(|value| !value.is_finite() || *value <= 0.0) {
+            return Err(anyhow!("visual VAE config is outside the supported MiniMax-H3 architecture"));
+        }
+        Ok(())
+    }
+}
+
+/// H3 audio VAE configuration, including the per-channel latent normalization vectors.
+#[derive(Clone, Debug, PartialEq)]
+pub struct H3AudioVaeConfig {
+    pub encoder_dim: usize,
+    pub encoder_rates: Vec<usize>,
+    pub latent_dim: usize,
+    pub latent_channels: usize,
+    pub decoder_dim: usize,
+    pub decoder_rates: Vec<usize>,
+    pub decoder_kernel_sizes: Vec<usize>,
+    pub num_attention_heads: usize,
+    pub resblock_kernel_sizes: Vec<usize>,
+    pub resblock_dilation_sizes: Vec<Vec<usize>>,
+    pub sampling_rate: usize,
+    pub latents_mean: Vec<f32>,
+    pub latents_std: Vec<f32>,
+}
+
+impl H3AudioVaeConfig {
+    pub fn from_json(source: &str) -> Result<Self> {
+        let root: serde_json::Value = serde_json::from_str(source).context("parsing H3 audio VAE config JSON")?;
+        if root.get("_class_name").and_then(serde_json::Value::as_str) != Some("AutoencoderKLMiniMaxH3Audio") {
+            return Err(anyhow!("unsupported H3 audio VAE config class"));
+        }
+        let dilation_values = root.get("resblock_dilation_sizes").and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow!("H3 audio VAE config is missing resblock_dilation_sizes"))?;
+        let resblock_dilation_sizes = dilation_values.iter().enumerate().map(|(row, values)| {
+            let values = values.as_array().ok_or_else(|| anyhow!("resblock_dilation_sizes[{row}] must be an array"))?;
+            values.iter().enumerate().map(|(column, value)| {
+                let raw = value.as_u64().ok_or_else(|| anyhow!("resblock_dilation_sizes[{row}][{column}] must be a nonnegative integer"))?;
+                usize::try_from(raw).map_err(|_| anyhow!("resblock dilation value exceeds addressable range"))
+            }).collect::<Result<Vec<_>>>()
+        }).collect::<Result<Vec<_>>>()?;
+        let config = Self {
+            encoder_dim: required_usize(&root, "encoder_dim")?,
+            encoder_rates: required_usize_vec(&root, "encoder_rates")?,
+            latent_dim: required_usize(&root, "latent_dim")?,
+            latent_channels: required_usize(&root, "latent_channels")?,
+            decoder_dim: required_usize(&root, "decoder_dim")?,
+            decoder_rates: required_usize_vec(&root, "decoder_rates")?,
+            decoder_kernel_sizes: required_usize_vec(&root, "decoder_kernel_sizes")?,
+            num_attention_heads: required_usize(&root, "num_attention_heads")?,
+            resblock_kernel_sizes: required_usize_vec(&root, "resblock_kernel_sizes")?,
+            resblock_dilation_sizes,
+            sampling_rate: required_usize(&root, "sampling_rate")?,
+            latents_mean: required_f32_vec(&root, "latents_mean")?,
+            latents_std: required_f32_vec(&root, "latents_std")?,
+        };
+        config.validate_supported()?;
+        Ok(config)
+    }
+
+    pub fn load(model_root: &Path) -> Result<Self> {
+        let path = model_root.join("audio_vae/config.json");
+        let source = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_json(&source).with_context(|| format!("validating {}", path.display()))
+    }
+
+    pub fn validate_supported(&self) -> Result<()> {
+        if self.encoder_dim == 0 || self.encoder_rates != [2, 4, 4, 5, 5] ||
+            self.latent_dim != 2048 || self.latent_channels != 32 || self.decoder_dim == 0 ||
+            self.decoder_rates != [5, 5, 2, 2, 2, 2, 2] ||
+            self.decoder_kernel_sizes.len() != self.decoder_rates.len() ||
+            self.decoder_kernel_sizes.iter().any(|value| *value == 0) ||
+            self.num_attention_heads != 8 ||
+            self.resblock_kernel_sizes.is_empty() ||
+            self.resblock_dilation_sizes.len() != self.resblock_kernel_sizes.len() ||
+            self.resblock_dilation_sizes.iter().any(|row| row.len() != 3 || row.iter().any(|value| *value == 0)) ||
+            self.sampling_rate != 32000 ||
+            self.latents_mean.len() != 32 || self.latents_std.len() != 32 ||
+            self.latents_mean.iter().any(|value| !value.is_finite()) ||
+            self.latents_std.iter().any(|value| !value.is_finite() || *value <= 0.0) {
+            return Err(anyhow!("audio VAE config is outside the supported MiniMax-H3 architecture"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
