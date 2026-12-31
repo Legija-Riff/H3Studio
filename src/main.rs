@@ -398,6 +398,7 @@ impl eframe::App for H3Studio {
                             Err(error) => {
                                 self.native_cuda = None;
                                 self.cuda_report = format!("CUDA unavailable: {error:#}");
+                                self.cuda_test_report = format!("cuBLAS self-test unavailable: {error:#}");
                                 self.gpu_memory_report = "VRAM unavailable".to_owned();
                             }
                         }
