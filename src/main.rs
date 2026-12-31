@@ -668,23 +668,21 @@ impl eframe::App for H3Studio {
                                 ui.end_row();
                             });
                             egui::CollapsingHeader::new("Long-video windowing").default_open(false).show(ui, |ui| {
-                                egui::Grid::new("generation_window_grid").num_columns(3).spacing([14.0, 8.0]).show(ui, |ui| {
+                                egui::Grid::new("generation_window_grid").num_columns(4).spacing([14.0, 8.0]).striped(true).show(ui, |ui| {
                                     ui.label("Window size");
                                     ui.add(egui::DragValue::new(&mut self.generation.sliding_window_size).clamp_range(17..=362).suffix(" frames"));
                                     ui.label("Overlap");
-                                    ui.end_row();
-                                    ui.label("Overlap");
                                     ui.add(egui::DragValue::new(&mut self.generation.sliding_window_overlap).clamp_range(1..=107).suffix(" frames"));
-                                    ui.label("Discard tail");
                                     ui.end_row();
                                     ui.label("Discard tail");
                                     ui.add(egui::DragValue::new(&mut self.generation.discard_last_frames).clamp_range(0..=30).suffix(" frames"));
-                                    ui.label("H3 overlap");
+                                    ui.label(" ");
+                                    ui.label(" ");
                                     ui.end_row();
                                 });
                                 ui.small("WanGP rounds overlap values to H3-compatible increments; common values are 1, 18, 35 and 52 frames.");
                             });
-                        });;
+                        });
         
                     });
                 });
