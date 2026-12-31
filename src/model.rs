@@ -354,6 +354,26 @@ impl H3AudioVaeConfig {
     }
 }
 
+/// Complete public H3 component configuration set for one selected task.
+/// FL2VA and Ref2VA use task-specific transformer config paths; both share the
+/// published visual/audio VAE config directories in the official model layout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct H3ModelConfigBundle {
+    pub transformer: H3TransformerConfig,
+    pub visual_vae: H3VisualVaeConfig,
+    pub audio_vae: H3AudioVaeConfig,
+}
+
+impl H3ModelConfigBundle {
+    pub fn load(model_root: &Path, architecture: Architecture) -> Result<Self> {
+        Ok(Self {
+            transformer: H3TransformerConfig::load_for_architecture(model_root, architecture)?,
+            visual_vae: H3VisualVaeConfig::load(model_root)?,
+            audio_vae: H3AudioVaeConfig::load(model_root)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
