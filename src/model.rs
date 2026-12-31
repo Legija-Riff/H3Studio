@@ -21,7 +21,7 @@ impl Architecture {
     pub fn transformer_config_candidates(self) -> &'static [&'static str] {
         match self {
             Self::Fl2va => &["FL2VA/transformer/config.json", "transformer/config.json"],
-            Self::Ref2va => &["Ref2VA/transformer/config.json", "transformer_ref/config.json", "Ref2VA/transformer_ref/config.json"],
+            Self::Ref2va => &["Ref2VA/transformer/config.json", "transformer/config.json", "transformer_ref/config.json", "Ref2VA/transformer_ref/config.json"],
         }
     }
 }
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn architecture_config_paths_are_task_specific() {
         assert_eq!(Architecture::Fl2va.transformer_config_candidates(), &["FL2VA/transformer/config.json", "transformer/config.json"]);
-        assert_eq!(Architecture::Ref2va.transformer_config_candidates(), &["Ref2VA/transformer/config.json", "transformer_ref/config.json", "Ref2VA/transformer_ref/config.json"]);
+        assert_eq!(Architecture::Ref2va.transformer_config_candidates(), &["Ref2VA/transformer/config.json", "transformer/config.json", "transformer_ref/config.json", "Ref2VA/transformer_ref/config.json"]);
     }
 
     #[test]
