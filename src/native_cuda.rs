@@ -119,9 +119,9 @@ impl NativeCuda {
             let a = (self.buffer_create)(0, bytes);
             if a.is_null() { return Err(anyhow!("CUDA tensor A allocation failed: {}", read_error(self.last_error))); }
             let b = (self.buffer_create)(0, bytes);
-            if b.is_null() { (self.buffer_destroy)(a); return Err(anyhow!("CUDA tensor B allocation failed: {}", read_error(self.last_error))); }
+            if b.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(a); return Err(anyhow!("CUDA tensor B allocation failed: {error}")); }
             let c = (self.buffer_create)(0, bytes);
-            if c.is_null() { (self.buffer_destroy)(b); (self.buffer_destroy)(a); return Err(anyhow!("CUDA tensor C allocation failed: {}", read_error(self.last_error))); }
+            if c.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(b); (self.buffer_destroy)(a); return Err(anyhow!("CUDA tensor C allocation failed: {error}")); }
             let result = (|| -> Result<()> {
                 let status = (self.buffer_upload)(a, a_host.as_ptr().cast(), bytes);
                 if status != 0 { return Err(anyhow!("tensor A upload failed ({status}): {}", read_error(self.last_error))); }
