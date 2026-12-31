@@ -65,6 +65,13 @@ jobs:
         run: cmake -S native -B build/native -A x64 -T "cuda=$env:CUDA_PATH" -DCUDAToolkit_ROOT="$env:CUDA_PATH" -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90"
       - name: Build native CUDA backend
         run: cmake --build build/native --config Release
+      - name: Verify native CUDA DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dll = "build/native/Release/h3_cuda.dll"
+          if (!(Test-Path $dll)) { throw "Native CUDA build completed without producing $dll" }
+          Get-Item $dll | Select-Object FullName, Length
       - name: Stage portable CUDA runtime
         run: cmake --install build/native --config Release --prefix dist/native
       - name: Assemble standalone Windows package
