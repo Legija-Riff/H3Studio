@@ -534,22 +534,37 @@ impl NativeCuda {
 
     pub fn transformer_block_smoke_test(&self) -> Result<String> {
         if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
-        fn bf16(value: f32) -> u16 { let bits=value.to_bits(); ((bits+0x7fff+((bits>>16)&1))>>16) as u16 }
-        fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32)<<16) }
-        const TOKENS: usize = 2;
+        fn bf16(value: f32) -> u16 {
+            let bits = value.to_bits();
+            ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+        }
+        fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
+        const TOKENS: usize = 1;
         const HIDDEN: usize = 128;
         const HEADS: usize = 1;
         const FFN: usize = 64;
-        let hidden_host: Vec<u16> = (0..TOKENS*HIDDEN).map(|i| bf16((i % 17) as f32 / 8.0 - 1.0)).collect();
+
+        // The attention branch is deliberately zeroed. The FFN branch is a sparse,
+        // non-identity probe: hidden[0] feeds the value projection, hidden[1] feeds
+        // the gate projection, and the first FFN output is added to hidden[0].
+        let mut hidden_host = vec![bf16(0.0); TOKENS * HIDDEN];
+        hidden_host[0] = bf16(1.0);
+        hidden_host[1] = bf16(2.0);
         let norm_host = vec![bf16(1.0); HIDDEN];
-        let zero_mod = vec![bf16(0.0); TOKENS*HIDDEN];
-        let zero_qkv = vec![bf16(0.0); HIDDEN*HEADS*128];
+        let zero_mod = vec![bf16(0.0); TOKENS * HIDDEN];
+        let mut gate_mlp_host = zero_mod.clone();
+        gate_mlp_host[0] = bf16(0.5);
+        let zero_qkv = vec![bf16(0.0); HIDDEN * HEADS * 128];
         let qk_norm = vec![bf16(1.0); 128];
-        let positions = [0i32,0,0, 1,0,0];
-        let zero_out = vec![bf16(0.0); HIDDEN*HEADS*128];
-        let zero_ffn_in = vec![bf16(0.0); 2*FFN*HIDDEN];
-        let zero_ffn_out = vec![bf16(0.0); HIDDEN*FFN];
-        let mut output_host = vec![0u16; TOKENS*HIDDEN];
+        let positions = [0i32, 0, 0];
+        let zero_out = vec![bf16(0.0); HIDDEN * HEADS * 128];
+        let mut ffn_in_host = vec![bf16(0.0); 2 * FFN * HIDDEN];
+        ffn_in_host[0] = bf16(1.0);
+        ffn_in_host[FFN * HIDDEN + 1] = bf16(1.0);
+        let mut ffn_out_host = vec![bf16(0.0); HIDDEN * FFN];
+        ffn_out_host[0] = bf16(1.0);
+        let mut output_host = vec![0u16; TOKENS * HIDDEN];
+
         let mut handles: Vec<*mut c_void> = Vec::new();
         let result = unsafe {
             (|| -> Result<String> {
@@ -561,26 +576,27 @@ impl NativeCuda {
                     if status != 0 { return Err(anyhow!("H3 block {label} upload failed ({status}): {}", read_error(self.last_error))); }
                     Ok(handle)
                 };
-                let hidden = upload(hidden_host.as_ptr().cast(), hidden_host.len()*2, "hidden")?;
-                let norm1 = upload(norm_host.as_ptr().cast(), norm_host.len()*2, "norm1")?;
-                let shift_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "shift_msa")?;
-                let scale_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "scale_msa")?;
-                let gate_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "gate_msa")?;
-                let q_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len()*2, "q_weight")?;
-                let k_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len()*2, "k_weight")?;
-                let v_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len()*2, "v_weight")?;
-                let q_norm = upload(qk_norm.as_ptr().cast(), qk_norm.len()*2, "q_norm")?;
-                let k_norm = upload(qk_norm.as_ptr().cast(), qk_norm.len()*2, "k_norm")?;
+                let hidden = upload(hidden_host.as_ptr().cast(), hidden_host.len() * 2, "hidden")?;
+                let norm1 = upload(norm_host.as_ptr().cast(), norm_host.len() * 2, "norm1")?;
+                let shift_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "shift_msa")?;
+                let scale_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "scale_msa")?;
+                let gate_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "gate_msa")?;
+                let q_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len() * 2, "q_weight")?;
+                let k_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len() * 2, "k_weight")?;
+                let v_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len() * 2, "v_weight")?;
+                let q_norm = upload(qk_norm.as_ptr().cast(), qk_norm.len() * 2, "q_norm")?;
+                let k_norm = upload(qk_norm.as_ptr().cast(), qk_norm.len() * 2, "k_norm")?;
                 let position_buffer = upload(positions.as_ptr().cast(), std::mem::size_of_val(&positions), "positions")?;
-                let out_weight = upload(zero_out.as_ptr().cast(), zero_out.len()*2, "out_weight")?;
-                let norm2 = upload(norm_host.as_ptr().cast(), norm_host.len()*2, "norm2")?;
-                let shift_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "shift_mlp")?;
-                let scale_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "scale_mlp")?;
-                let gate_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "gate_mlp")?;
-                let ffn_in = upload(zero_ffn_in.as_ptr().cast(), zero_ffn_in.len()*2, "ffn_in")?;
-                let ffn_out = upload(zero_ffn_out.as_ptr().cast(), zero_ffn_out.len()*2, "ffn_out")?;
+                let out_weight = upload(zero_out.as_ptr().cast(), zero_out.len() * 2, "out_weight")?;
+                let norm2 = upload(norm_host.as_ptr().cast(), norm_host.len() * 2, "norm2")?;
+                let shift_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "shift_mlp")?;
+                let scale_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "scale_mlp")?;
+                let gate_mlp = upload(gate_mlp_host.as_ptr().cast(), gate_mlp_host.len() * 2, "gate_mlp")?;
+                let ffn_in = upload(ffn_in_host.as_ptr().cast(), ffn_in_host.len() * 2, "ffn_in")?;
+                let ffn_out = upload(ffn_out_host.as_ptr().cast(), ffn_out_host.len() * 2, "ffn_out")?;
                 drop(upload);
-                let output = (self.buffer_create)(0, output_host.len()*2);
+
+                let output = (self.buffer_create)(0, output_host.len() * 2);
                 if output.is_null() { return Err(anyhow!("H3 block output allocation failed: {}", read_error(self.last_error))); }
                 handles.push(output);
                 let args = TransformerBlockArgs {
@@ -593,18 +609,38 @@ impl NativeCuda {
                 };
                 let status = (self.transformer_block_bf16)(&args);
                 if status != 0 { return Err(anyhow!("native H3 transformer block failed ({status}): {}", read_error(self.last_error))); }
-                let status = (self.buffer_download)(output, output_host.as_mut_ptr().cast(), output_host.len()*2);
+                let status = (self.buffer_download)(output, output_host.as_mut_ptr().cast(), output_host.len() * 2);
                 if status != 0 { return Err(anyhow!("H3 block output download failed ({status}): {}", read_error(self.last_error))); }
                 Ok("native block executed".to_owned())
             })()
         };
         unsafe { for handle in handles.into_iter().rev() { (self.buffer_destroy)(handle); } }
         result?;
+
+        // Independent CPU reference, with BF16 rounding at every native kernel boundary.
+        let input = hidden_host.iter().copied().map(from_bf16).collect::<Vec<_>>();
+        let mean_square = input.iter().map(|x| x * x).sum::<f32>() / HIDDEN as f32;
+        let inverse_rms = (mean_square + 1e-5).sqrt().recip();
+        let normalized_value = from_bf16(bf16(input[0] * inverse_rms));
+        let normalized_gate = from_bf16(bf16(input[1] * inverse_rms));
+        let silu = from_bf16(bf16(normalized_gate / (1.0 + (-normalized_gate).exp())));
+        let ffn_activation = from_bf16(bf16(normalized_value * silu));
+        let projected = from_bf16(bf16(ffn_activation));
+        let gated_update = from_bf16(bf16(projected * from_bf16(gate_mlp_host[0])));
+        let expected_first = from_bf16(bf16(input[0] + gated_update));
         let actual = output_host.iter().copied().map(from_bf16).collect::<Vec<_>>();
-        let expected = hidden_host.iter().copied().map(from_bf16).collect::<Vec<_>>();
-        let max_error = actual.iter().zip(expected.iter()).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
-        if max_error > 0.01 { return Err(anyhow!("H3 block gated-residual smoke test changed the identity path; max error {max_error:.6}")); }
-        Ok(format!("PASS — native H3 block executed all stages (QKV, QK RMSNorm, 3-axis RoPE, packed attention, AdaLN, SwiGLU and both residuals); zero-gate identity check max error {max_error:.6}"))
+        let max_error = actual.iter().zip(input.iter()).enumerate()
+            .map(|(index, (got, original))| {
+                let expected = if index == 0 { expected_first } else { *original };
+                (got - expected).abs()
+            }).fold(0.0f32, f32::max);
+        if max_error > 0.02 {
+            return Err(anyhow!("H3 block nontrivial FFN reference mismatch: expected hidden[0]={expected_first}, received {}, max error {max_error:.6}", actual[0]));
+        }
+        if (actual[0] - input[0]).abs() < 0.01 {
+            return Err(anyhow!("H3 block FFN parity probe unexpectedly followed the identity path"));
+        }
+        Ok(format!("PASS — native H3 block nontrivial FFN parity probe; hidden[0] {} → {}; max error {max_error:.6}", input[0], actual[0]))
     }
 
     pub fn self_test(&self) -> Result<String> {
