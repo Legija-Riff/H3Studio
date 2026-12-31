@@ -79,6 +79,15 @@ impl Drop for DeviceTensor {
     }
 }
 
+/// Row layout used by fused QKV tensors in published H3 checkpoint formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OriginalQkvLayout {
+    /// MiniMaxAI/H3 source shards: [head0 Q,K,V; head1 Q,K,V; ...].
+    InterleavedPerHead,
+    /// Published single-file exports: [all Q; all K; all V].
+    Stacked,
+}
+
 /// Explicit checkpoint key mapping for one H3 transformer layer.
 /// Names are supplied by the model-specific indexer; no checkpoint naming scheme is guessed.
 /// `ffn_in_weight` must already be converted to Diffusers SwiGLU `[value; gate]` row order.
@@ -226,35 +235,146 @@ impl NativeCuda {
         Ok((free_bytes, total_bytes))
     }
 
-    pub fn upload_bf16_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensors, name: &str, ordinal: i32) -> Result<DeviceTensor> {
-        let info = checkpoint.tensor_info(name).with_context(|| format!("tensor {name} does not exist in the selected checkpoint"))?;
-        if info.dtype != "BF16" {
-            return Err(anyhow!("tensor {name} has dtype {}; this upload path currently accepts BF16 tensors only", info.dtype));
-        }
-        let bytes = checkpoint.tensor_bytes(name)?;
-        if bytes.is_empty() { return Err(anyhow!("tensor {name} has an empty payload")); }
+    fn upload_bf16_payload(&self, bytes: &[u8], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
+        if bytes.is_empty() { return Err(anyhow!("tensor {label} has an empty payload")); }
         let (free_bytes, total_bytes) = self.memory_info(ordinal)?;
         const RESERVED_BYTES: usize = 256 * 1024 * 1024;
         let upload_budget = free_bytes.saturating_sub(RESERVED_BYTES);
         if bytes.len() > upload_budget {
-            return Err(anyhow!("tensor {name} needs {:.2} GiB, but GPU {ordinal} has {:.2} GiB free; {:.0} MiB is reserved for runtime/workspace (total VRAM {:.2} GiB)", bytes.len() as f64 / 1_073_741_824.0, free_bytes as f64 / 1_073_741_824.0, RESERVED_BYTES as f64 / 1_048_576.0, total_bytes as f64 / 1_073_741_824.0));
+            return Err(anyhow!("tensor {label} needs {:.2} GiB, but GPU {ordinal} has {:.2} GiB free; {:.0} MiB is reserved for runtime/workspace (total VRAM {:.2} GiB)", bytes.len() as f64 / 1_073_741_824.0, free_bytes as f64 / 1_073_741_824.0, RESERVED_BYTES as f64 / 1_048_576.0, total_bytes as f64 / 1_073_741_824.0));
         }
         let handle = unsafe { (self.buffer_create)(ordinal, bytes.len()) };
         if handle.is_null() {
-            return Err(anyhow!("GPU allocation for tensor {name} ({} bytes) failed: {}", bytes.len(), unsafe { read_error(self.last_error) }));
+            return Err(anyhow!("GPU allocation for tensor {label} ({} bytes) failed: {}", bytes.len(), unsafe { read_error(self.last_error) }));
         }
         let status = unsafe { (self.buffer_upload)(handle, bytes.as_ptr().cast(), bytes.len()) };
         if status != 0 {
             let error = unsafe { read_error(self.last_error) };
             unsafe { (self.buffer_destroy)(handle); }
-            return Err(anyhow!("uploading tensor {name} to GPU failed ({status}): {error}"));
+            return Err(anyhow!("uploading tensor {label} to GPU failed ({status}): {error}"));
         }
         Ok(DeviceTensor {
             _library: Arc::clone(&self._library),
             handle,
             destroy: self.buffer_destroy,
             bytes: bytes.len(),
-            shape: info.shape.clone(),
+            shape,
+        })
+    }
+
+    pub fn upload_bf16_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensors, name: &str, ordinal: i32) -> Result<DeviceTensor> {
+        let info = checkpoint.tensor_info(name).with_context(|| format!("tensor {name} does not exist in the selected checkpoint"))?;
+        if info.dtype != "BF16" {
+            return Err(anyhow!("tensor {name} has dtype {}; this upload path currently accepts BF16 tensors only", info.dtype));
+        }
+        self.upload_bf16_payload(checkpoint.tensor_bytes(name)?, info.shape.clone(), ordinal, name)
+    }
+
+    /// Loads one layer from the original MiniMax H3 block naming scheme.
+    /// QKV is explicitly split according to the selected source layout, and the
+    /// original [gate; value] FFN rows are reordered to native [value; gate].
+    /// All source tensors must be present in this mapped safetensors file.
+    pub fn load_original_transformer_block_weights(
+        &self,
+        checkpoint: &crate::safetensors::MappedSafetensors,
+        layer_index: usize,
+        ordinal: i32,
+        hidden_size: usize,
+        heads: usize,
+        ffn_size: usize,
+        qkv_layout: OriginalQkvLayout,
+    ) -> Result<TransformerBlockWeights> {
+        if hidden_size == 0 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
+            return Err(anyhow!("invalid H3 transformer dimensions: hidden={hidden_size}, heads={heads}, ffn={ffn_size}"));
+        }
+        let inner = heads.checked_mul(128).ok_or_else(|| anyhow!("attention width overflow"))?;
+        let prefix = format!("blocks.{layer_index}");
+        let names = [
+            ("norm1_weight", format!("{prefix}.norm1.weight"), vec![hidden_size as u64]),
+            ("qkv_weight", format!("{prefix}.attn.qkv_proj.weight"), vec![(3 * inner) as u64, hidden_size as u64]),
+            ("q_norm_weight", format!("{prefix}.attn.q_norm.weight"), vec![128]),
+            ("k_norm_weight", format!("{prefix}.attn.k_norm.weight"), vec![128]),
+            ("out_weight", format!("{prefix}.attn.out_proj.weight"), vec![hidden_size as u64, inner as u64]),
+            ("norm2_weight", format!("{prefix}.norm2.weight"), vec![hidden_size as u64]),
+            ("ffn_in_weight", format!("{prefix}.mlp.fc1.weight"), vec![(2 * ffn_size) as u64, hidden_size as u64]),
+            ("ffn_out_weight", format!("{prefix}.mlp.fc2.weight"), vec![hidden_size as u64, ffn_size as u64]),
+        ];
+        let mut total_bytes = 0usize;
+        for (role, name, expected_shape) in &names {
+            let info = checkpoint.tensor_info(name)
+                .ok_or_else(|| anyhow!("checkpoint is missing {role} tensor '{name}'"))?;
+            if info.dtype != "BF16" {
+                return Err(anyhow!("{role} tensor '{name}' must be BF16, found {}", info.dtype));
+            }
+            if info.shape.as_slice() != expected_shape.as_slice() {
+                return Err(anyhow!("{role} tensor '{name}' has shape {:?}; expected {:?}", info.shape, expected_shape));
+            }
+            let bytes = usize::try_from(info.end - info.start)
+                .map_err(|_| anyhow!("{role} tensor '{name}' exceeds addressable memory"))?;
+            total_bytes = total_bytes.checked_add(bytes)
+                .ok_or_else(|| anyhow!("transformer block weight byte count overflow"))?;
+        }
+        let (free_bytes, total_vram) = self.memory_info(ordinal)?;
+        const RESERVED_BYTES: usize = 512 * 1024 * 1024;
+        let available = free_bytes.saturating_sub(RESERVED_BYTES);
+        if total_bytes > available {
+            return Err(anyhow!("one original H3 block needs {:.2} GiB of BF16 weights, but GPU {ordinal} has {:.2} GiB available after a 512 MiB reserve (free {:.2} GiB / total {:.2} GiB)", total_bytes as f64 / 1_073_741_824.0, available as f64 / 1_073_741_824.0, free_bytes as f64 / 1_073_741_824.0, total_vram as f64 / 1_073_741_824.0));
+        }
+
+        let norm1_weight = self.upload_bf16_tensor(checkpoint, &names[0].1, ordinal)?;
+        let q_norm_weight = self.upload_bf16_tensor(checkpoint, &names[2].1, ordinal)?;
+        let k_norm_weight = self.upload_bf16_tensor(checkpoint, &names[3].1, ordinal)?;
+        let out_weight = self.upload_bf16_tensor(checkpoint, &names[4].1, ordinal)?;
+        let norm2_weight = self.upload_bf16_tensor(checkpoint, &names[5].1, ordinal)?;
+
+        let qkv_bytes = checkpoint.tensor_bytes(&names[1].1)?;
+        let row_bytes = hidden_size.checked_mul(2).ok_or_else(|| anyhow!("QKV row byte count overflow"))?;
+        let projection_bytes = inner.checked_mul(row_bytes).ok_or_else(|| anyhow!("QKV projection byte count overflow"))?;
+        let mut projections = Vec::with_capacity(3);
+        for projection in 0..3 {
+            let mut converted = vec![0u8; projection_bytes];
+            for head in 0..heads {
+                for row in 0..128 {
+                    let source_row = match qkv_layout {
+                        OriginalQkvLayout::InterleavedPerHead => head * 3 * 128 + projection * 128 + row,
+                        OriginalQkvLayout::Stacked => projection * inner + head * 128 + row,
+                    };
+                    let destination_row = head * 128 + row;
+                    let source_start = source_row * row_bytes;
+                    let destination_start = destination_row * row_bytes;
+                    converted[destination_start..destination_start + row_bytes]
+                        .copy_from_slice(&qkv_bytes[source_start..source_start + row_bytes]);
+                }
+            }
+            projections.push(self.upload_bf16_payload(
+                &converted,
+                vec![inner as u64, hidden_size as u64],
+                ordinal,
+                &format!("{}.attn.{}_proj.weight", prefix, ["q", "k", "v"][projection]),
+            )?);
+        }
+        let q_weight = projections.remove(0);
+        let k_weight = projections.remove(0);
+        let v_weight = projections.remove(0);
+
+        let ffn_source = checkpoint.tensor_bytes(&names[6].1)?;
+        let half_bytes = ffn_size.checked_mul(hidden_size).and_then(|n| n.checked_mul(2))
+            .ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
+        let mut ffn_converted = vec![0u8; half_bytes * 2];
+        ffn_converted[..half_bytes].copy_from_slice(&ffn_source[half_bytes..]);
+        ffn_converted[half_bytes..].copy_from_slice(&ffn_source[..half_bytes]);
+        let ffn_in_weight = self.upload_bf16_payload(
+            &ffn_converted,
+            vec![(2 * ffn_size) as u64, hidden_size as u64],
+            ordinal,
+            &format!("{prefix}.mlp.fc1.weight (value/gate reordered)"),
+        )?;
+        let ffn_out_weight = self.upload_bf16_tensor(checkpoint, &names[7].1, ordinal)?;
+
+        Ok(TransformerBlockWeights {
+            norm1_weight, q_weight, k_weight, v_weight, q_norm_weight, k_norm_weight,
+            out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
+            hidden_size, heads, ffn_size, total_bytes,
         })
     }
 
