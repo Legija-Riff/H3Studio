@@ -707,6 +707,64 @@ impl NativeCuda {
         )
     }
 
+    /// Executes the full pruned H3 transformer stack while keeping only one layer's weights resident.
+    /// Hidden states ping-pong between caller-owned GPU buffers; each layer's weights are
+    /// released before the next layer is loaded, which is required for 12 GiB-class GPUs.
+    pub fn run_pruned_transformer_stack<'a>(
+        &self,
+        checkpoint: &crate::safetensors::MappedSafetensorsSet,
+        table: &DeviceTensor,
+        hidden_a: &'a DeviceTensor,
+        hidden_b: &'a DeviceTensor,
+        positions: &DeviceTensor,
+        timesteps: &[f32],
+        modality_tags: &[i32],
+        layer_count: usize,
+        ordinal: i32,
+        hidden_size: usize,
+        heads: usize,
+        ffn_size: usize,
+        qkv_layout: OriginalQkvLayout,
+        epsilon: f32,
+        rope_theta: f32,
+    ) -> Result<&'a DeviceTensor> {
+        if !(1..=50).contains(&layer_count) {
+            return Err(anyhow!("pruned H3 transformer stack must contain 1..50 layers"));
+        }
+        if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 4096 {
+            return Err(anyhow!("pruned H3 stack requires matching timestep/tag arrays with 1..4096 tokens"));
+        }
+        let expected_hidden_shape = vec![timesteps.len() as u64, hidden_size as u64];
+        for (label, tensor) in [("hidden_a", hidden_a), ("hidden_b", hidden_b)] {
+            if tensor.ordinal != ordinal || tensor.shape != expected_hidden_shape ||
+                tensor.bytes < timesteps.len().saturating_mul(hidden_size).saturating_mul(2) {
+                return Err(anyhow!("{label} must be a BF16 [tokens, hidden] buffer on GPU {ordinal}"));
+            }
+        }
+        if hidden_a.handle == hidden_b.handle {
+            return Err(anyhow!("H3 transformer stack requires two distinct ping-pong hidden buffers"));
+        }
+        if table.ordinal != ordinal {
+            return Err(anyhow!("pruned AdaLN table and transformer stack must use the same GPU"));
+        }
+
+        let mut current = hidden_a;
+        for layer_index in 0..layer_count {
+            let next = if current.handle == hidden_a.handle { hidden_b } else { hidden_a };
+            // The weight set is intentionally scoped to this iteration. Its DeviceTensor
+            // fields are dropped before the next layer is uploaded.
+            let weights = self.load_original_transformer_block_weights(
+                checkpoint, layer_index, ordinal, hidden_size, heads, ffn_size, qkv_layout,
+            )?;
+            self.run_pruned_transformer_block(
+                &weights, table, current, positions, next, timesteps, modality_tags,
+                epsilon, rope_theta,
+            )?;
+            current = next;
+        }
+        Ok(current)
+    }
+
     /// Executes one transformer block using a resident static weight set and per-token conditioning.
     pub fn run_transformer_block(
         &self,
