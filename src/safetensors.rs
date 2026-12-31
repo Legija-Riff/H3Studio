@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use memmap2::{Mmap, MmapOptions};
 use serde_json::Value;
-use std::{collections::{BTreeMap, HashMap}, fs::File, io::{Read, Write}, path::Path};
+use std::{collections::{BTreeMap, HashMap}, fs::File, io::{Read, Write}, path::{Path, PathBuf}};
 
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
@@ -144,6 +144,87 @@ fn inspect_file(file: &mut File) -> Result<Inspection> {
     })
 }
 
+/// A zero-copy index over one checkpoint file or every safetensors shard in a directory.
+/// Each shard remains memory-mapped independently; tensor payloads are not concatenated in RAM.
+pub struct MappedSafetensorsSet {
+    shards: Vec<MappedSafetensors>,
+    tensor_to_shard: HashMap<String, usize>,
+    tensor_names: Vec<String>,
+    summary: String,
+}
+
+impl MappedSafetensorsSet {
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut paths: Vec<PathBuf> = if path.is_file() {
+            vec![path.to_path_buf()]
+        } else if path.is_dir() {
+            let mut files = std::fs::read_dir(path)
+                .with_context(|| format!("listing checkpoint directory {}", path.display()))?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|candidate| {
+                    candidate.is_file() && candidate.extension()
+                        .and_then(|extension| extension.to_str())
+                        .map(|extension| extension.eq_ignore_ascii_case("safetensors") || extension.eq_ignore_ascii_case("sft"))
+                        .unwrap_or(false)
+                })
+                .collect::<Vec<_>>();
+            files.sort();
+            files
+        } else {
+            bail!("checkpoint path is neither a file nor a directory: {}", path.display());
+        };
+        paths.sort();
+        if paths.is_empty() {
+            bail!("no .safetensors or .sft files found in {}", path.display());
+        }
+
+        let mut shards = Vec::with_capacity(paths.len());
+        let mut tensor_to_shard = HashMap::new();
+        let mut tensor_names = Vec::new();
+        let mut summaries = Vec::with_capacity(paths.len());
+        for shard_path in &paths {
+            let shard = MappedSafetensors::open(shard_path)?;
+            let shard_index = shards.len();
+            for name in shard.tensor_names() {
+                if tensor_to_shard.insert(name.to_owned(), shard_index).is_some() {
+                    bail!("duplicate tensor name '{name}' appears in more than one checkpoint shard");
+                }
+                tensor_names.push(name.to_owned());
+            }
+            summaries.push(format!("{}: {} tensors", shard_path.file_name().unwrap_or_default().to_string_lossy(), shard.tensor_count()));
+            shards.push(shard);
+        }
+        tensor_names.sort();
+        let tensor_count = tensor_names.len();
+        let summary = format!(
+            "Shards: {} | Tensors: {}\n{}",
+            shards.len(),
+            tensor_count,
+            summaries.join("\n")
+        );
+        Ok(Self { shards, tensor_to_shard, tensor_names, summary })
+    }
+
+    pub fn shard_count(&self) -> usize { self.shards.len() }
+    pub fn tensor_count(&self) -> usize { self.tensor_names.len() }
+    pub fn summary(&self) -> &str { &self.summary }
+
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        let shard = *self.tensor_to_shard.get(name)?;
+        self.shards.get(shard)?.tensor_info(name)
+    }
+
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensor_names.iter().map(String::as_str)
+    }
+
+    pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        let shard = *self.tensor_to_shard.get(name)
+            .with_context(|| format!("tensor {name} does not exist in the mapped checkpoint set"))?;
+        self.shards[shard].tensor_bytes(name)
+    }
+}
+
 impl MappedSafetensors {
     /// Maps a validated checkpoint into virtual memory. Payload pages are faulted in by the OS only when accessed.
     pub fn open(path: &Path) -> Result<Self> {
@@ -237,5 +318,44 @@ mod tests {
         }), &[0u8; 12]);
         assert!(inspect(&p).unwrap_err().to_string().contains("not contiguous"));
         let _ = std::fs::remove_file(p);
+    }
+}
+
+
+#[cfg(test)]
+mod shard_set_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn maps_multiple_shards_without_merging_payloads() {
+        let directory = std::env::temp_dir().join(format!("h3studio_shard_set_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let first = directory.join("model-00001-of-00002.safetensors");
+        let second = directory.join("model-00002-of-00002.safetensors");
+        write_safetensors(&first, json!({"layer0.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}), &[1,2]);
+        write_safetensors(&second, json!({"layer1.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}), &[3,4]);
+
+        let mapped = MappedSafetensorsSet::open(&directory).unwrap();
+        assert_eq!(mapped.shard_count(), 2);
+        assert_eq!(mapped.tensor_count(), 2);
+        assert_eq!(mapped.tensor_info("layer1.weight").unwrap().dtype, "BF16");
+        assert_eq!(mapped.tensor_bytes("layer0.weight").unwrap(), &[1,2]);
+        assert_eq!(mapped.tensor_bytes("layer1.weight").unwrap(), &[3,4]);
+        drop(mapped);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicate_tensor_names_across_shards() {
+        let directory = std::env::temp_dir().join(format!("h3studio_duplicate_shards_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let first = directory.join("a.safetensors");
+        let second = directory.join("b.safetensors");
+        let header = json!({"same.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}});
+        write_safetensors(&first, header.clone(), &[1,2]);
+        write_safetensors(&second, header, &[3,4]);
+        assert!(MappedSafetensorsSet::open(&directory).unwrap_err().to_string().contains("duplicate tensor name"));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }
