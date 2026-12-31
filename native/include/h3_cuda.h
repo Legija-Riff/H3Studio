@@ -80,6 +80,9 @@ typedef struct h3_cuda_transformer_block_args {
     float rope_theta;
 } h3_cuda_transformer_block_args;
 
+/* Pruned H3 AdaLN: interpolate FP32 timestep table, project per modality, emit FP32 shift/scale and BF16 gates. */
+H3_CUDA_API int h3_cuda_adaln_from_table_f32(void* table, void* timesteps, void* modality_tags, void* projection_weight, void* projection_bias, void* shift_msa, void* scale_msa, void* gate_msa, void* shift_mlp, void* scale_mlp, void* gate_mlp, int tokens, int hidden_size, int rank, int grid_size);
+
 /* One native H3 block: RMSNorm/AdaLN, QKV, QK norm, 3-axis RoPE, full self-attention,
    gated attention residual, RMSNorm/AdaLN, SwiGLU FFN and gated FFN residual. */
 H3_CUDA_API int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args);
