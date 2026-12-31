@@ -39,9 +39,10 @@ jobs:
           $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$short"
           if (!(Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) { throw "nvcc.exe was not installed at $cudaPath" }
           "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "CudaToolkitDir=$cudaPath\" | Out-File -FilePath $env:GITHUB_ENV -Append
           "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Configure native CUDA backend
-        run: cmake -S native -B build/native -A x64 -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90"
+        run: cmake -S native -B build/native -A x64 -DCMAKE_CUDA_COMPILER="$env:CUDA_PATH/bin/nvcc.exe" -DCUDAToolkit_ROOT="$env:CUDA_PATH" -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90"
       - name: Build native CUDA backend
         run: cmake --build build/native --config Release
       - name: Stage portable CUDA runtime
