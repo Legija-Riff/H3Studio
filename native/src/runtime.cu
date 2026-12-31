@@ -348,12 +348,49 @@ int h3_cuda_gemm_bf16(void* opaque_a, void* opaque_b, void* opaque_c, int m, int
     return result;
 }
 
+int h3_cuda_linear_bf16(void* opaque_input, void* opaque_weight, void* opaque_output,
+    int rows, int in_features, int out_features) {
+    auto* input = static_cast<DeviceBuffer*>(opaque_input);
+    auto* weight = static_cast<DeviceBuffer*>(opaque_weight);
+    auto* output = static_cast<DeviceBuffer*>(opaque_output);
+    if (!input || !weight || !output || rows <= 0 || in_features <= 0 || out_features <= 0) {
+        last_error = "invalid BF16 linear projection arguments";
+        return -1;
+    }
+    const size_t input_bytes = static_cast<size_t>(rows) * static_cast<size_t>(in_features) * sizeof(uint16_t);
+    const size_t weight_bytes = static_cast<size_t>(out_features) * static_cast<size_t>(in_features) * sizeof(uint16_t);
+    const size_t output_bytes = static_cast<size_t>(rows) * static_cast<size_t>(out_features) * sizeof(uint16_t);
+    if (input->ordinal != weight->ordinal || input->ordinal != output->ordinal ||
+        input->bytes < input_bytes || weight->bytes < weight_bytes || output->bytes < output_bytes) {
+        last_error = "BF16 linear buffers have mismatched devices or insufficient capacity";
+        return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(input->ordinal), "cudaSetDevice")) return error;
+    cublasHandle_t handle = nullptr;
+    if (const int error = fail_cublas(cublasCreate(&handle), "cublasCreate")) return error;
+    const float alpha = 1.0f, beta = 0.0f;
+    // Safetensors stores nn.Linear.weight as [out_features, in_features].
+    // Row-major X @ W^T is column-major W @ X^T.
+    const auto status = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_features, rows, in_features, &alpha,
+        weight->data, CUDA_R_16BF, in_features,
+        input->data, CUDA_R_16BF, in_features,
+        &beta, output->data, CUDA_R_16BF, out_features,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    int result = fail_cublas(status, "cublasGemmEx(BF16 Linear)");
+    if (result == 0) result = fail_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+    const auto destroy_status = cublasDestroy(handle);
+    if (result == 0) result = fail_cublas(destroy_status, "cublasDestroy");
+    if (result == 0) last_error.clear();
+    return result;
+}
+
 const char* h3_cuda_last_error(void) {
     return last_error.c_str();
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010006u;
+    return 0x00010007u;
 }
 
 }
