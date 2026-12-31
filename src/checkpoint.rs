@@ -205,3 +205,98 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+
+/// WanGP component inventory. Each component is discovered independently; VAE
+/// and text-encoder weights are never merged into the transformer checkpoint.
+#[derive(Clone, Debug, Default)]
+pub struct WanGpComponents {
+    pub transformer: Option<std::path::PathBuf>,
+    pub visual_vae: Option<std::path::PathBuf>,
+    pub audio_vae: Option<std::path::PathBuf>,
+    pub text_encoder: Option<std::path::PathBuf>,
+    pub report: String,
+}
+
+pub fn discover_wangp_components(root: &std::path::Path) -> WanGpComponents {
+    use std::{collections::BTreeSet, fs, path::{Path, PathBuf}};
+    fn collect(dir: &Path, depth: usize, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
+        if depth > 5 { return; }
+        let Ok(entries) = fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path.clone());
+                collect(&path, depth + 1, files, dirs);
+            } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("sft")) {
+                files.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    collect(root, 0, &mut files, &mut dirs);
+    files.sort();
+    dirs.sort();
+    let find_named = |names: &[&str]| files.iter().find(|path| {
+        path.file_name().and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| names.iter().any(|expected| name.eq_ignore_ascii_case(expected)))
+    }).cloned();
+    let visual_vae = find_named(&[
+        "MiniMax-H3-video_vae_fp16.safetensors",
+        "minimax_h3_video_vae_fp8mix.safetensors",
+        "minimax_h3_video_vae_qkv_split_int8_convrot.safetensors",
+        "minimax_h3_lightvae_lite_bf16.safetensors",
+        "minimax_h3_lightvae_qkv_split_lite_int8_convrot.safetensors",
+        "minimax_h3_sol_vae_int8_convrot.safetensors",
+        "h3_livevae_decoder_int8_convrot.safetensors",
+    ]);
+    let audio_vae = find_named(&["MiniMax-H3-audio_vae_fp32.safetensors"]);
+    let text_encoder = find_named(&[
+        "Qwen3-VL-32B-Instruct-layer50_bf16.safetensors",
+        "Qwen3-VL-32B-Instruct-layer50_quanto_bf16_int8.safetensors",
+        "qwen3vl-32B-MiniMax-H3-Q2_K.gguf",
+        "qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf",
+    ]);
+    let mut transformer_candidates = Vec::<PathBuf>::new();
+    // WanGP transformer checkpoints are often one file. Identify them by
+    // transformer-specific tensor keys, not by a fragile basename assumption.
+    for path in &files {
+        if let Ok(header) = crate::safetensors::inspect(path) {
+            let names: BTreeSet<&str> = header.tensors.iter().map(|tensor| tensor.name.as_str()).collect();
+            let has = |suffix: &str| names.iter().any(|name| *name == suffix || name.ends_with(&format!(".{suffix}")));
+            if (has("blocks.0.norm1.weight") || has("transformer_blocks.0.norm1.weight"))
+                && has("video_patch_proj.weight") {
+                transformer_candidates.push(path.clone());
+            }
+        }
+    }
+    // Indexed Hugging Face/WanGP shard directories are treated as one component.
+    for dir in &dirs {
+        if dir.join("model.safetensors.index.json").is_file()
+            || fs::read_dir(dir).ok().into_iter().flatten().flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".safetensors.index.json")) {
+            if let Ok(mapped) = MappedSafetensorsSet::open(dir) {
+                let has = |suffix: &str| mapped.find_unique_tensor_suffix(suffix).is_ok();
+                if has("video_patch_proj.weight") &&
+                    (has("blocks.0.norm1.weight") || has("transformer_blocks.0.norm1.weight")) {
+                    transformer_candidates.push(dir.clone());
+                }
+            }
+        }
+    }
+    transformer_candidates.sort();
+    transformer_candidates.dedup();
+    let transformer = if transformer_candidates.len() == 1 { transformer_candidates.into_iter().next() } else { None };
+    let mut lines = vec![format!("WanGP model directory: {}", root.display())];
+    lines.push(match transformer.as_ref() {
+        Some(path) => format!("Transformer: {}", path.display()),
+        None if transformer_candidates.is_empty() => "Transformer: NOT FOUND (no transformer anchor tensors detected)".to_owned(),
+        None => format!("Transformer: AMBIGUOUS ({} candidates; choose manually)", transformer_candidates.len()),
+    });
+    for (label, path) in [("Visual VAE", &visual_vae), ("Audio VAE", &audio_vae), ("Text encoder", &text_encoder)] {
+        lines.push(path.as_ref().map(|p| format!("{label}: {}", p.display())).unwrap_or_else(|| format!("{label}: NOT FOUND")));
+    }
+    lines.push("Discovery is metadata/path identification only; it does not load weights or enable inference.".to_owned());
+    WanGpComponents { transformer, visual_vae, audio_vae, text_encoder, report: lines.join("\n") }
+}
