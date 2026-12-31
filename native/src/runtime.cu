@@ -13,6 +13,12 @@
 namespace {
 thread_local std::string last_error;
 
+struct DeviceBuffer {
+    void* data = nullptr;
+    size_t bytes = 0;
+    int ordinal = -1;
+};
+
 int fail_cuda(cudaError_t status, const char* operation) {
     if (status == cudaSuccess) return 0;
     last_error = std::string(operation) + ": " + cudaGetErrorString(status);
