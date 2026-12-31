@@ -40,7 +40,7 @@ The upstream transformer/config.json and transformer_ref/config.json currently d
 
 FL2VA and Ref2VA share these published transformer dimensions, but use task-specific transformer weights and conditioning behavior. Do not infer that their weight files are interchangeable.
 
-The native implementation must reproduce the actual upstream block ordering, modality-specific normalization/AdaLN, projections, shared attention/FFN, rotary embeddings, masking and latent packing. Dimensions alone are not a sufficient implementation specification.
+The native implementation must reproduce the actual upstream block ordering, modality-specific normalization/AdaLN, projections, shared attention/FFN, rotary embeddings, masking and latent packing. The native block ABI accepts preselected per-row AdaLN shift/scale/gate tensors; timestep embedding and modality-table projection are not yet implemented in the native pipeline. Dimensions alone are not a sufficient implementation specification.
 
 ## Text encoder configuration
 
@@ -112,7 +112,7 @@ Do not advertise RTX 3060 inference as supported until the complete model can ex
 2. CUDA device buffers, pinned host buffers, streams and events.
 3. Numerically tested BF16/FP16/FP8/INT8 GEMM and H3-specific fused operations.
 4. Qwen3-VL tokenizer/processor parity and text/vision encoder.
-5. One H3 transformer block with reference tensor comparisons, using the reference attention kernel only as a correctness baseline; replace it with a tiled/FlashAttention kernel before long-sequence production use.
+5. Native BF16 H3 transformer-block orchestration is now wired: pre-RMSNorm, precomputed per-row AdaLN, Q/K/V projections, Q/K RMSNorm, 3-axis RoPE, packed full self-attention, output projection and gated residual, then second RMSNorm/AdaLN, packed SwiGLU FFN, output projection and gated residual. The current smoke test checks the zero-gate identity path; next compare each intermediate and final tensor against the upstream PyTorch reference. Replace the reference attention kernel with tiled/FlashAttention before long-sequence production use.
 6. Full FL2VA transformer and its video/audio scheduler path.
 7. Visual and audio VAE encode/decode parity.
 8. FL2VA end-to-end video+audio.
