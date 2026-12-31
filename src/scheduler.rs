@@ -142,5 +142,8 @@ mod tests {
         assert!(scheduler.step(&[1.0], &[1.0, 2.0]).is_err());
         assert!(scheduler.step(&[f32::NAN], &[1.0]).is_err());
         assert!(scheduler.step(&[1.0], &[f32::INFINITY]).is_err());
+        let mut overflow = H3Scheduler::new(3, 1.0).unwrap();
+        assert!(overflow.step(&[f32::MAX], &[f32::MAX]).is_err());
+        assert_eq!(overflow.step_index(), 0);
     }
 }
