@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dtype;
+mod checkpoint;
 mod model;
 mod safetensors;
 mod native_cuda;
@@ -186,11 +187,21 @@ impl H3Studio {
         self.reload_model_configs();
         match safetensors::MappedSafetensorsSet::open(&checkpoint_path) {
             Ok(mapped) => {
+                let compatibility = Self::checkpoint_stack_compatibility(&mapped);
+                let component_report = if compatibility.starts_with("PRUNED H3 KEY LAYOUT") {
+                    match self.model_configs.as_ref() {
+                        Some(configs) => checkpoint::validate_pruned_h3_components(&mapped, &configs.transformer)
+                            .unwrap_or_else(|error| format!("PRUNED H3 COMPONENT PREFLIGHT FAILED — {error:#}")),
+                        None => "Component preflight skipped: select the official H3 model root so its transformer config is available.".to_owned(),
+                    }
+                } else {
+                    "Component preflight not applicable to this checkpoint layout.".to_owned()
+                };
                 self.checkpoint_report = format!(
-                    "VALIDATED + MEMORY-MAPPED\nSource: {}\nMapped component: {}\n{} tensors across {} shard(s)\n{}\n{}\nPayload pages are loaded by Windows on demand; no full-checkpoint RAM copy.",
+                    "VALIDATED + MEMORY-MAPPED\nSource: {}\nMapped component: {}\n{} tensors across {} shard(s)\n{}\n{}\n{}\nPayload pages are loaded by Windows on demand; no full-checkpoint RAM copy.",
                     selected.display(), checkpoint_path.display(),
                     mapped.tensor_count(), mapped.shard_count(), mapped.summary(),
-                    Self::checkpoint_stack_compatibility(&mapped)
+                    compatibility, component_report
                 );
                 self.mapped_checkpoint = Some(mapped);
                 self.uploaded_tensor = None;
