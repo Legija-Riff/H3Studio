@@ -19,23 +19,25 @@ impl H3Scheduler {
     }
 
     pub fn new(num_inference_steps: usize, shift: f32) -> Result<Self> {
-        if num_inference_steps == 0 {
-            bail!("H3 scheduler requires at least one inference step");
+        if num_inference_steps < 2 {
+            bail!("H3 scheduler requires at least two sigma grid points");
         }
         if !shift.is_finite() || shift <= 0.0 {
             bail!("H3 scheduler shift must be finite and greater than zero");
         }
 
-        // N Euler updates require N+1 sigma boundaries, including both 1 and 0.
-        // Using N points here silently performed one fewer denoising step than requested.
-        let last = num_inference_steps as f32;
-        let sigmas = (0..=num_inference_steps)
+        // MiniMax-H3 defines num_inference_steps as sigma-grid points, including
+        // terminal zero. Consequently the grid drives num_inference_steps - 1
+        // model evaluations; preserve this convention for reference parity.
+        let last = (num_inference_steps - 1) as f32;
+        let mut sigmas = (0..num_inference_steps)
             .map(|index| {
                 let sigma = 1.0 - index as f32 / last;
                 shift * sigma / (1.0 + (shift - 1.0) * sigma)
             })
             .collect::<Vec<_>>();
-        let timesteps = sigmas[..num_inference_steps]
+        sigmas.dedup_by(|a, b| *a == *b);
+        let timesteps = sigmas[..sigmas.len() - 1]
             .iter()
             .map(|sigma| 1.0 - sigma)
             .collect();
@@ -96,26 +98,24 @@ mod tests {
         let audio = H3Scheduler::audio(5).unwrap();
 
         close(video.sigmas()[0], 1.0);
-        close(video.sigmas()[1], 48.0 / 49.0);
-        close(video.sigmas()[2], 18.0 / 19.0);
-        close(video.sigmas()[3], 8.0 / 9.0);
-        close(video.sigmas()[4], 0.75);
-        close(video.sigmas()[5], 0.0);
+        close(video.sigmas()[1], 36.0 / 37.0);
+        close(video.sigmas()[2], 12.0 / 13.0);
+        close(video.sigmas()[3], 0.8);
+        close(video.sigmas()[4], 0.0);
 
-        close(audio.sigmas()[1], 12.0 / 13.0);
-        close(audio.sigmas()[2], 9.0 / 11.0);
-        close(audio.sigmas()[3], 2.0 / 3.0);
-        close(audio.sigmas()[4], 3.0 / 7.0);
-        close(audio.sigmas()[5], 0.0);
-        assert_eq!(video.sigmas().len(), 6);
-        assert_eq!(audio.sigmas().len(), 6);
-        assert_eq!(video.timesteps().len(), 5);
-        assert_eq!(audio.timesteps().len(), 5);
+        close(audio.sigmas()[1], 0.9);
+        close(audio.sigmas()[2], 0.75);
+        close(audio.sigmas()[3], 0.5);
+        close(audio.sigmas()[4], 0.0);
+        assert_eq!(video.sigmas().len(), 5);
+        assert_eq!(audio.sigmas().len(), 5);
+        assert_eq!(video.timesteps().len(), 4);
+        assert_eq!(audio.timesteps().len(), 4);
     }
 
     #[test]
     fn uses_h3_data_ward_velocity_sign_and_euler_update() {
-        let mut scheduler = H3Scheduler::new(2, 1.0).unwrap();
+        let mut scheduler = H3Scheduler::new(3, 1.0).unwrap();
         let next = scheduler.step(&[2.0], &[3.0]).unwrap();
         // sigma 1 -> 0.5; x0 = 2 + 1*3 = 5; next = 0.5*2 + 0.5*5 = 3.5.
         close(next[0], 3.5);
@@ -124,7 +124,7 @@ mod tests {
 
     #[test]
     fn final_step_returns_clean_estimate() {
-        let mut scheduler = H3Scheduler::new(1, 1.0).unwrap();
+        let mut scheduler = H3Scheduler::new(2, 1.0).unwrap();
         let next = scheduler.step(&[2.0, -1.0], &[3.0, 4.0]).unwrap();
         assert_eq!(next, vec![5.0, 3.0]);
         assert!(scheduler.is_complete());
@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_parameters_and_shape_mismatch() {
-        assert!(H3Scheduler::new(0, 12.0).is_err());
+        assert!(H3Scheduler::new(1, 12.0).is_err());
         assert!(H3Scheduler::new(4, 0.0).is_err());
         let mut scheduler = H3Scheduler::video(4).unwrap();
         assert!(scheduler.step(&[1.0], &[1.0, 2.0]).is_err());
