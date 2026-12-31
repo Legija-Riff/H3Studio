@@ -402,6 +402,7 @@ impl NativeCuda {
         }
         let mask_host = [0.0f32, f32::NEG_INFINITY, f32::NEG_INFINITY, 0.0f32];
         let mut output_host = vec![0u16; TOKENS * HEAD_DIM];
+        let mut unmasked_output_host = vec![0u16; TOKENS * HEAD_DIM];
         let tensor_bytes = query_host.len() * std::mem::size_of::<u16>();
         let mask_bytes = std::mem::size_of_val(&mask_host);
         unsafe {
@@ -425,23 +426,31 @@ impl NativeCuda {
                     let status = (self.buffer_upload)(buffer, source, bytes);
                     if status != 0 { return Err(anyhow!("attention {label} upload failed ({status}): {}", read_error(self.last_error))); }
                 }
+                let status = (self.attention_reference_bf16)(query, key, value, std::ptr::null_mut(), output, TOKENS as i32, 1, 1.0 / (HEAD_DIM as f32).sqrt());
+                if status != 0 { return Err(anyhow!("unmasked BF16 packed attention kernel failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(output, unmasked_output_host.as_mut_ptr().cast(), tensor_bytes);
+                if status != 0 { return Err(anyhow!("unmasked attention output download failed ({status}): {}", read_error(self.last_error))); }
                 let status = (self.attention_reference_bf16)(query, key, value, mask, output, TOKENS as i32, 1, 1.0 / (HEAD_DIM as f32).sqrt());
-                if status != 0 { return Err(anyhow!("BF16 packed attention kernel failed ({status}): {}", read_error(self.last_error))); }
+                if status != 0 { return Err(anyhow!("masked BF16 packed attention kernel failed ({status}): {}", read_error(self.last_error))); }
                 let status = (self.buffer_download)(output, output_host.as_mut_ptr().cast(), tensor_bytes);
-                if status != 0 { return Err(anyhow!("attention output download failed ({status}): {}", read_error(self.last_error))); }
+                if status != 0 { return Err(anyhow!("masked attention output download failed ({status}): {}", read_error(self.last_error))); }
                 Ok(())
             })();
             (self.buffer_destroy)(output); (self.buffer_destroy)(mask); (self.buffer_destroy)(value); (self.buffer_destroy)(key); (self.buffer_destroy)(query);
             result?;
         }
         let actual = output_host.iter().copied().map(from_bf16).collect::<Vec<_>>();
+        let unmasked_actual = unmasked_output_host.iter().copied().map(from_bf16).collect::<Vec<_>>();
         let mut max_error = 0.0f32;
         for token in 0..TOKENS {
-            let expected = if token == 0 { 2.0 } else { 6.0 };
-            for channel in 0..HEAD_DIM { max_error = max_error.max((actual[token * HEAD_DIM + channel] - expected).abs()); }
+            for channel in 0..HEAD_DIM {
+                max_error = max_error.max((unmasked_actual[token * HEAD_DIM + channel] - 4.0).abs());
+                let expected = if token == 0 { 2.0 } else { 6.0 };
+                max_error = max_error.max((actual[token * HEAD_DIM + channel] - expected).abs());
+            }
         }
-        if max_error > 0.02 { return Err(anyhow!("masked BF16 attention mismatch: max error {max_error:.6}")); }
-        Ok(format!("PASS — packed BF16 self-attention with additive key mask; 2 tokens × 1 head × 128; max error {max_error:.6}"))
+        if max_error > 0.02 { return Err(anyhow!("BF16 attention mismatch (masked or unmasked): max error {max_error:.6}")); }
+        Ok(format!("PASS — packed BF16 self-attention, stable softmax and additive mask; 2 tokens × 1 head × 128; max error {max_error:.6}"))
     }
 
     pub fn self_test(&self) -> Result<String> {
