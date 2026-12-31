@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use libloading::Library;
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 
 #[repr(C)]
 struct DeviceInfo {
@@ -18,11 +18,21 @@ type GetDeviceInfo = unsafe extern "C" fn(i32, *mut DeviceInfo) -> i32;
 type SelfTest = unsafe extern "C" fn(i32, *mut f32) -> i32;
 type LastError = unsafe extern "C" fn() -> *const c_char;
 type AbiVersion = unsafe extern "C" fn() -> u32;
+type BufferCreate = unsafe extern "C" fn(i32, usize) -> *mut c_void;
+type BufferUpload = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> i32;
+type BufferDownload = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32;
+type BufferDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
+type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 
 pub struct NativeCuda {
     _library: Library,
     self_test: SelfTest,
     last_error: LastError,
+    buffer_create: BufferCreate,
+    buffer_upload: BufferUpload,
+    buffer_download: BufferDownload,
+    buffer_destroy: BufferDestroy,
+    sgemm_f32: SgemmF32,
     device_count: i32,
     device_report: String,
 }
@@ -51,6 +61,11 @@ impl NativeCuda {
             let get_device_info: GetDeviceInfo = *library.get(b"h3_cuda_get_device_info\0")?;
             let self_test: SelfTest = *library.get(b"h3_cuda_cublas_self_test\0")?;
             let last_error: LastError = *library.get(b"h3_cuda_last_error\0")?;
+            let buffer_create: BufferCreate = *library.get(b"h3_cuda_buffer_create\0")?;
+            let buffer_upload: BufferUpload = *library.get(b"h3_cuda_buffer_upload\0")?;
+            let buffer_download: BufferDownload = *library.get(b"h3_cuda_buffer_download\0")?;
+            let buffer_destroy: BufferDestroy = *library.get(b"h3_cuda_buffer_destroy\0")?;
+            let sgemm_f32: SgemmF32 = *library.get(b"h3_cuda_sgemm_f32\0")?;
 
             let mut count = 0;
             let status = get_count(&mut count);
@@ -78,6 +93,11 @@ impl NativeCuda {
                 _library: library,
                 self_test,
                 last_error,
+                buffer_create,
+                buffer_upload,
+                buffer_download,
+                buffer_destroy,
+                sgemm_f32,
                 device_count: count,
                 device_report: report,
             })
@@ -86,6 +106,39 @@ impl NativeCuda {
 
     pub fn report(&self) -> &str {
         &self.device_report
+    }
+
+    pub fn tensor_test(&self) -> Result<String> {
+        if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
+        let a_host = [1.0f32, 2.0, 3.0, 4.0];
+        let b_host = [5.0f32, 6.0, 7.0, 8.0];
+        let expected = [23.0f32, 34.0, 31.0, 46.0];
+        let mut actual = [0.0f32; 4];
+        let bytes = std::mem::size_of_val(&a_host);
+        unsafe {
+            let a = (self.buffer_create)(0, bytes);
+            if a.is_null() { return Err(anyhow!("CUDA tensor A allocation failed: {}", read_error(self.last_error))); }
+            let b = (self.buffer_create)(0, bytes);
+            if b.is_null() { (self.buffer_destroy)(a); return Err(anyhow!("CUDA tensor B allocation failed: {}", read_error(self.last_error))); }
+            let c = (self.buffer_create)(0, bytes);
+            if c.is_null() { (self.buffer_destroy)(b); (self.buffer_destroy)(a); return Err(anyhow!("CUDA tensor C allocation failed: {}", read_error(self.last_error))); }
+            let result = (|| -> Result<()> {
+                let status = (self.buffer_upload)(a, a_host.as_ptr().cast(), bytes);
+                if status != 0 { return Err(anyhow!("tensor A upload failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_upload)(b, b_host.as_ptr().cast(), bytes);
+                if status != 0 { return Err(anyhow!("tensor B upload failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.sgemm_f32)(a, b, c, 2, 2, 2);
+                if status != 0 { return Err(anyhow!("native SGEMM failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(c, actual.as_mut_ptr().cast(), bytes);
+                if status != 0 { return Err(anyhow!("tensor C download failed ({status}): {}", read_error(self.last_error))); }
+                Ok(())
+            })();
+            (self.buffer_destroy)(c); (self.buffer_destroy)(b); (self.buffer_destroy)(a);
+            result?;
+        }
+        let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
+        if max_error > 1e-4 { return Err(anyhow!("CUDA tensor GEMM result mismatch: expected {expected:?}, received {actual:?}")); }
+        Ok(format!("PASS — uploaded A/B tensors, executed cuBLAS SGEMM, downloaded C. Result: {actual:?}; max error: {max_error:.6}"))
     }
 
     pub fn self_test(&self) -> Result<String> {
