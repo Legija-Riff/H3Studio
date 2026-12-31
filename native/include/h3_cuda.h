@@ -52,6 +52,38 @@ H3_CUDA_API int h3_cuda_rope_3axis_bf16(void* input, void* positions, void* outp
 /* Correctness-first packed self-attention reference; optional float additive mask [tokens,tokens]. */
 H3_CUDA_API int h3_cuda_attention_reference_bf16(void* query, void* key, void* value, void* additive_mask, void* output, int tokens, int heads, float scale);
 
+typedef struct h3_cuda_transformer_block_args {
+    void* hidden;
+    void* norm1_weight;
+    void* shift_msa;
+    void* scale_msa;
+    void* gate_msa;
+    void* q_weight;
+    void* k_weight;
+    void* v_weight;
+    void* q_norm_weight;
+    void* k_norm_weight;
+    void* positions;
+    void* out_weight;
+    void* norm2_weight;
+    void* shift_mlp;
+    void* scale_mlp;
+    void* gate_mlp;
+    void* ffn_in_weight;
+    void* ffn_out_weight;
+    void* output;
+    int tokens;
+    int hidden_size;
+    int heads;
+    int ffn_size;
+    float epsilon;
+    float rope_theta;
+} h3_cuda_transformer_block_args;
+
+/* One native H3 block: RMSNorm/AdaLN, QKV, QK norm, 3-axis RoPE, full self-attention,
+   gated attention residual, RMSNorm/AdaLN, SwiGLU FFN and gated FFN residual. */
+H3_CUDA_API int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args);
+
 /* Thread-local diagnostic for the last failed API call. */
 H3_CUDA_API const char* h3_cuda_last_error(void);
 H3_CUDA_API uint32_t h3_cuda_abi_version(void);
