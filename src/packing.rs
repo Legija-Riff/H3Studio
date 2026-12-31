@@ -135,13 +135,13 @@ mod tests {
         ];
         let packed = PackedH3Sequence::pack(2, &segments).unwrap();
         assert_eq!(packed.tokens, 3);
-        assert_eq!(packed.hidden_bf16, [0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0]);
-        assert_eq!(packed.timesteps, [0.2, 0.4, 0.0]);
-        assert_eq!(packed.modality_tags, [0, 0, 1]);
-        assert_eq!(packed.positions, [1, 2, 3, 1, 2, 4, 0, 0, 0]);
-        assert_eq!(packed.scheduler_update_mask, [true, false, false]);
-        assert_eq!(packed.scheduler_mask_for_modality(H3Modality::Video), [true, false, false]);
-        assert_eq!(packed.scheduler_mask_for_modality(H3Modality::Text), [false, false, false]);
+        assert_eq!(packed.hidden_bf16.as_slice(), &[0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0]);
+        assert_eq!(packed.timesteps.as_slice(), &[0.2, 0.4, 0.0]);
+        assert_eq!(packed.modality_tags.as_slice(), &[0, 0, 1]);
+        assert_eq!(packed.positions.as_slice(), &[1, 2, 3, 1, 2, 4, 0, 0, 0]);
+        assert_eq!(packed.scheduler_update_mask.as_slice(), &[true, false, false]);
+        assert_eq!(packed.scheduler_mask_for_modality(H3Modality::Video).as_slice(), &[true, false, false]);
+        assert_eq!(packed.scheduler_mask_for_modality(H3Modality::Text).as_slice(), &[false, false, false]);
     }
 
     #[test]
