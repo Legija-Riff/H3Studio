@@ -673,6 +673,47 @@ mod tests {
     }
 
     #[test]
+    fn parses_wangp_legacy_dit_config_schema() {
+        let source = r#"{
+            "_class_name":"MiniMaxH3DiTModel",
+            "num_attention_heads":56,
+            "attention_head_dim":128,
+            "hidden_size":5376,
+            "num_layers":50,
+            "token_refiner_num_layers":2,
+            "ffn_hidden_size":14336,
+            "latents_dim":24,
+            "audio_latents_dim":32,
+            "patch_size":[1,2,2],
+            "text_dim":5120,
+            "timestep_input_dim":256,
+            "time_embed_hidden_size":5376,
+            "time_embed_dim":2688,
+            "rope_inv_freq_len":16,
+            "norm_eps":0.00001,
+            "qk_norm_eps":0.00001,
+            "final_norm_eps":0.00001
+        }"#;
+        let config = H3TransformerConfig::from_json(source).unwrap();
+        assert_eq!(config.hidden_size, 5376);
+        assert_eq!(config.ffn_dim, 14336);
+        assert_eq!(config.in_channels, 24);
+        assert_eq!(config.audio_in_channels, 32);
+        assert_eq!(config.rope_theta, 10000.0);
+    }
+
+    #[test]
+    fn wangp_registry_maps_pruned_int8_convrot_checkpoint() {
+        let path = Path::new("H:/Tools/Wan2GP/ckpts/MiniMax-H3-FL2VA-pruned_rank8_int8_convrot.safetensors");
+        let definition = WanGpModelDefinition::from_checkpoint_path(path).unwrap();
+        assert_eq!(definition.model_id, "minimax_h3_fl2va_pruned");
+        assert_eq!(definition.variant, ModelVariant::Pruned20B);
+        assert_eq!(definition.qkv_layout, "interleaved");
+        assert!(definition.qkv_splitting);
+        assert!(!definition.vdn);
+    }
+
+    #[test]
     fn parses_and_validates_h3_visual_vae_latent_statistics() {
         let source = serde_json::json!({
             "_class_name":"AutoencoderKLMiniMaxH3",
