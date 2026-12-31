@@ -14,7 +14,7 @@ struct H3Studio {
     variant: ModelVariant,
     checkpoint: Option<PathBuf>,
     checkpoint_report: String,
-    mapped_checkpoint: Option<safetensors::MappedSafetensors>,
+    mapped_checkpoint: Option<safetensors::MappedSafetensorsSet>,
     native_cuda: Option<native_cuda::NativeCuda>,
     cuda_report: String,
     gpu_memory_report: String,
@@ -72,6 +72,30 @@ impl Default for H3Studio {
     }
 }
 
+impl H3Studio {
+    fn open_checkpoint(&mut self, path: PathBuf) {
+        match safetensors::MappedSafetensorsSet::open(&path) {
+            Ok(mapped) => {
+                self.checkpoint_report = format!(
+                    "VALIDATED + MEMORY-MAPPED\n{} tensors across {} shard(s)\n{}\nPayload pages are loaded by Windows on demand; no full-checkpoint RAM copy.",
+                    mapped.tensor_count(), mapped.shard_count(), mapped.summary()
+                );
+                self.mapped_checkpoint = Some(mapped);
+                self.uploaded_tensor = None;
+                self.upload_report = "No checkpoint tensor uploaded.".to_owned();
+                self.checkpoint = Some(path);
+            }
+            Err(error) => {
+                self.checkpoint_report = format!("INVALID CHECKPOINT\n{error:#}");
+                self.mapped_checkpoint = None;
+                self.uploaded_tensor = None;
+                self.upload_report = "No checkpoint tensor uploaded.".to_owned();
+                self.checkpoint = None;
+            }
+        }
+    }
+}
+
 impl eframe::App for H3Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -100,26 +124,18 @@ impl eframe::App for H3Studio {
             ui.label(format!("Architecture ID: {}", self.architecture.id(self.variant)));
             ui.separator();
 
-            if ui.button("Select Safetensors checkpoint").clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
-                    match safetensors::MappedSafetensors::open(&path) {
-                        Ok(mapped) => {
-                            self.checkpoint_report = format!("VALIDATED + MEMORY-MAPPED\n{} tensors\n{}\nPayload pages are loaded by Windows on demand; no full-file RAM copy.", mapped.tensor_count(), mapped.summary());
-                            self.mapped_checkpoint = Some(mapped);
-                            self.uploaded_tensor = None;
-                            self.upload_report = "No checkpoint tensor uploaded.".to_owned();
-                            self.checkpoint = Some(path);
-                        }
-                        Err(error) => {
-                            self.checkpoint_report = format!("INVALID CHECKPOINT\n{error:#}");
-                            self.mapped_checkpoint = None;
-                            self.uploaded_tensor = None;
-                            self.upload_report = "No checkpoint tensor uploaded.".to_owned();
-                            self.checkpoint = None;
-                        }
+            ui.horizontal(|ui| {
+                if ui.button("Select Safetensors file").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
+                        self.open_checkpoint(path);
                     }
                 }
-            }
+                if ui.button("Select sharded checkpoint folder").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        self.open_checkpoint(path);
+                    }
+                }
+            });
             if let Some(path) = &self.checkpoint {
                 ui.label(path.display().to_string());
             }
