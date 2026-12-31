@@ -569,6 +569,9 @@ mod tests {
             "latents_mean":vec![0.0;24], "latents_std":vec![1.0;24]
         }).to_string();
         let mut config = H3VisualVaeConfig::from_json(&source).unwrap();
+        assert_eq!(config.latent_spatial_size(512, 768).unwrap(), (32, 48));
+        assert_eq!(config.latent_frame_count(124).unwrap(), 37);
+        assert!(config.latent_frame_count(123).is_err());
         assert_eq!(config.latents_mean.len(), 24);
         assert_eq!(config.latents_std, vec![1.0;24]);
         config.latents_mean[0] = 1.0;
@@ -607,6 +610,9 @@ mod tests {
             "latents_mean":vec![0.0;32], "latents_std":vec![1.0;32]
         }).to_string();
         let mut config = H3AudioVaeConfig::from_json(&source).unwrap();
+        assert_eq!(config.latent_frame_count(32_000).unwrap(), 40);
+        assert_eq!(config.audio_samples_for_latent_frames(40).unwrap(), 32_000);
+        assert!(config.latent_frame_count(31_999).is_err());
         assert_eq!(config.latents_mean.len(), 32);
         assert_eq!(config.latents_std, vec![1.0;32]);
         config.latents_mean[0] = 0.5;
