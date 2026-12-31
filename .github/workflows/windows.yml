@@ -82,14 +82,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $app | Out-Null
           Copy-Item "target/release/h3-studio.exe" $app
           Copy-Item "dist/native/*" $app -Recurse -Force
-          $vswhere = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products "*" -property installationPath
-          if (!$vsPath) { throw "Visual Studio installation was not found; cannot stage the MSVC runtime" }
-          $crtRoot = Join-Path $vsPath "VC\Redist\MSVC"
-          $crtVersion = Get-ChildItem $crtRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
-          $crtPath = Join-Path $crtVersion.FullName "x64\Microsoft.VC143.CRT"
-          if (!(Test-Path $crtPath)) { throw "App-local MSVC runtime not found at $crtPath" }
-          Copy-Item "$crtPath/*" $app -Recurse -Force
+          # CMake install() already stages the app-local MSVC runtime DLLs with the CUDA runtime dependencies.
           Copy-Item "README.md" $app
           Compress-Archive -Path "$app/*" -DestinationPath "dist/H3Studio-win-x64.zip" -Force
       - uses: actions/upload-artifact@v4
