@@ -20,10 +20,13 @@ struct H3Studio {
 
 impl Default for H3Studio {
     fn default() -> Self {
-        let native_cuda = native_cuda::NativeCuda::load().ok();
-        let cuda_report = native_cuda.as_ref()
-            .map(|runtime| runtime.report().to_owned())
-            .unwrap_or_else(|| "Portable native CUDA runtime not loaded. Place h3_cuda.dll beside the executable or in the runtime folder. An NVIDIA driver is still required.".to_owned());
+        let (native_cuda, cuda_report) = match native_cuda::NativeCuda::load() {
+            Ok(runtime) => {
+                let report = runtime.report().to_owned();
+                (Some(runtime), report)
+            }
+            Err(error) => (None, format!("Native CUDA backend unavailable: {error:#}")),
+        };
         Self {
             architecture: Architecture::Fl2va,
             variant: ModelVariant::Pruned20B,
