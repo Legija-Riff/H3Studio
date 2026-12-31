@@ -122,10 +122,10 @@ jobs:
             }
           }
           Copy-Item "README.md" $app
-          Compress-Archive -Path "$app/*" -DestinationPath "dist/H3Studio-win-x64.zip" -Force
       - name: Upload standalone package
         uses: actions/upload-artifact@v4
         with:
           name: H3Studio-win-x64
-          path: dist/H3Studio-win-x64.zip
+          path: dist/H3Studio/
+          if-no-files-found: error
           retention-days: 7
