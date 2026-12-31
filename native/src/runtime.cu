@@ -418,6 +418,7 @@ int h3_cuda_rmsnorm_bf16(void* opaque_input, void* opaque_weight, void* opaque_o
     if (const int error = fail_cuda(cudaDeviceSynchronize(), "RMSNorm kernel synchronize")) return error;
     last_error.clear();
     return 0;
+}
 
 int h3_cuda_attention_reference_bf16(void* opaque_query, void* opaque_key, void* opaque_value,
     void* opaque_mask, void* opaque_output, int tokens, int heads, float scale) {
@@ -452,6 +453,4 @@ int h3_cuda_attention_reference_bf16(void* opaque_query, void* opaque_key, void*
     return 0;
 }
 
-
-}
 
