@@ -39,6 +39,7 @@ H3_CUDA_API int h3_cuda_buffer_upload(void* buffer, const void* source, size_t b
 H3_CUDA_API int h3_cuda_buffer_download(void* buffer, void* destination, size_t bytes);
 H3_CUDA_API int h3_cuda_buffer_destroy(void* buffer);
 H3_CUDA_API int h3_cuda_sgemm_f32(void* a, void* b, void* c, int m, int n, int k);
+H3_CUDA_API int h3_cuda_gemm_bf16(void* a, void* b, void* c, int m, int n, int k);
 
 /* Thread-local diagnostic for the last failed API call. */
 H3_CUDA_API const char* h3_cuda_last_error(void);
