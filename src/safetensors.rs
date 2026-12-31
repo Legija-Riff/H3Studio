@@ -411,6 +411,31 @@ mod shard_set_tests {
     }
 
     #[test]
+    fn selecting_one_indexed_shard_maps_only_the_manifest_shards() {
+        let directory = std::env::temp_dir().join(format!("h3studio_indexed_shards_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let first = directory.join("model-00001-of-00002.safetensors");
+        let second = directory.join("model-00002-of-00002.safetensors");
+        let unrelated = directory.join("adapter.safetensors");
+        write_safetensors(&first, json!({"layer0.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}), &[1,2]);
+        write_safetensors(&second, json!({"layer1.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}), &[3,4]);
+        write_safetensors(&unrelated, json!({"layer0.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}), &[5,6]);
+        std::fs::write(directory.join("model.safetensors.index.json"), serde_json::to_vec(&json!({
+            "weight_map": {
+                "layer0.weight": "model-00001-of-00002.safetensors",
+                "layer1.weight": "model-00002-of-00002.safetensors"
+            }
+        })).unwrap()).unwrap();
+
+        let mapped = MappedSafetensorsSet::open(&first).unwrap();
+        assert_eq!(mapped.shard_count(), 2);
+        assert_eq!(mapped.tensor_count(), 2);
+        assert_eq!(mapped.tensor_bytes("layer1.weight").unwrap(), &[3,4]);
+        drop(mapped);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn rejects_duplicate_tensor_names_across_shards() {
         let directory = std::env::temp_dir().join(format!("h3studio_duplicate_shards_{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
