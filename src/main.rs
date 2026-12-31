@@ -17,6 +17,10 @@ struct H3Studio {
     logo_texture: Option<egui::TextureHandle>,
     checkpoint: Option<PathBuf>,
     checkpoint_report: String,
+    visual_vae_path: Option<PathBuf>,
+    audio_vae_path: Option<PathBuf>,
+    text_encoder_path: Option<PathBuf>,
+    component_report: String,
     model_root: Option<PathBuf>,
     model_config_architecture: Option<Architecture>,
     model_config_report: String,
@@ -63,6 +67,10 @@ impl Default for H3Studio {
             logo_texture: None,
             checkpoint: None,
             checkpoint_report: "No checkpoint inspected.".to_owned(),
+            visual_vae_path: None,
+            audio_vae_path: None,
+            text_encoder_path: None,
+            component_report: "No model components discovered or selected.".to_owned(),
             model_root: None,
             model_config_architecture: None,
             model_config_report: "No official H3 model configuration loaded.".to_owned(),
@@ -349,17 +357,43 @@ impl eframe::App for H3Studio {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Open transformer checkpoint").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
+                    if ui.button("Discover WanGP model folder").clicked() {
+                        if let Some(root) = rfd::FileDialog::new().pick_folder() {
+                            let found = checkpoint::discover_wangp_components(&root);
+                            self.visual_vae_path = found.visual_vae.clone();
+                            self.audio_vae_path = found.audio_vae.clone();
+                            self.text_encoder_path = found.text_encoder.clone();
+                            self.component_report = found.report;
+                            if let Some(transformer) = found.transformer { self.open_checkpoint(transformer); }
+                        }
+                    }
+                    if ui.button("Open transformer").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
                             self.open_checkpoint(path);
                         }
                     }
-                    if ui.button("Open model folder").clicked() {
-                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                            self.open_checkpoint(path);
-                        }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Select visual VAE").clicked() {
+                        self.visual_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
                     }
+                    ui.label(self.visual_vae_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Select audio VAE").clicked() {
+                        self.audio_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
+                    }
+                    ui.label(self.audio_vae_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Select text encoder").clicked() {
+                        self.text_encoder_path = rfd::FileDialog::new().add_filter("Weights", &["safetensors", "sft", "gguf"]).pick_file();
+                    }
+                    ui.label(self.text_encoder_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                });
+                egui::CollapsingHeader::new("Model component paths").default_open(true).show(ui, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut self.component_report).desired_rows(6).desired_width(ui.available_width()).interactive(true));
+                    if ui.button("Copy component paths").clicked() { ctx.copy_text(self.component_report.clone()); }
                 });
                 if let Some(path) = &self.checkpoint {
                     ui.label(format!("Selected: {}", path.display()));
