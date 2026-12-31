@@ -25,6 +25,7 @@ struct H3Studio {
     swiglu_test_report: String,
     rope_test_report: String,
     attention_test_report: String,
+    linear_test_report: String,
     tensor_name: String,
     uploaded_tensor: Option<native_cuda::DeviceTensor>,
     upload_report: String,
@@ -61,6 +62,7 @@ impl Default for H3Studio {
             swiglu_test_report: "BF16 SwiGLU test has not been run.".to_owned(),
             rope_test_report: "H3 three-axis RoPE test has not been run.".to_owned(),
             attention_test_report: "Packed BF16 attention test has not been run.".to_owned(),
+            linear_test_report: "BF16 PyTorch Linear test has not been run.".to_owned(),
             tensor_name: String::new(),
             uploaded_tensor: None,
             upload_report: "No checkpoint tensor uploaded.".to_owned(),
@@ -181,6 +183,13 @@ impl eframe::App for H3Studio {
                     .unwrap_or_else(|error| format!("FAIL — {error:#}"));
             }
             ui.add(egui::TextEdit::singleline(&mut self.bf16_test_report).interactive(false));
+            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run BF16 PyTorch Linear layout test")).clicked() {
+                self.linear_test_report = self.native_cuda.as_ref()
+                    .expect("button is enabled only when native CUDA is loaded")
+                    .linear_bf16_test()
+                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.linear_test_report).interactive(false));
             if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run BF16 RMSNorm kernel test")).clicked() {
                 self.rmsnorm_test_report = self.native_cuda.as_ref()
                     .expect("button is enabled only when native CUDA is loaded")
