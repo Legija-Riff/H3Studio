@@ -40,7 +40,7 @@ The upstream transformer/config.json and transformer_ref/config.json currently d
 
 FL2VA and Ref2VA share these published transformer dimensions, but use task-specific transformer weights and conditioning behavior. Do not infer that their weight files are interchangeable.
 
-The native implementation must reproduce the actual upstream block ordering, modality-specific normalization/AdaLN, projections, shared attention/FFN, rotary embeddings, masking and latent packing. The native block ABI accepts preselected per-row AdaLN shift/scale/gate tensors; timestep embedding and modality-table projection are not yet implemented in the native pipeline. Dimensions alone are not a sufficient implementation specification.
+The native implementation must reproduce the actual upstream block ordering, modality-specific normalization/AdaLN, projections, shared attention/FFN, rotary embeddings, masking and latent packing. The current source implements pruned timestep-table interpolation, modality routing and per-block FP32 low-rank AdaLN projection, plus a block ABI accepting the resulting per-row shift/scale/gate tensors. A checkpoint-backed layerwise stack API now loops over 1..50 blocks and releases each layer's static weights after execution. This orchestration has compile-time CI coverage but still needs real-GPU numerical parity and end-to-end checkpoint validation.
 
 ## Text encoder configuration
 
@@ -108,7 +108,7 @@ Do not advertise RTX 3060 inference as supported until the complete model can ex
 
 ## Checkpoint tensor layouts and conversion requirements
 
-The native block weight uploader currently accepts an explicit tensor-name map and BF16 tensors in the **Diffusers-normalized layout**. It does not silently guess the source checkpoint layout.
+The native checkpoint loader now supports the original pruned H3 fused block naming scheme, discovers a unique common prefix for each layer (including prefixed keys such as `model.diffusion_model.blocks.*`), and loads BF16 block tensors plus FP32 pruned AdaLN projection tensors. It explicitly selects the source QKV layout and converts the FFN gate/value row order. A separate tensor-name-map loader remains available for already-normalized layouts. It does not silently guess the source checkpoint layout.
 
 The official MiniMaxAI transformer shards and the published single-file exports are not identical at the fused projection level:
 
@@ -117,7 +117,7 @@ The official MiniMaxAI transformer shards and the published single-file exports 
 - The original fused FFN projection stores `[gate; value]`, while the native SwiGLU kernel consumes `[value; gate]`. A conversion step must swap the two row halves before upload.
 - Diffusers remaps `blocks.*` to `transformer_blocks.*` and normalizes the attention, norm, FFN and input/output projection key names. It also discards `rope.inv_freq`, which is recomputed from configuration.
 
-The current `TransformerBlockTensorNames` loader expects separate Q/K/V matrices and a pre-reordered `[value; gate]` FFN input matrix. Until the native original-shard converter is implemented, point it only at a checkpoint that has already undergone these exact transformations. Do not pass the original fused tensors directly.
+The original fused-checkpoint loader performs these QKV splitting and FFN row-reordering transformations during layer upload. The generic `TransformerBlockTensorNames` loader continues to accept separate Q/K/V matrices and a pre-reordered `[value; gate]` FFN input matrix. The QKV source layout must still be selected explicitly because shape alone cannot distinguish the two formats.
 
 Reference conversion contract: https://github.com/huggingface/diffusers/blob/main/src/diffusers/loaders/single_file_utils.py
 ## Native implementation sequence
@@ -126,7 +126,7 @@ Reference conversion contract: https://github.com/huggingface/diffusers/blob/mai
 2. CUDA device buffers, pinned host buffers, streams and events.
 3. Numerically tested BF16/FP16/FP8/INT8 GEMM and H3-specific fused operations.
 4. Qwen3-VL tokenizer/processor parity and text/vision encoder.
-5. Native BF16 H3 transformer-block orchestration is now wired: pre-RMSNorm, precomputed per-row AdaLN, Q/K/V projections, Q/K RMSNorm, 3-axis RoPE, packed full self-attention, output projection and gated residual, then second RMSNorm/AdaLN, packed SwiGLU FFN, output projection and gated residual. The current smoke test checks the zero-gate identity path; next compare each intermediate and final tensor against the upstream PyTorch reference. Replace the reference attention kernel with tiled/FlashAttention before long-sequence production use.
+5. Native BF16 H3 transformer-block orchestration and a checkpoint-backed layerwise 1..50 stack runner are wired: per-block FP32 pruned AdaLN table interpolation/projection, Q/K/V projections, Q/K RMSNorm, 3-axis RoPE, packed full self-attention, output projection and gated residual, then second RMSNorm/AdaLN, packed SwiGLU FFN, output projection and gated residual. The stack loads one layer at a time and ping-pongs hidden buffers. The current smoke test checks the zero-gate identity path; next compare each intermediate and final tensor against upstream PyTorch on a real GPU. Replace the reference attention kernel with tiled/FlashAttention before long-sequence production use.
 6. Full FL2VA transformer and its video/audio scheduler path.
 7. Visual and audio VAE encode/decode parity.
 8. FL2VA end-to-end video+audio.
