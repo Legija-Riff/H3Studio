@@ -32,6 +32,7 @@ type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i3
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type TransformerBlockBf16 = unsafe extern "C" fn(*const TransformerBlockArgs) -> i32;
+type AdalnTableF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32, i32) -> i32;
 
 #[repr(C)]
 struct TransformerBlockArgs {
@@ -104,6 +105,8 @@ pub struct TransformerBlockTensorNames {
     pub norm2_weight: String,
     pub ffn_in_weight: String,
     pub ffn_out_weight: String,
+    pub adaln_proj_weight: String,
+    pub adaln_proj_bias: String,
 }
 
 /// BF16 weights for one resident H3 transformer block.
@@ -118,6 +121,9 @@ pub struct TransformerBlockWeights {
     pub(crate) norm2_weight: DeviceTensor,
     pub(crate) ffn_in_weight: DeviceTensor,
     pub(crate) ffn_out_weight: DeviceTensor,
+    pub(crate) adaln_proj_weight: DeviceTensor,
+    pub(crate) adaln_proj_bias: DeviceTensor,
+    pub adaln_rank: usize,
     pub hidden_size: usize,
     pub heads: usize,
     pub ffn_size: usize,
@@ -192,6 +198,7 @@ pub struct NativeCuda {
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
     transformer_block_bf16: TransformerBlockBf16,
+    adaln_table_f32: AdalnTableF32,
     device_count: i32,
     device_report: String,
 }
@@ -213,7 +220,7 @@ impl NativeCuda {
             let library = Arc::new(Library::new(&path).with_context(|| format!("loading {}", path.display()))?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0008 {
+            if version != 0x0001_0009 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -233,13 +240,14 @@ impl NativeCuda {
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
             let transformer_block_bf16: TransformerBlockBf16 = *library.get(b"h3_cuda_transformer_block_bf16\0")?;
+            let adaln_table_f32: AdalnTableF32 = *library.get(b"h3_cuda_adaln_from_table_f32\0")?;
 
             let mut count = 0;
             let status = get_count(&mut count);
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.8\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.9\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -273,6 +281,7 @@ impl NativeCuda {
                 rope_3axis_bf16,
                 attention_reference_bf16,
                 transformer_block_bf16,
+                adaln_table_f32,
                 device_count: count,
                 device_report: report,
             })
