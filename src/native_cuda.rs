@@ -31,6 +31,36 @@ type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type TransformerBlockBf16 = unsafe extern "C" fn(*const TransformerBlockArgs) -> i32;
+
+#[repr(C)]
+struct TransformerBlockArgs {
+    hidden: *mut c_void,
+    norm1_weight: *mut c_void,
+    shift_msa: *mut c_void,
+    scale_msa: *mut c_void,
+    gate_msa: *mut c_void,
+    q_weight: *mut c_void,
+    k_weight: *mut c_void,
+    v_weight: *mut c_void,
+    q_norm_weight: *mut c_void,
+    k_norm_weight: *mut c_void,
+    positions: *mut c_void,
+    out_weight: *mut c_void,
+    norm2_weight: *mut c_void,
+    shift_mlp: *mut c_void,
+    scale_mlp: *mut c_void,
+    gate_mlp: *mut c_void,
+    ffn_in_weight: *mut c_void,
+    ffn_out_weight: *mut c_void,
+    output: *mut c_void,
+    tokens: i32,
+    hidden_size: i32,
+    heads: i32,
+    ffn_size: i32,
+    epsilon: f32,
+    rope_theta: f32,
+}
 
 pub struct DeviceTensor {
     _library: Arc<Library>,
@@ -65,6 +95,7 @@ pub struct NativeCuda {
     swiglu_bf16: SwiGluBf16,
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
+    transformer_block_bf16: TransformerBlockBf16,
     device_count: i32,
     device_report: String,
 }
@@ -86,7 +117,7 @@ impl NativeCuda {
             let library = Arc::new(Library::new(&path).with_context(|| format!("loading {}", path.display()))?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0007 {
+            if version != 0x0001_0008 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -105,13 +136,14 @@ impl NativeCuda {
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
+            let transformer_block_bf16: TransformerBlockBf16 = *library.get(b"h3_cuda_transformer_block_bf16\0")?;
 
             let mut count = 0;
             let status = get_count(&mut count);
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.7\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.8\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -144,6 +176,7 @@ impl NativeCuda {
                 swiglu_bf16,
                 rope_3axis_bf16,
                 attention_reference_bf16,
+                transformer_block_bf16,
                 device_count: count,
                 device_report: report,
             })
@@ -497,6 +530,80 @@ impl NativeCuda {
         }
         if max_error > 0.02 { return Err(anyhow!("BF16 attention mismatch (masked or unmasked): max error {max_error:.6}")); }
         Ok(format!("PASS — packed BF16 self-attention, stable softmax and additive mask; 2 tokens × 1 head × 128; max error {max_error:.6}"))
+    }
+
+    pub fn transformer_block_smoke_test(&self) -> Result<String> {
+        if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
+        fn bf16(value: f32) -> u16 { let bits=value.to_bits(); ((bits+0x7fff+((bits>>16)&1))>>16) as u16 }
+        fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32)<<16) }
+        const TOKENS: usize = 2;
+        const HIDDEN: usize = 128;
+        const HEADS: usize = 1;
+        const FFN: usize = 64;
+        let hidden_host: Vec<u16> = (0..TOKENS*HIDDEN).map(|i| bf16((i % 17) as f32 / 8.0 - 1.0)).collect();
+        let norm_host = vec![bf16(1.0); HIDDEN];
+        let zero_mod = vec![bf16(0.0); TOKENS*HIDDEN];
+        let zero_qkv = vec![bf16(0.0); HIDDEN*HEADS*128];
+        let qk_norm = vec![bf16(1.0); 128];
+        let positions = [0i32,0,0, 1,0,0];
+        let zero_out = vec![bf16(0.0); HIDDEN*HEADS*128];
+        let zero_ffn_in = vec![bf16(0.0); 2*FFN*HIDDEN];
+        let zero_ffn_out = vec![bf16(0.0); HIDDEN*FFN];
+        let mut output_host = vec![0u16; TOKENS*HIDDEN];
+        let mut handles: Vec<*mut c_void> = Vec::new();
+        let result = unsafe {
+            (|| -> Result<String> {
+                let mut upload = |source: *const c_void, bytes: usize, label: &str| -> Result<*mut c_void> {
+                    let handle = (self.buffer_create)(0, bytes);
+                    if handle.is_null() { return Err(anyhow!("H3 block {label} allocation failed: {}", read_error(self.last_error))); }
+                    handles.push(handle);
+                    let status = (self.buffer_upload)(handle, source, bytes);
+                    if status != 0 { return Err(anyhow!("H3 block {label} upload failed ({status}): {}", read_error(self.last_error))); }
+                    Ok(handle)
+                };
+                let hidden = upload(hidden_host.as_ptr().cast(), hidden_host.len()*2, "hidden")?;
+                let norm1 = upload(norm_host.as_ptr().cast(), norm_host.len()*2, "norm1")?;
+                let shift_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "shift_msa")?;
+                let scale_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "scale_msa")?;
+                let gate_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "gate_msa")?;
+                let q_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len()*2, "q_weight")?;
+                let k_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len()*2, "k_weight")?;
+                let v_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len()*2, "v_weight")?;
+                let q_norm = upload(qk_norm.as_ptr().cast(), qk_norm.len()*2, "q_norm")?;
+                let k_norm = upload(qk_norm.as_ptr().cast(), qk_norm.len()*2, "k_norm")?;
+                let position_buffer = upload(positions.as_ptr().cast(), std::mem::size_of_val(&positions), "positions")?;
+                let out_weight = upload(zero_out.as_ptr().cast(), zero_out.len()*2, "out_weight")?;
+                let norm2 = upload(norm_host.as_ptr().cast(), norm_host.len()*2, "norm2")?;
+                let shift_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "shift_mlp")?;
+                let scale_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "scale_mlp")?;
+                let gate_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len()*2, "gate_mlp")?;
+                let ffn_in = upload(zero_ffn_in.as_ptr().cast(), zero_ffn_in.len()*2, "ffn_in")?;
+                let ffn_out = upload(zero_ffn_out.as_ptr().cast(), zero_ffn_out.len()*2, "ffn_out")?;
+                let output = (self.buffer_create)(0, output_host.len()*2);
+                if output.is_null() { return Err(anyhow!("H3 block output allocation failed: {}", read_error(self.last_error))); }
+                handles.push(output);
+                let args = TransformerBlockArgs {
+                    hidden, norm1_weight: norm1, shift_msa, scale_msa, gate_msa,
+                    q_weight, k_weight, v_weight, q_norm_weight: q_norm, k_norm_weight: k_norm,
+                    positions: position_buffer, out_weight, norm2_weight: norm2,
+                    shift_mlp, scale_mlp, gate_mlp, ffn_in_weight: ffn_in, ffn_out_weight: ffn_out,
+                    output, tokens: TOKENS as i32, hidden_size: HIDDEN as i32, heads: HEADS as i32,
+                    ffn_size: FFN as i32, epsilon: 1e-5, rope_theta: 10000.0,
+                };
+                let status = (self.transformer_block_bf16)(&args);
+                if status != 0 { return Err(anyhow!("native H3 transformer block failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(output, output_host.as_mut_ptr().cast(), output_host.len()*2);
+                if status != 0 { return Err(anyhow!("H3 block output download failed ({status}): {}", read_error(self.last_error))); }
+                Ok("native block executed".to_owned())
+            })()
+        };
+        unsafe { for handle in handles.into_iter().rev() { (self.buffer_destroy)(handle); } }
+        result?;
+        let actual = output_host.iter().copied().map(from_bf16).collect::<Vec<_>>();
+        let expected = hidden_host.iter().copied().map(from_bf16).collect::<Vec<_>>();
+        let max_error = actual.iter().zip(expected.iter()).map(|(a,b)| (a-b).abs()).fold(0.0f32, f32::max);
+        if max_error > 0.01 { return Err(anyhow!("H3 block gated-residual smoke test changed the identity path; max error {max_error:.6}")); }
+        Ok(format!("PASS — native H3 block executed all stages (QKV, QK RMSNorm, 3-axis RoPE, packed attention, AdaLN, SwiGLU and both residuals); zero-gate identity check max error {max_error:.6}"))
     }
 
     pub fn self_test(&self) -> Result<String> {
