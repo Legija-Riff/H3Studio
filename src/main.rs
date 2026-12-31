@@ -2,7 +2,7 @@
 
 mod model;
 mod safetensors;
-mod cuda;
+mod native_cuda;
 
 use eframe::egui;
 use model::{Architecture, ModelVariant};
@@ -13,17 +13,25 @@ struct H3Studio {
     variant: ModelVariant,
     checkpoint: Option<PathBuf>,
     checkpoint_report: String,
+    native_cuda: Option<native_cuda::NativeCuda>,
     cuda_report: String,
+    cuda_test_report: String,
 }
 
 impl Default for H3Studio {
     fn default() -> Self {
+        let native_cuda = native_cuda::NativeCuda::load().ok();
+        let cuda_report = native_cuda.as_ref()
+            .map(|runtime| runtime.report().to_owned())
+            .unwrap_or_else(|| "Portable native CUDA runtime not loaded. Place h3_cuda.dll beside the executable or in the runtime folder. An NVIDIA driver is still required.".to_owned());
         Self {
             architecture: Architecture::Fl2va,
             variant: ModelVariant::Pruned20B,
             checkpoint: None,
             checkpoint_report: "No checkpoint inspected.".to_owned(),
-            cuda_report: cuda::probe().unwrap_or_else(|e| format!("CUDA unavailable: {e:#}")),
+            native_cuda,
+            cuda_report,
+            cuda_test_report: "cuBLAS self-test has not been run.".to_owned(),
         }
     }
 }
@@ -70,18 +78,26 @@ impl eframe::App for H3Studio {
             }
             ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report).desired_rows(5).interactive(false));
             ui.separator();
-            ui.heading("CUDA device");
-            ui.add(egui::TextEdit::multiline(&mut self.cuda_report).desired_rows(3).interactive(false));
+
+            ui.heading("Native CUDA device");
+            ui.add(egui::TextEdit::multiline(&mut self.cuda_report).desired_rows(7).interactive(false));
+            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run cuBLAS GPU self-test")).clicked() {
+                self.cuda_test_report = self.native_cuda.as_ref()
+                    .expect("button is enabled only when native CUDA is loaded")
+                    .self_test()
+                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.cuda_test_report).interactive(false));
             ui.separator();
             ui.colored_label(egui::Color32::YELLOW,
-                "Inference backend is not yet implemented. This build validates checkpoint headers and detects the NVIDIA CUDA driver; it does not generate video.");
+                "CUDA runtime integration is in progress. This test validates GPU execution and cuBLAS only; H3 model inference and video generation are not implemented yet.");
         });
     }
 }
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 600.0]).with_min_inner_size([600.0, 480.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([760.0, 640.0]).with_min_inner_size([600.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native("H3 Studio", options, Box::new(|_cc| Ok(Box::<H3Studio>::default())))
