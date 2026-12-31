@@ -33,7 +33,15 @@ impl H3Scheduler {
         let mut sigmas = Vec::with_capacity(num_inference_steps);
         for index in 0..num_inference_steps {
             let sigma = 1.0 - index as f32 / last;
-            let shifted = shift * sigma / (1.0 + (shift - 1.0) * sigma);
+            // Preserve the mathematical endpoints exactly; evaluating the shift
+            // formula at sigma=1 can round away from one for some valid shifts.
+            let shifted = if index == 0 {
+                1.0
+            } else if index + 1 == num_inference_steps {
+                0.0
+            } else {
+                shift * sigma / (1.0 + (shift - 1.0) * sigma)
+            };
             if !shifted.is_finite() || (index + 1 < num_inference_steps && shifted <= 0.0) {
                 bail!("H3 scheduler produced an invalid sigma at grid point {index}");
             }
@@ -223,6 +231,7 @@ mod tests {
         assert!(H3Scheduler::new(100_001, 12.0).is_err());
         assert!(H3Scheduler::new(4, 0.0).is_err());
         assert!(H3Scheduler::new(4, f32::from_bits(1)).is_err());
+        assert_eq!(H3Scheduler::new(5, 0.1).unwrap().sigmas()[0], 1.0);
         let mut scheduler = H3Scheduler::video(4).unwrap();
         assert!(scheduler.step(&[1.0], &[1.0, 2.0]).is_err());
         assert!(scheduler.step(&[f32::NAN], &[1.0]).is_err());
