@@ -1,16 +1,34 @@
 use anyhow::{bail, Context, Result};
+use memmap2::{Mmap, MmapOptions};
 use serde_json::Value;
-use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
+use std::{collections::{BTreeMap, HashMap}, fs::File, io::{Read, Write}, path::Path};
+
+#[derive(Debug, Clone)]
+pub struct TensorInfo {
+    pub name: String,
+    pub dtype: String,
+    pub shape: Vec<u64>,
+    pub start: u64,
+    pub end: u64,
+}
 
 #[derive(Debug)]
 pub struct Inspection {
     pub tensor_count: usize,
     pub summary: String,
+    pub data_start: u64,
+    pub tensors: Vec<TensorInfo>,
+}
+
+pub struct MappedSafetensors {
+    map: Mmap,
+    data_start: usize,
+    tensors: HashMap<String, TensorInfo>,
 }
 
 fn dtype_bytes(dtype: &str) -> Option<u64> {
     match dtype {
-        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" | "F8_E4M3FN" => Some(1),
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" | "F8_E4M3FN" | "F8_E8M0" => Some(1),
         "F16" | "BF16" | "I16" | "U16" => Some(2),
         "F32" | "I32" | "U32" => Some(4),
         "F64" | "I64" | "U64" => Some(8),
@@ -42,6 +60,7 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
     let mut dtype_counts = BTreeMap::<String, usize>::new();
     let mut ranges = Vec::<(u64, u64, String)>::new();
     let mut largest = Vec::<(u64, String, String)>::new();
+    let mut tensors = Vec::<TensorInfo>::new();
 
     for (name, item) in object {
         if name == "__metadata__" {
@@ -56,12 +75,14 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
             .with_context(|| format!("{name}: missing or invalid dtype"))?;
         let element_bytes = dtype_bytes(dtype)
             .with_context(|| format!("{name}: unsupported safetensors dtype {dtype}"))?;
-        let shape = item.get("shape").and_then(Value::as_array)
+        let shape_json = item.get("shape").and_then(Value::as_array)
             .with_context(|| format!("{name}: missing or invalid shape"))?;
+        let mut shape = Vec::with_capacity(shape_json.len());
         let mut elements = 1u64;
-        for dimension in shape {
+        for dimension in shape_json {
             let dimension = dimension.as_u64().with_context(|| format!("{name}: shape contains a negative or non-integer dimension"))?;
             elements = elements.checked_mul(dimension).with_context(|| format!("{name}: shape element count overflow"))?;
+            shape.push(dimension);
         }
         let expected_bytes = elements.checked_mul(element_bytes)
             .with_context(|| format!("{name}: tensor byte size overflow"))?;
@@ -82,6 +103,7 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
         total_bytes = total_bytes.checked_add(expected_bytes).context("tensor byte count overflow")?;
         *dtype_counts.entry(dtype.to_owned()).or_default() += 1;
         largest.push((expected_bytes, name.clone(), format!("{dtype} {shape:?}")));
+        tensors.push(TensorInfo { name: name.clone(), dtype: dtype.to_owned(), shape, start, end });
         count += 1;
     }
 
@@ -108,11 +130,49 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
         .collect::<Vec<_>>().join("\n");
     Ok(Inspection {
         tensor_count: count,
+        data_start,
+        tensors,
         summary: format!(
             "Payload: {:.2} GiB; dtypes: {dtype_summary}\nLargest tensors:\n{largest_summary}",
             total_bytes as f64 / 1_073_741_824.0
         ),
     })
+}
+
+impl MappedSafetensors {
+    /// Maps a validated checkpoint into virtual memory. Payload pages are faulted in by the OS only when accessed.
+    pub fn open(path: &Path) -> Result<Self> {
+        let inspection = inspect(path)?;
+        let file = File::open(path).with_context(|| format!("mapping {}", path.display()))?;
+        let map = unsafe { MmapOptions::new().map(&file) }
+            .with_context(|| format!("memory-mapping {}", path.display()))?;
+        if map.len() as u64 != file.metadata()?.len() {
+            bail!("checkpoint size changed while it was being opened");
+        }
+        let data_start = usize::try_from(inspection.data_start).context("safetensors data offset exceeds address space")?;
+        let tensors = inspection.tensors.into_iter()
+            .map(|tensor| (tensor.name.clone(), tensor))
+            .collect();
+        Ok(Self { map, data_start, tensors })
+    }
+
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.tensors.get(name)
+    }
+
+    pub fn tensor_names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    /// Returns a zero-copy view into the memory-mapped tensor payload.
+    pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        let tensor = self.tensors.get(name).with_context(|| format!("tensor {name} does not exist"))?;
+        let start = self.data_start.checked_add(usize::try_from(tensor.start)?)
+            .context("tensor start offset overflow")?;
+        let end = self.data_start.checked_add(usize::try_from(tensor.end)?)
+            .context("tensor end offset overflow")?;
+        self.map.get(start..end).with_context(|| format!("tensor {name} is outside the mapped file"))
+    }
 }
 
 #[cfg(test)]
@@ -128,8 +188,6 @@ mod tests {
         file.write_all(payload).unwrap();
     }
 
-    use std::io::Write;
-
     #[test]
     fn rejects_too_short_header() {
         let p = std::env::temp_dir().join("h3studio_bad.safetensors");
@@ -141,10 +199,13 @@ mod tests {
     #[test]
     fn validates_shape_dtype_and_payload() {
         let p = std::env::temp_dir().join("h3studio_valid.safetensors");
-        write_safetensors(&p, json!({"weight":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}), &[0u8; 8]);
+        write_safetensors(&p, json!({"weight":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}), &[1,2,3,4,5,6,7,8]);
         let result = inspect(&p).unwrap();
         assert_eq!(result.tensor_count, 1);
         assert!(result.summary.contains("F32: 1"));
+        let mapped = MappedSafetensors::open(&p).unwrap();
+        assert_eq!(mapped.tensor_info("weight").unwrap().shape, vec![2]);
+        assert_eq!(mapped.tensor_bytes("weight").unwrap(), &[1,2,3,4,5,6,7,8]);
         let _ = std::fs::remove_file(p);
     }
 
