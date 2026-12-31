@@ -33,6 +33,7 @@ struct H3Studio {
     backend_log: Vec<String>,
     backend_rx: Option<Receiver<String>>,
     generating: bool,
+    branding: Option<egui::TextureHandle>,
 }
 
 impl Default for H3Studio {
@@ -60,6 +61,7 @@ impl Default for H3Studio {
             ],
             backend_rx: None,
             generating: false,
+            branding: None,
         }
     }
 }
@@ -120,13 +122,28 @@ impl H3Studio {
 impl eframe::App for H3Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_backend();
+        if self.branding.is_none() {
+            let decoded = image::load_from_memory(include_bytes!("../assets/legija-512.png"))
+                .expect("shared Legija branding PNG must be present in the build");
+            let rgba = decoded.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            self.branding = Some(ctx.load_texture("legija-branding", pixels, egui::TextureOptions::LINEAR));
+        }
         if self.generating {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("H3 Studio");
-            ui.label("MiniMax H3 · FL2VA / Ref2VA · Native Windows front end");
+            ui.horizontal(|ui| {
+                if let Some(branding) = &self.branding {
+                    ui.image((branding.id(), egui::vec2(68.0, 68.0)));
+                }
+                ui.vertical(|ui| {
+                    ui.heading("H3 Studio");
+                    ui.label("MiniMax H3 · FL2VA / Ref2VA · Native Windows front end");
+                });
+            });
             ui.separator();
 
             ui.heading("Inference runtime");
