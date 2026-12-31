@@ -22,6 +22,7 @@ struct H3Studio {
     bf16_test_report: String,
     rmsnorm_test_report: String,
     swiglu_test_report: String,
+    rope_test_report: String,
 }
 
 impl Default for H3Studio {
@@ -46,6 +47,7 @@ impl Default for H3Studio {
             bf16_test_report: "BF16 Tensor Core GEMM test has not been run.".to_owned(),
             rmsnorm_test_report: "BF16 RMSNorm test has not been run.".to_owned(),
             swiglu_test_report: "BF16 SwiGLU test has not been run.".to_owned(),
+            rope_test_report: "H3 three-axis RoPE test has not been run.".to_owned(),
         }
     }
 }
@@ -140,6 +142,13 @@ impl eframe::App for H3Studio {
                     .unwrap_or_else(|error| format!("FAIL — {error:#}"));
             }
             ui.add(egui::TextEdit::singleline(&mut self.swiglu_test_report).interactive(false));
+            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run H3 three-axis RoPE kernel test")).clicked() {
+                self.rope_test_report = self.native_cuda.as_ref()
+                    .expect("button is enabled only when native CUDA is loaded")
+                    .rope_3axis_test()
+                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.rope_test_report).interactive(false));
             ui.separator();
             ui.colored_label(egui::Color32::YELLOW,
                 "CUDA runtime integration is in progress. This test validates GPU execution and cuBLAS only; H3 model inference and video generation are not implemented yet.");
