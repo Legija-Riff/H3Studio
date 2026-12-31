@@ -3,6 +3,16 @@ use libloading::Library;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::Arc;
 
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetDllDirectoryW(path: *const u16) -> i32;
+    fn GetLastError() -> u32;
+}
+
 #[repr(C)]
 struct DeviceInfo {
     name: [c_char; 256],
@@ -289,17 +299,39 @@ impl NativeCuda {
     pub fn load() -> Result<Self> {
         let exe = std::env::current_exe().context("locating H3Studio executable")?;
         let root = exe.parent().context("executable has no parent directory")?;
+        #[cfg(windows)]
+        {
+            let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
+            wide.push(0);
+            // CUDA/cuBLAS dependencies are staged beside the executable. Explicitly
+            // add that directory to the Windows DLL dependency search path before
+            // loading h3_cuda.dll; otherwise the primary DLL can exist but fail to load.
+            let ok = unsafe { SetDllDirectoryW(wide.as_ptr()) };
+            if ok == 0 {
+                let code = unsafe { GetLastError() };
+                return Err(anyhow!("Windows refused to register the application DLL directory (error {code}): {}", root.display()));
+            }
+        }
         let candidates = [
             root.join("h3_cuda.dll"),
             root.join("runtime").join("h3_cuda.dll"),
             root.join("native").join("h3_cuda.dll"),
+            root.join("bin").join("h3_cuda.dll"),
         ];
         let path = candidates.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
             anyhow!("h3_cuda.dll not found beside the application or in its runtime/native folder")
         })?;
 
         unsafe {
-            let library = Arc::new(Library::new(&path).with_context(|| format!("loading {}", path.display()))?);
+            let library = Arc::new(Library::new(&path).map_err(|error| {
+                #[cfg(windows)]
+                {
+                    let code = GetLastError();
+                    anyhow!("loading {} failed: {error}; Win32 error {code}. Check that cudart, cuBLAS and the MSVC runtime DLLs are present beside the executable.", path.display())
+                }
+                #[cfg(not(windows))]
+                { anyhow!("loading {} failed: {error}", path.display()) }
+            })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
             if version != 0x0001_000a {
