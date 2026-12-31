@@ -89,6 +89,14 @@ impl H3Studio {
         path.join("vae/config.json").is_file() && path.join("audio_vae/config.json").is_file()
     }
 
+    fn is_expected_transformer_component(path: &std::path::Path, architecture: Architecture) -> bool {
+        let expected = std::path::Path::new(architecture.transformer_config_relative_path())
+            .parent()
+            .and_then(std::path::Path::file_name)
+            .and_then(std::ffi::OsStr::to_str);
+        path.file_name().and_then(std::ffi::OsStr::to_str) == expected
+    }
+
     fn resolve_checkpoint_selection(
         selected: &std::path::Path,
         architecture: Architecture,
@@ -100,7 +108,7 @@ impl H3Studio {
                     return (component_dir.to_path_buf(), Some(selected.to_path_buf()));
                 }
             }
-            if selected.join("config.json").is_file() {
+            if selected.join("config.json").is_file() && Self::is_expected_transformer_component(selected, architecture) {
                 if let Some(root) = selected.parent() {
                     if Self::is_h3_model_root(root) {
                         return (selected.to_path_buf(), Some(root.to_path_buf()));
@@ -109,7 +117,8 @@ impl H3Studio {
             }
         } else if selected.is_file() {
             if let Some(component_dir) = selected.parent() {
-                if component_dir.join("config.json").is_file() {
+                if component_dir.join("config.json").is_file() &&
+                    Self::is_expected_transformer_component(component_dir, architecture) {
                     if let Some(root) = component_dir.parent() {
                         if Self::is_h3_model_root(root) {
                             return (selected.to_path_buf(), Some(root.to_path_buf()));
