@@ -44,6 +44,30 @@ __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloa
     }
 }
 
+__global__ void rope_3axis_bf16_kernel(const __nv_bfloat16* input, const int32_t* positions, __nv_bfloat16* output, size_t elements, int heads, float theta) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= elements) return;
+    const int channel = static_cast<int>(index % 128);
+    if (channel >= 96) { output[index] = input[index]; return; }
+    const size_t token = index / (static_cast<size_t>(heads) * 128);
+    const int pair = channel < 48 ? channel : channel - 48;
+    const int axis = pair / 16;
+    const int frequency = pair % 16;
+    const float inverse_frequency = powf(theta, -static_cast<float>(frequency) / 16.0f);
+    const float angle = static_cast<float>(positions[token * 3 + axis]) * inverse_frequency;
+    const __nv_bfloat16 cosine = __float2bfloat16_rn(cosf(angle));
+    const __nv_bfloat16 sine = __float2bfloat16_rn(sinf(angle));
+    const size_t partner = channel < 48 ? index + 48 : index - 48;
+    const float current = __bfloat162float(input[index]);
+    const float other = __bfloat162float(input[partner]);
+    const float cosine_product = channel < 48 ? current * __bfloat162float(cosine) : current * __bfloat162float(cosine);
+    const float sine_product = channel < 48 ? -other * __bfloat162float(sine) : other * __bfloat162float(sine);
+    const __nv_bfloat16 rounded_cosine_product = __float2bfloat16_rn(cosine_product);
+    const __nv_bfloat16 rounded_sine_product = __float2bfloat16_rn(sine_product);
+    const float result = __bfloat162float(rounded_cosine_product) + __bfloat162float(rounded_sine_product);
+    output[index] = __float2bfloat16_rn(result);
+}
+
 __global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* output, size_t elements, int columns) {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= elements) return;
@@ -278,6 +302,29 @@ uint32_t h3_cuda_abi_version(void) {
 }
 
 }
+int h3_cuda_rope_3axis_bf16(void* opaque_input, void* opaque_positions, void* opaque_output, int tokens, int heads, float theta) {
+    auto* input = static_cast<DeviceBuffer*>(opaque_input);
+    auto* positions = static_cast<DeviceBuffer*>(opaque_positions);
+    auto* output = static_cast<DeviceBuffer*>(opaque_output);
+    if (!input || !positions || !output || tokens <= 0 || heads <= 0 || !std::isfinite(theta) || theta <= 0.0f) {
+        last_error = "invalid three-axis BF16 RoPE arguments"; return -1;
+    }
+    const size_t elements = static_cast<size_t>(tokens) * static_cast<size_t>(heads) * 128;
+    const size_t tensor_bytes = elements * sizeof(uint16_t);
+    const size_t position_bytes = static_cast<size_t>(tokens) * 3 * sizeof(int32_t);
+    if (input->ordinal != positions->ordinal || input->ordinal != output->ordinal || input->bytes < tensor_bytes || output->bytes < tensor_bytes || positions->bytes < position_bytes) {
+        last_error = "three-axis BF16 RoPE buffers have mismatched devices or insufficient capacity"; return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(input->ordinal), "cudaSetDevice")) return error;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((elements + threads - 1) / threads);
+    rope_3axis_bf16_kernel<<<blocks, threads>>>(static_cast<const __nv_bfloat16*>(input->data), static_cast<const int32_t*>(positions->data), static_cast<__nv_bfloat16*>(output->data), elements, heads, theta);
+    if (const int error = fail_cuda(cudaGetLastError(), "three-axis RoPE kernel launch")) return error;
+    if (const int error = fail_cuda(cudaDeviceSynchronize(), "three-axis RoPE kernel synchronize")) return error;
+    last_error.clear();
+    return 0;
+}
+
 int h3_cuda_swiglu_bf16(void* opaque_input, void* opaque_output, int rows, int columns) {
     auto* input = static_cast<DeviceBuffer*>(opaque_input);
     auto* output = static_cast<DeviceBuffer*>(opaque_output);
