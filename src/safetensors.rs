@@ -24,6 +24,7 @@ pub struct MappedSafetensors {
     map: Mmap,
     data_start: usize,
     tensors: HashMap<String, TensorInfo>,
+    summary: String,
 }
 
 fn dtype_bytes(dtype: &str) -> Option<u64> {
@@ -150,11 +151,16 @@ impl MappedSafetensors {
             bail!("checkpoint size changed while it was being opened");
         }
         let data_start = usize::try_from(inspection.data_start).context("safetensors data offset exceeds address space")?;
+        let summary = inspection.summary.clone();
         let tensors = inspection.tensors.into_iter()
             .map(|tensor| (tensor.name.clone(), tensor))
             .collect();
-        Ok(Self { map, data_start, tensors })
+        Ok(Self { map, data_start, tensors, summary })
     }
+
+    pub fn tensor_count(&self) -> usize { self.tensors.len() }
+
+    pub fn summary(&self) -> &str { &self.summary }
 
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.get(name)
