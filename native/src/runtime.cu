@@ -422,7 +422,7 @@ int h3_cuda_linear_f32(void* opaque_input, void* opaque_weight, void* opaque_bia
     const size_t output_bytes = static_cast<size_t>(rows) * static_cast<size_t>(out_features) * sizeof(float);
     if (input->ordinal != weight->ordinal || input->ordinal != bias->ordinal || input->ordinal != output->ordinal ||
         input->bytes < input_bytes || weight->bytes < weight_bytes || bias->bytes < bias_bytes || output->bytes < output_bytes ||
-        input == output || weight == output || bias == output) {
+        input == output || weight == output || bias == output || input == weight || input == bias || weight == bias) {
         last_error = "FP32 linear buffers have mismatched devices, aliasing, or insufficient capacity";
         return -1;
     }
