@@ -365,6 +365,16 @@ impl NativeCuda {
 
     fn upload_payload(&self, bytes: &[u8], shape: Vec<u64>, ordinal: i32, label: &str, element_type: DeviceElementType) -> Result<DeviceTensor> {
         if bytes.is_empty() { return Err(anyhow!("tensor {label} has an empty payload")); }
+        let element_bytes = match element_type {
+            DeviceElementType::Bf16 => 2usize,
+            DeviceElementType::F32 | DeviceElementType::I32 => 4usize,
+        };
+        let expected_bytes = shape.iter().try_fold(element_bytes, |size, &dimension| {
+            size.checked_mul(usize::try_from(dimension).ok()?)
+        }).ok_or_else(|| anyhow!("tensor {label} shape byte count overflows address space"))?;
+        if bytes.len() != expected_bytes {
+            return Err(anyhow!("tensor {label} payload has {} bytes; {:?} shape {:?} requires {expected_bytes}", bytes.len(), element_type, shape));
+        }
         let (free_bytes, total_bytes) = self.memory_info(ordinal)?;
         const RESERVED_BYTES: usize = 256 * 1024 * 1024;
         let upload_budget = free_bytes.saturating_sub(RESERVED_BYTES);
