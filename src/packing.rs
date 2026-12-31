@@ -40,6 +40,14 @@ pub struct PackedH3Sequence {
 }
 
 impl PackedH3Sequence {
+    /// Builds a scheduler row mask for one modality, excluding fixed condition rows.
+    pub fn scheduler_mask_for_modality(&self, modality: H3Modality) -> Vec<bool> {
+        self.modality_tags.iter()
+            .zip(self.scheduler_update_mask.iter())
+            .map(|(tag, update)| *tag == modality.tag() && *update)
+            .collect()
+    }
+
     pub fn pack(hidden_size: usize, segments: &[H3TokenSegment<'_>]) -> Result<Self> {
         if hidden_size == 0 || hidden_size > 8192 {
             return Err(anyhow!("H3 packed sequence hidden size must be in 1..=8192"));
@@ -130,6 +138,8 @@ mod tests {
         assert_eq!(packed.modality_tags, [0, 0, 1]);
         assert_eq!(packed.positions, [1, 2, 3, 1, 2, 4, 0, 0, 0]);
         assert_eq!(packed.scheduler_update_mask, [true, false, false]);
+        assert_eq!(packed.scheduler_mask_for_modality(H3Modality::Video), [true, false, false]);
+        assert_eq!(packed.scheduler_mask_for_modality(H3Modality::Text), [false, false, false]);
     }
 
     #[test]
