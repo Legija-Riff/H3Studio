@@ -215,6 +215,7 @@ pub struct WanGpComponents {
     pub visual_vae: Option<std::path::PathBuf>,
     pub audio_vae: Option<std::path::PathBuf>,
     pub text_encoder: Option<std::path::PathBuf>,
+    pub vdn_module: Option<std::path::PathBuf>,
     pub report: String,
 }
 
@@ -260,10 +261,13 @@ pub fn discover_wangp_components(root: &std::path::Path) -> WanGpComponents {
         "qwen3vl-32B-MiniMax-H3-Q2_K.gguf",
         "qwen3vl-32B-MiniMax-H3-Q4_K_M.gguf",
     ]);
+    let vdn_module = find_named(&["minimax_h3_vdn_module_int8_convrot.safetensors", "minimax_h3_vdn_module_bf16.safetensors"]);
     let mut transformer_candidates = Vec::<PathBuf>::new();
     // WanGP transformer checkpoints are often one file. Identify them by
     // transformer-specific tensor keys, not by a fragile basename assumption.
     for path in &files {
+        let basename = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default().to_ascii_lowercase();
+        if basename.contains("vdn_module") || basename.contains("vae") || basename.contains("qwen") { continue; }
         if let Ok(header) = crate::safetensors::inspect(path) {
             let names: BTreeSet<&str> = header.tensors.iter().map(|tensor| tensor.name.as_str()).collect();
             let has = |suffix: &str| names.iter().any(|name| *name == suffix || name.ends_with(&format!(".{suffix}")));
@@ -300,6 +304,11 @@ pub fn discover_wangp_components(root: &std::path::Path) -> WanGpComponents {
     for (label, path) in [("Visual VAE", &visual_vae), ("Audio VAE", &audio_vae), ("Text encoder", &text_encoder)] {
         lines.push(path.as_ref().map(|p| format!("{label}: {}", p.display())).unwrap_or_else(|| format!("{label}: NOT FOUND")));
     }
+    lines.push(vdn_module.as_ref().map(|p| format!("Optional VDN module: {}", p.display())).unwrap_or_else(|| "Optional VDN module: NOT FOUND".to_owned()));
+    if transformer_count > 1 {
+        lines.push("Transformer candidates (select the correct task/variant manually):".to_owned());
+        lines.extend(transformer_candidates.iter().map(|p| format!("  {}", p.display())));
+    }
     lines.push("Discovery is metadata/path identification only; it does not load weights or enable inference.".to_owned());
-    WanGpComponents { transformer, visual_vae, audio_vae, text_encoder, report: lines.join("\n") }
+    WanGpComponents { transformer, visual_vae, audio_vae, text_encoder, vdn_module, report: lines.join("\n") }
 }
