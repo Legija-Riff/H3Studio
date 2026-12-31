@@ -706,8 +706,28 @@ impl NativeCuda {
         if table.ordinal != weights.ordinal || table.shape.len() != 2 ||
             table.shape[0] < 2 || table.shape[0] > 4097 ||
             table.shape[1] != weights.adaln_rank as u64 ||
-            table.bytes < table.shape[0] as usize * table.shape[1] as usize * 4 {
-            return Err(anyhow!("pruned H3 AdaLN table must be an FP32 [grid, {}] tensor on GPU {}", weights.adaln_rank, weights.ordinal));
+            table.bytes < table.shape[0] as usize * table.shape[1] as usize * 4 ||
+            table.handle.is_null() {
+            return Err(anyhow!("pruned H3 AdaLN table must be a valid FP32 [grid, {}] tensor on GPU {}", weights.adaln_rank, weights.ordinal));
+        }
+        let adaln_output = weights.hidden_size.checked_mul(18)
+            .ok_or_else(|| anyhow!("pruned AdaLN output dimension overflow"))?;
+        let expected_weight_shape = vec![adaln_output as u64, weights.adaln_rank as u64];
+        let expected_bias_shape = vec![adaln_output as u64];
+        let expected_weight_bytes = adaln_output.checked_mul(weights.adaln_rank)
+            .and_then(|elements| elements.checked_mul(4))
+            .ok_or_else(|| anyhow!("pruned AdaLN weight byte count overflow"))?;
+        let expected_bias_bytes = adaln_output.checked_mul(4)
+            .ok_or_else(|| anyhow!("pruned AdaLN bias byte count overflow"))?;
+        if weights.adaln_proj_weight.ordinal != weights.ordinal ||
+            weights.adaln_proj_weight.shape != expected_weight_shape ||
+            weights.adaln_proj_weight.bytes < expected_weight_bytes ||
+            weights.adaln_proj_weight.handle.is_null() ||
+            weights.adaln_proj_bias.ordinal != weights.ordinal ||
+            weights.adaln_proj_bias.shape != expected_bias_shape ||
+            weights.adaln_proj_bias.bytes < expected_bias_bytes ||
+            weights.adaln_proj_bias.handle.is_null() {
+            return Err(anyhow!("pruned H3 AdaLN projection weights have an invalid device, shape, or capacity"));
         }
         let tokens = timesteps.len();
         let output_shape = vec![tokens as u64, weights.hidden_size as u64];
