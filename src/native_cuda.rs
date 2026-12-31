@@ -23,6 +23,7 @@ type BufferUpload = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> i
 type BufferDownload = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32;
 type BufferDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
+type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 
 pub struct NativeCuda {
     _library: Library,
@@ -33,6 +34,7 @@ pub struct NativeCuda {
     buffer_download: BufferDownload,
     buffer_destroy: BufferDestroy,
     sgemm_f32: SgemmF32,
+    gemm_bf16: GemmBf16,
     device_count: i32,
     device_report: String,
 }
@@ -54,7 +56,7 @@ impl NativeCuda {
             let library = Library::new(&path).with_context(|| format!("loading {}", path.display()))?;
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0000 {
+            if version != 0x0001_0001 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -66,13 +68,14 @@ impl NativeCuda {
             let buffer_download: BufferDownload = *library.get(b"h3_cuda_buffer_download\0")?;
             let buffer_destroy: BufferDestroy = *library.get(b"h3_cuda_buffer_destroy\0")?;
             let sgemm_f32: SgemmF32 = *library.get(b"h3_cuda_sgemm_f32\0")?;
+            let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
 
             let mut count = 0;
             let status = get_count(&mut count);
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.0\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.1\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -98,6 +101,7 @@ impl NativeCuda {
                 buffer_download,
                 buffer_destroy,
                 sgemm_f32,
+                gemm_bf16,
                 device_count: count,
                 device_report: report,
             })
@@ -139,6 +143,45 @@ impl NativeCuda {
         let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
         if max_error > 1e-4 { return Err(anyhow!("CUDA tensor GEMM result mismatch: expected {expected:?}, received {actual:?}")); }
         Ok(format!("PASS — uploaded A/B tensors, executed cuBLAS SGEMM, downloaded C. Result: {actual:?}; max error: {max_error:.6}"))
+    }
+
+    pub fn bf16_test(&self) -> Result<String> {
+        if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
+        fn bf16(value: f32) -> u16 {
+            let bits = value.to_bits();
+            ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+        }
+        fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
+        let a_host = [bf16(1.0), bf16(2.0), bf16(3.0), bf16(4.0)];
+        let b_host = [bf16(5.0), bf16(6.0), bf16(7.0), bf16(8.0)];
+        let expected = [23.0f32, 34.0, 31.0, 46.0];
+        let mut actual = [0u16; 4];
+        let bytes = std::mem::size_of_val(&a_host);
+        unsafe {
+            let a = (self.buffer_create)(0, bytes);
+            if a.is_null() { return Err(anyhow!("BF16 tensor A allocation failed: {}", read_error(self.last_error))); }
+            let b = (self.buffer_create)(0, bytes);
+            if b.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(a); return Err(anyhow!("BF16 tensor B allocation failed: {error}")); }
+            let c = (self.buffer_create)(0, bytes);
+            if c.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(b); (self.buffer_destroy)(a); return Err(anyhow!("BF16 tensor C allocation failed: {error}")); }
+            let result = (|| -> Result<()> {
+                let status = (self.buffer_upload)(a, a_host.as_ptr().cast(), bytes);
+                if status != 0 { return Err(anyhow!("BF16 tensor A upload failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_upload)(b, b_host.as_ptr().cast(), bytes);
+                if status != 0 { return Err(anyhow!("BF16 tensor B upload failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.gemm_bf16)(a, b, c, 2, 2, 2);
+                if status != 0 { return Err(anyhow!("cuBLAS BF16 GEMM failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(c, actual.as_mut_ptr().cast(), bytes);
+                if status != 0 { return Err(anyhow!("BF16 tensor C download failed ({status}): {}", read_error(self.last_error))); }
+                Ok(())
+            })();
+            (self.buffer_destroy)(c); (self.buffer_destroy)(b); (self.buffer_destroy)(a);
+            result?;
+        }
+        let actual_f32 = actual.map(from_bf16);
+        let max_error = actual_f32.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
+        if max_error > 0.05 { return Err(anyhow!("BF16 tensor GEMM mismatch: expected {expected:?}, received {actual_f32:?}")); }
+        Ok(format!("PASS — BF16 tensors uploaded, cuBLAS Tensor Core GEMM executed, result downloaded: {actual_f32:?}; max error: {max_error:.6}"))
     }
 
     pub fn self_test(&self) -> Result<String> {
