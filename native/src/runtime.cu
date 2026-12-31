@@ -5,6 +5,7 @@
 #include <cublas_v2.h>
 
 #include <cmath>
+#include <cfloat>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -94,7 +95,7 @@ __global__ void attention_reference_bf16_kernel(
     __syncthreads();
 
     if (tid == 0) {
-        float maximum = -CUDART_INF_F;
+        float maximum = -FLT_MAX;
         for (int i = 0; i < tokens; ++i) maximum = fmaxf(maximum, scores[i]);
         float denominator = 0.0f;
         for (int i = 0; i < tokens; ++i) {
