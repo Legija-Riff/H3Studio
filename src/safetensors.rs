@@ -193,7 +193,10 @@ impl MappedSafetensorsSet {
     pub fn open(path: &Path) -> Result<Self> {
         let mut paths: Vec<PathBuf> = if path.is_file() {
             let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            if let Some(indexed) = Self::indexed_shards(parent)? { indexed } else { vec![path.to_path_buf()] }
+            match Self::indexed_shards(parent)? {
+                Some(indexed) if indexed.iter().any(|shard| shard.file_name() == path.file_name()) => indexed,
+                _ => vec![path.to_path_buf()],
+            }
         } else if path.is_dir() {
             if let Some(indexed) = Self::indexed_shards(path)? {
                 indexed
