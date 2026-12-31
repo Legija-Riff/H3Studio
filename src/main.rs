@@ -103,8 +103,7 @@ impl H3Studio {
                         // Official HF layout is <repo>/<FL2VA|Ref2VA>/<components>.
                         // The VAE and transformer configs are relative to the task
                         // directory, not the repository root.
-                        let task_root = component_dir.parent().unwrap_or(selected);
-                        return (component_dir.to_path_buf(), Some(task_root.to_path_buf()));
+                        return (component_dir.to_path_buf(), Some(selected.to_path_buf()));
                     }
                 }
             }
@@ -112,9 +111,12 @@ impl H3Studio {
                 let component_name = selected.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
                 let expected = match architecture { Architecture::Fl2va => component_name == "transformer", Architecture::Ref2va => component_name == "transformer" || component_name == "transformer_ref" };
                 if expected {
-                    if let Some(root) = selected.parent() {
-                        if Self::is_h3_model_root(root) {
-                            return (selected.to_path_buf(), Some(root.to_path_buf()));
+                    if let Some(task_root) = selected.parent() {
+                        if Self::is_h3_model_root(task_root) {
+                            let repository_root = task_root.parent()
+                                .filter(|parent| parent.join("FL2VA").is_dir() || parent.join("Ref2VA").is_dir())
+                                .unwrap_or(task_root);
+                            return (selected.to_path_buf(), Some(repository_root.to_path_buf()));
                         }
                     }
                 }
@@ -132,7 +134,10 @@ impl H3Studio {
                                     .filter_map(Result::ok)
                                     .any(|entry| entry.file_name().to_string_lossy().ends_with(".safetensors.index.json"));
                             let checkpoint = if has_index { component_dir.to_path_buf() } else { selected.to_path_buf() };
-                            return (checkpoint, Some(root.to_path_buf()));
+                            let repository_root = root.parent()
+                                .filter(|parent| parent.join("FL2VA").is_dir() || parent.join("Ref2VA").is_dir())
+                                .unwrap_or(root);
+                            return (checkpoint, Some(repository_root.to_path_buf()));
                         }
                     }
                 }
@@ -165,13 +170,33 @@ impl H3Studio {
     }
 
     fn reload_model_configs(&mut self) {
-        let Some(root) = self.model_root.as_ref() else {
+        let Some(repository_root) = self.model_root.as_ref() else {
             self.model_configs = None;
             self.model_config_architecture = None;
             self.model_config_report = "No official H3 model root detected; transformer/VAE configs were not loaded.".to_owned();
             return;
         };
-        match model::H3ModelConfigBundle::load(root, self.architecture) {
+        let config_path = self.architecture.transformer_config_candidates().iter()
+            .map(|relative| repository_root.join(relative))
+            .find(|candidate| candidate.is_file());
+        let task_root = config_path.as_ref()
+            .and_then(|path| path.parent())
+            .and_then(std::path::Path::parent);
+        let Some(task_root) = task_root else {
+            self.model_configs = None;
+            self.model_config_architecture = Some(self.architecture);
+            self.model_config_report = format!("No {} transformer config found under {}. Reopen the correct task folder or the full H3 repository root.", self.architecture.label(), repository_root.display());
+            return;
+        };
+        let task_name = task_root.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
+        if (task_name.eq_ignore_ascii_case("FL2VA") && self.architecture == Architecture::Ref2va)
+            || (task_name.eq_ignore_ascii_case("Ref2VA") && self.architecture == Architecture::Fl2va) {
+            self.model_configs = None;
+            self.model_config_architecture = Some(self.architecture);
+            self.model_config_report = format!("The selected folder contains {task_name}, not {}. Reopen the full repository root to switch pipelines.", self.architecture.label());
+            return;
+        }
+        match model::H3ModelConfigBundle::load(task_root, self.architecture) {
             Ok(configs) => {
                 self.model_config_report = format!(
                     "H3 CONFIGS VALIDATED — {}\nTransformer: {} layers, hidden {}, {} heads × {}, FFN {}\nVisual VAE: {} latent channels, {} mean/std values\nAudio VAE: {} latent channels, {} mean/std values at {} Hz",
@@ -256,9 +281,9 @@ mod model_root_selection_tests {
         let (fl_component, fl_root) = H3Studio::resolve_checkpoint_selection(&base, Architecture::Fl2va);
         let (rf_component, rf_root) = H3Studio::resolve_checkpoint_selection(&base, Architecture::Ref2va);
         assert_eq!(fl_component, fl.join("transformer"));
-        assert_eq!(fl_root, Some(fl.clone()));
+        assert_eq!(fl_root, Some(base.clone()));
         assert_eq!(rf_component, rf.join("transformer"));
-        assert_eq!(rf_root, Some(rf.clone()));
+        assert_eq!(rf_root, Some(base.clone()));
         std::fs::remove_dir_all(base).unwrap();
     }
 
