@@ -475,8 +475,8 @@ impl NativeCuda {
             4 => DeviceElementType::F32,
             _ => return Err(anyhow!("unsupported device tensor element size {element_bytes} for {label}; expected BF16 (2) or FP32 (4)")),
         };
-        if shape.is_empty() {
-            return Err(anyhow!("invalid allocation shape for {label}"));
+        if shape.is_empty() || shape.iter().any(|dimension| *dimension == 0) {
+            return Err(anyhow!("allocation shape for {label} must contain only nonzero dimensions"));
         }
         let elements = shape.iter().try_fold(1usize, |count, &dimension| {
             count.checked_mul(usize::try_from(dimension).ok()?)
