@@ -410,9 +410,15 @@ impl eframe::App for H3Studio {
 }
 
 fn main() -> eframe::Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([800.0, 720.0]).with_min_inner_size([600.0, 480.0]),
-        ..Default::default()
-    };
+    let icon = image::load_from_memory(include_bytes!("../assets/legija-512.png")).ok().map(|image| {
+        let rgba = image.into_rgba8();
+        let (width, height) = rgba.dimensions();
+        egui::IconData { rgba: rgba.into_raw(), width, height }
+    });
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([960.0, 760.0])
+        .with_min_inner_size([720.0, 560.0]);
+    if let Some(icon) = icon { viewport = viewport.with_icon(icon); }
+    let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("H3 Studio", options, Box::new(|_cc| Ok(Box::<H3Studio>::default())))
 }
