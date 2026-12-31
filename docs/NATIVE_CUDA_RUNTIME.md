@@ -28,11 +28,13 @@ Diffusers is used as a *conceptual pipeline reference*, not linked or embedded. 
 
 ## Current native source milestone
 
-The current source defines a versioned C ABI 1.0.8 and implements:
+The current source defines a versioned C ABI 1.0.9 and implements:
 - Device enumeration, VRAM reporting, opaque CUDA buffers and Safetensors-to-GPU BF16 uploads.
 - Row-major FP32/BF16 GEMM and a PyTorch Linear projection path that consumes checkpoint weights in [out_features, in_features] layout.
 - BF16 RMSNorm, SwiGLU, H3 three-axis RoPE and a correctness-first packed-sequence self-attention reference kernel with optional additive masks (maximum 4,096 tokens).
-- An H3 transformer-block orchestration function: pre-RMSNorm, per-row AdaLN, Q/K/V projections, Q/K RMSNorm, RoPE, full self-attention, output projection and gated residual, followed by the second RMSNorm/AdaLN, SwiGLU FFN and gated residual.
+- An H3 transformer-block orchestration function: pre-RMSNorm, per-token AdaLN, Q/K/V projections, Q/K RMSNorm, RoPE, full self-attention, output projection and gated residual, followed by the second RMSNorm/AdaLN, SwiGLU FFN and gated residual.
+- A native FP32 pruned AdaLN path: interpolate the checkpoint-wide `adaln_t_table` at each token timestep, gather video/text/audio modality rows, apply each block's FP32 low-rank projection and emit FP32 shifts/scales plus BF16 gates.
+- Original fused QKV layouts are selected explicitly (per-head interleaved or stacked); original `[gate; value]` FFN weights are reordered to the native `[value; gate]` SwiGLU layout. Tensor-key prefix discovery is unique-match only, so ambiguous checkpoint names fail closed.
 - A small zero-gate identity smoke test for the complete block path.
 
 These are source-level implementation milestones, **not verified build or inference results**. The current Windows CI run must compile the Rust FFI and CUDA DLL before any build claim can be made. The zero-gate smoke test must then be run on a real NVIDIA GPU. The attention implementation is a slow correctness baseline, not production FlashAttention.
