@@ -78,7 +78,10 @@ impl H3Scheduler {
                 let x0 = x_t + sigma * v;
                 ratio * x_t + keep * x0
             })
-            .collect();
+            .collect::<Vec<_>>();
+        if next.iter().any(|value| !value.is_finite()) {
+            bail!("H3 scheduler update produced a non-finite sample; step was not advanced");
+        }
         self.step_index += 1;
         Ok(next)
     }
