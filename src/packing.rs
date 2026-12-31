@@ -42,9 +42,11 @@ pub struct PackedH3Sequence {
 impl PackedH3Sequence {
     /// Builds a scheduler row mask for one modality, excluding fixed condition rows.
     pub fn scheduler_mask_for_modality(&self, modality: H3Modality) -> Vec<bool> {
-        self.modality_tags.iter()
-            .zip(self.scheduler_update_mask.iter())
-            .map(|(tag, update)| *tag == modality.tag() && *update)
+        (0..self.tokens)
+            .map(|index| {
+                self.modality_tags.get(index) == Some(&modality.tag()) &&
+                    self.scheduler_update_mask.get(index) == Some(&true)
+            })
             .collect()
     }
 
