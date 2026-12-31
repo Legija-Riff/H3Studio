@@ -87,15 +87,8 @@ impl Default for H3Studio {
 
 impl H3Studio {
     fn is_h3_model_root(path: &std::path::Path) -> bool {
-        path.join("vae/config.json").is_file() && path.join("audio_vae/config.json").is_file()
-    }
-
-    fn is_expected_transformer_component(path: &std::path::Path, architecture: Architecture) -> bool {
-        let expected = std::path::Path::new(architecture.transformer_config_relative_path())
-            .parent()
-            .and_then(std::path::Path::file_name)
-            .and_then(std::ffi::OsStr::to_str);
-        path.file_name().and_then(std::ffi::OsStr::to_str) == expected
+        (path.join("visual_vae/config.json").is_file() || path.join("vae/config.json").is_file())
+            && path.join("audio_vae/config.json").is_file()
     }
 
     fn resolve_checkpoint_selection(
@@ -103,23 +96,28 @@ impl H3Studio {
         architecture: Architecture,
     ) -> (PathBuf, Option<PathBuf>) {
         if selected.is_dir() {
-            let config = selected.join(architecture.transformer_config_relative_path());
-            if config.is_file() {
-                if let Some(component_dir) = config.parent() {
-                    return (component_dir.to_path_buf(), Some(selected.to_path_buf()));
+            for relative in architecture.transformer_config_candidates() {
+                let config = selected.join(relative);
+                if config.is_file() {
+                    if let Some(component_dir) = config.parent() {
+                        return (component_dir.to_path_buf(), Some(selected.to_path_buf()));
+                    }
                 }
             }
-            if selected.join("config.json").is_file() && Self::is_expected_transformer_component(selected, architecture) {
-                if let Some(root) = selected.parent() {
-                    if Self::is_h3_model_root(root) {
-                        return (selected.to_path_buf(), Some(root.to_path_buf()));
+            if selected.join("config.json").is_file() {
+                let component_name = selected.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("");
+                let expected = match architecture { Architecture::Fl2va => component_name == "transformer", Architecture::Ref2va => component_name == "transformer" || component_name == "transformer_ref" };
+                if expected {
+                    if let Some(root) = selected.parent() {
+                        if Self::is_h3_model_root(root) {
+                            return (selected.to_path_buf(), Some(root.to_path_buf()));
+                        }
                     }
                 }
             }
         } else if selected.is_file() {
             if let Some(component_dir) = selected.parent() {
-                if component_dir.join("config.json").is_file() &&
-                    Self::is_expected_transformer_component(component_dir, architecture) {
+                if component_dir.join("config.json").is_file() {
                     if let Some(root) = component_dir.parent() {
                         if Self::is_h3_model_root(root) {
                             return (selected.to_path_buf(), Some(root.to_path_buf()));
@@ -131,19 +129,26 @@ impl H3Studio {
         (selected.to_path_buf(), None)
     }
 
-    fn checkpoint_stack_compatibility(mapped: &safetensors::MappedSafetensorsSet) -> &'static str {
-        let has_pruned_blocks = mapped.find_unique_tensor_suffix("blocks.0.norm1.weight").is_ok();
-        let has_pruned_adaln = mapped.find_unique_tensor_suffix("blocks.0.adaln_proj.linear.weight").is_ok() &&
-            mapped.find_unique_tensor_suffix("blocks.0.adaln_proj.linear.bias").is_ok();
-        let has_adaln_table = mapped.find_unique_tensor_suffix("adaln_t_table").is_ok();
+    fn checkpoint_stack_compatibility(mapped: &safetensors::MappedSafetensorsSet) -> String {
+        let has = |suffix: &str| mapped.find_unique_tensor_suffix(suffix).is_ok();
+        let has_pruned_blocks = has("blocks.0.norm1.weight");
+        let has_pruned_adaln = has("blocks.0.adaln_proj.linear.weight") && has("blocks.0.adaln_proj.linear.bias");
+        let has_adaln_table = has("adaln_t_table");
+        let has_diffusers_blocks = has("transformer_blocks.0.norm1.weight");
+        let has_wan_h3_anchors = has("video_patch_proj.weight") && has("time_embedder.proj_in.weight")
+            && has("token_refiner.blocks.0.norm1.weight");
         if has_pruned_blocks && has_pruned_adaln && has_adaln_table {
-            "PRUNED H3 KEY LAYOUT DETECTED — first-block AdaLN keys and shared timestep table found; full per-layer shape/dtype preflight runs before inference."
-        } else if mapped.find_unique_tensor_suffix("transformer_blocks.0.norm1.weight").is_ok() {
-            "DIFFUSERS H3 LAYOUT — checkpoint is structurally valid, but the current native pruned stack loader expects WanGP-style blocks.* keys and adaln_t_table."
-        } else if has_pruned_blocks {
-            "UNPRUNED/INCOMPLETE H3 LAYOUT — transformer blocks were found, but the required shared pruned AdaLN table is missing."
+            "WAN-GP PRUNED H3 CHECKPOINT — native pruned transformer key layout and shared AdaLN curve table detected.".to_owned()
+        } else if has_pruned_blocks && !has_adaln_table {
+            "H3 TRANSFORMER DETECTED — block layout is present, but the shared pruned AdaLN curve table is missing.".to_owned()
+        } else if has_diffusers_blocks {
+            "DIFFUSERS H3 TRANSFORMER DETECTED — valid H3 naming layout. This build's native block loader currently requires the WanGP pruned blocks.* layout.".to_owned()
+        } else if has_wan_h3_anchors {
+            "WAN-GP H3 CHECKPOINT DETECTED — video projection, timestep embedder and token refiner found; block key layout needs conversion/preflight.".to_owned()
+        } else if has("time_embedder.proj_in.weight") || has("video_patch_proj.weight") || has("audio_patch_proj.weight") {
+            "PARTIAL H3 COMPONENT DETECTED — some H3 transformer anchors were found, but the selected file/folder is incomplete or uses an unsupported checkpoint layout.".to_owned()
         } else {
-            "SAFETENSORS VALIDATED — no recognized H3 transformer block naming layout was detected."
+            "SAFETENSORS VALIDATED — file structure is valid, but no known H3 transformer anchors were found. Select the transformer checkpoint, not a VAE or text encoder.".to_owned()
         }
     }
 
@@ -188,7 +193,7 @@ impl H3Studio {
         match safetensors::MappedSafetensorsSet::open(&checkpoint_path) {
             Ok(mapped) => {
                 let compatibility = Self::checkpoint_stack_compatibility(&mapped);
-                let component_report = if compatibility.starts_with("PRUNED H3 KEY LAYOUT") {
+                let component_report = if compatibility.starts_with("WAN-GP PRUNED H3 CHECKPOINT") {
                     match self.model_configs.as_ref() {
                         Some(configs) => checkpoint::validate_pruned_h3_components(&mapped, &configs.transformer)
                             .unwrap_or_else(|error| format!("PRUNED H3 COMPONENT PREFLIGHT FAILED — {error:#}")),
