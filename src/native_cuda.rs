@@ -79,6 +79,40 @@ impl Drop for DeviceTensor {
     }
 }
 
+/// Explicit checkpoint key mapping for one H3 transformer layer.
+/// Names are supplied by the model-specific indexer; no checkpoint naming scheme is guessed.
+#[derive(Clone, Debug)]
+pub struct TransformerBlockTensorNames {
+    pub norm1_weight: String,
+    pub q_weight: String,
+    pub k_weight: String,
+    pub v_weight: String,
+    pub q_norm_weight: String,
+    pub k_norm_weight: String,
+    pub out_weight: String,
+    pub norm2_weight: String,
+    pub ffn_in_weight: String,
+    pub ffn_out_weight: String,
+}
+
+/// BF16 weights for one resident H3 transformer block.
+pub struct TransformerBlockWeights {
+    pub(crate) norm1_weight: DeviceTensor,
+    pub(crate) q_weight: DeviceTensor,
+    pub(crate) k_weight: DeviceTensor,
+    pub(crate) v_weight: DeviceTensor,
+    pub(crate) q_norm_weight: DeviceTensor,
+    pub(crate) k_norm_weight: DeviceTensor,
+    pub(crate) out_weight: DeviceTensor,
+    pub(crate) norm2_weight: DeviceTensor,
+    pub(crate) ffn_in_weight: DeviceTensor,
+    pub(crate) ffn_out_weight: DeviceTensor,
+    pub hidden_size: usize,
+    pub heads: usize,
+    pub ffn_size: usize,
+    pub total_bytes: usize,
+}
+
 pub struct NativeCuda {
     _library: Arc<Library>,
     self_test: SelfTest,
@@ -220,6 +254,80 @@ impl NativeCuda {
             destroy: self.buffer_destroy,
             bytes: bytes.len(),
             shape: info.shape.clone(),
+        })
+    }
+
+    /// Validates and uploads one complete BF16 transformer block's static weights.
+    /// All shapes are checked before any GPU allocation, and the aggregate VRAM budget
+    /// is checked before the first upload so a partial block is not left resident.
+    pub fn load_transformer_block_weights(
+        &self,
+        checkpoint: &crate::safetensors::MappedSafetensors,
+        names: &TransformerBlockTensorNames,
+        ordinal: i32,
+        hidden_size: usize,
+        heads: usize,
+        ffn_size: usize,
+    ) -> Result<TransformerBlockWeights> {
+        if hidden_size == 0 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
+            return Err(anyhow!("invalid H3 transformer dimensions: hidden={hidden_size}, heads={heads}, ffn={ffn_size}"));
+        }
+        let inner = heads.checked_mul(128).ok_or_else(|| anyhow!("attention width overflow"))?;
+        let specs: [(&str, &str, Vec<u64>); 10] = [
+            ("norm1_weight", &names.norm1_weight, vec![hidden_size as u64]),
+            ("q_weight", &names.q_weight, vec![inner as u64, hidden_size as u64]),
+            ("k_weight", &names.k_weight, vec![inner as u64, hidden_size as u64]),
+            ("v_weight", &names.v_weight, vec![inner as u64, hidden_size as u64]),
+            ("q_norm_weight", &names.q_norm_weight, vec![128]),
+            ("k_norm_weight", &names.k_norm_weight, vec![128]),
+            ("out_weight", &names.out_weight, vec![hidden_size as u64, inner as u64]),
+            ("norm2_weight", &names.norm2_weight, vec![hidden_size as u64]),
+            ("ffn_in_weight", &names.ffn_in_weight, vec![(2 * ffn_size) as u64, hidden_size as u64]),
+            ("ffn_out_weight", &names.ffn_out_weight, vec![hidden_size as u64, ffn_size as u64]),
+        ];
+        let mut total_bytes = 0usize;
+        for (role, name, expected_shape) in &specs {
+            let info = checkpoint.tensor_info(name)
+                .ok_or_else(|| anyhow!("checkpoint is missing {role} tensor '{name}'"))?;
+            if info.dtype != "BF16" {
+                return Err(anyhow!("{role} tensor '{name}' must be BF16, found {}", info.dtype));
+            }
+            if info.shape != *expected_shape {
+                return Err(anyhow!("{role} tensor '{name}' has shape {:?}; expected {:?}", info.shape, expected_shape));
+            }
+            let bytes = usize::try_from(info.end - info.start)
+                .map_err(|_| anyhow!("{role} tensor '{name}' exceeds addressable memory"))?;
+            total_bytes = total_bytes.checked_add(bytes)
+                .ok_or_else(|| anyhow!("transformer block weight byte count overflow"))?;
+        }
+        let (free_bytes, total_vram) = self.memory_info(ordinal)?;
+        const RESERVED_BYTES: usize = 512 * 1024 * 1024;
+        let available = free_bytes.saturating_sub(RESERVED_BYTES);
+        if total_bytes > available {
+            return Err(anyhow!(
+                "one H3 block needs {:.2} GiB of BF16 weights, but GPU {ordinal} has {:.2} GiB available after a 512 MiB runtime reserve (free {:.2} GiB / total {:.2} GiB)",
+                total_bytes as f64 / 1_073_741_824.0,
+                available as f64 / 1_073_741_824.0,
+                free_bytes as f64 / 1_073_741_824.0,
+                total_vram as f64 / 1_073_741_824.0
+            ));
+        }
+
+        let norm1_weight = self.upload_bf16_tensor(checkpoint, &names.norm1_weight, ordinal)?;
+        let q_weight = self.upload_bf16_tensor(checkpoint, &names.q_weight, ordinal)?;
+        let k_weight = self.upload_bf16_tensor(checkpoint, &names.k_weight, ordinal)?;
+        let v_weight = self.upload_bf16_tensor(checkpoint, &names.v_weight, ordinal)?;
+        let q_norm_weight = self.upload_bf16_tensor(checkpoint, &names.q_norm_weight, ordinal)?;
+        let k_norm_weight = self.upload_bf16_tensor(checkpoint, &names.k_norm_weight, ordinal)?;
+        let out_weight = self.upload_bf16_tensor(checkpoint, &names.out_weight, ordinal)?;
+        let norm2_weight = self.upload_bf16_tensor(checkpoint, &names.norm2_weight, ordinal)?;
+        let ffn_in_weight = self.upload_bf16_tensor(checkpoint, &names.ffn_in_weight, ordinal)?;
+        let ffn_out_weight = self.upload_bf16_tensor(checkpoint, &names.ffn_out_weight, ordinal)?;
+
+        Ok(TransformerBlockWeights {
+            norm1_weight, q_weight, k_weight, v_weight, q_norm_weight, k_norm_weight,
+            out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
+            hidden_size, heads, ffn_size, total_bytes,
         })
     }
 
