@@ -130,6 +130,20 @@ impl H3Studio {
         (selected.to_path_buf(), None)
     }
 
+    fn checkpoint_stack_compatibility(mapped: &safetensors::MappedSafetensorsSet) -> &'static str {
+        let has_pruned_blocks = mapped.find_unique_tensor_suffix("blocks.0.norm1.weight").is_ok();
+        let has_adaln_table = mapped.find_unique_tensor_suffix("adaln_t_table").is_ok();
+        if has_pruned_blocks && has_adaln_table {
+            "PRUNED H3 STACK LAYOUT DETECTED — per-layer AdaLN projections and shared timestep table are present."
+        } else if mapped.find_unique_tensor_suffix("transformer_blocks.0.norm1.weight").is_ok() {
+            "DIFFUSERS H3 LAYOUT — checkpoint is structurally valid, but the current native pruned stack loader expects WanGP-style blocks.* keys and adaln_t_table."
+        } else if has_pruned_blocks {
+            "UNPRUNED/INCOMPLETE H3 LAYOUT — transformer blocks were found, but the required shared pruned AdaLN table is missing."
+        } else {
+            "SAFETENSORS VALIDATED — no recognized H3 transformer block naming layout was detected."
+        }
+    }
+
     fn reload_model_configs(&mut self) {
         let Some(root) = self.model_root.as_ref() else {
             self.model_configs = None;
@@ -171,9 +185,10 @@ impl H3Studio {
         match safetensors::MappedSafetensorsSet::open(&checkpoint_path) {
             Ok(mapped) => {
                 self.checkpoint_report = format!(
-                    "VALIDATED + MEMORY-MAPPED\nSource: {}\nMapped component: {}\n{} tensors across {} shard(s)\n{}\nPayload pages are loaded by Windows on demand; no full-checkpoint RAM copy.",
+                    "VALIDATED + MEMORY-MAPPED\nSource: {}\nMapped component: {}\n{} tensors across {} shard(s)\n{}\n{}\nPayload pages are loaded by Windows on demand; no full-checkpoint RAM copy.",
                     selected.display(), checkpoint_path.display(),
-                    mapped.tensor_count(), mapped.shard_count(), mapped.summary()
+                    mapped.tensor_count(), mapped.shard_count(), mapped.summary(),
+                    Self::checkpoint_stack_compatibility(&mapped)
                 );
                 self.mapped_checkpoint = Some(mapped);
                 self.uploaded_tensor = None;
