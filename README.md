@@ -1,39 +1,42 @@
 # H3 Studio
 
-Initial native Windows Rust application foundation for MiniMax H3 FL2VA and Ref2VA.
+Native Windows application foundation for MiniMax H3 FL2VA and Ref2VA.
 
-## Current implementation
+## Current status
 
-- Selects FL2VA / Ref2VA and original / pruned architecture identifiers.
-- Inspects a `.safetensors` header without loading or executing tensor payloads.
-- Dynamically probes the NVIDIA CUDA driver through `nvcuda.dll` (no CUDA SDK link-time dependency).
-- Includes unit tests for architecture mapping and malformed checkpoint rejection.
+- Rust/egui desktop UI with FL2VA / Ref2VA and original / pruned model selection.
+- Safetensors header inspection without loading or executing tensor payloads.
+- CUDA driver diagnostics.
+- **New native CUDA backend foundation:** C++/CUDA DLL, stable C ABI, CUDA device enumeration, cuBLAS SGEMM self-test, and a Windows CUDA 12.8.1 build/package workflow.
+- App-local CUDA runtime packaging is being established; the NVIDIA display driver remains a required system prerequisite.
 
-**This milestone is not an inference engine and does not generate video yet.** The H3 transformer, Qwen3-VL text encoder, video/audio VAEs, latent packing, sampling and CUDA kernels remain to be ported and validated against WanGP.
+**This is not yet an H3 inference engine and does not generate video.** The native CUDA milestone proves only the GPU runtime and cuBLAS execution path. H3 model loading, Qwen3-VL text encoding, Omni Transformer execution, video/audio VAEs, sampling, latent packing and synchronized output remain to be implemented and validated.
 
-## Build
+## Architecture
 
-Install Rust stable with the MSVC target and Visual Studio Build Tools (C++ workload), then run:
+- Rust GUI -> versioned C ABI -> native C++/CUDA DLL.
+- CUDA C++ kernels for H3-specific operations; cuBLAS for matrix multiplication.
+- Native safetensors/config/tokenizer/model loading.
+- CPU/RAM weight residency and GPU offload for low-VRAM cards.
+- Native video/audio decode, encode and mux.
+- No WanGP, Python, PyTorch, Diffusers, ComfyUI or external inference server at runtime.
 
-```powershell
-cargo test
-cargo build --release
-```
+Diffusers is a design reference for modular pipeline orchestration, not a runtime dependency. See [docs/NATIVE_CUDA_RUNTIME.md](docs/NATIVE_CUDA_RUNTIME.md).
 
-The executable is `target\release\h3-studio.exe`.
+## Portable deployment boundary
 
-## Source basis
+The release will bundle only the redistributable CUDA/cuBLAS runtime DLLs required by the backend, built and packaged from one pinned CUDA Toolkit version. Users will not need the CUDA Toolkit or nvcc installed. They **will** need a compatible NVIDIA driver and supported Microsoft Visual C++ runtime. The driver-provided `nvcuda.dll` must never be bundled.
 
-Model architecture identifiers and checkpoint names are taken from WanGP's `defaults/minimax_h3_fl2va*.json` and `defaults/minimax_h3_ref2va*.json`. The source archive's model-specific notices and licenses must be reviewed and retained before redistribution.
+The native backend is initially pinned to CUDA 12.8.1 and targets common NVIDIA architectures including SM 86 (RTX 3060). Runtime DLL versions must not be mixed across toolkit releases.
 
-## Source-derived model catalog
+## Build and CI
 
-`model_catalog.json` records all four exact architecture IDs and checkpoint URLs from the corresponding WanGP default definitions. Shared component filenames are transcribed from `models/minimax_h3/constants.py`:
+The Rust UI is built by the Windows workflow. The native CUDA backend is built separately by [native-cuda.yml](.github/workflows/native-cuda.yml), which installs the pinned CUDA SDK in GitHub Actions and uploads the staged native DLL/runtime package.
 
-- `Qwen3-VL-32B-Instruct` text encoder directory
-- `MiniMax-H3-video_vae_fp16.safetensors`
-- `MiniMax-H3-audio_vae_fp32.safetensors`
-- `minimax_h3_latent_upscaler_3d_bf16.safetensors`
-- Additional video VAE variants listed in the catalog
+GitHub-hosted Windows runners generally have no NVIDIA GPU. CI can prove compilation and linking, but GPU execution of the cuBLAS self-test must be validated on a real CUDA machine before a release is declared GPU-tested.
 
-The catalog intentionally does not claim that these files are loaded by the current executable.
+## Model catalog
+
+`model_catalog.json` records FL2VA / Ref2VA original and pruned architecture identifiers and checkpoint sources. It is a catalog, not a claim that those weights are currently loaded by the executable.
+
+Model weights and component files have their own licenses. NVIDIA runtime DLL redistribution must follow the license terms for the exact CUDA Toolkit/cuBLAS components shipped.
