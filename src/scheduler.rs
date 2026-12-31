@@ -69,21 +69,21 @@ impl H3Scheduler {
     pub fn step_index(&self) -> usize { self.step_index }
     pub fn is_complete(&self) -> bool { self.step_index >= self.sigmas.len() - 1 }
 
-    /// Applies one Euler update to selected packed token rows only. The mask has
-    /// one entry per token and the sample/velocity are row-major [tokens, hidden].
-    /// Fixed conditioning rows are copied through unchanged. Callers use separate
-    /// scheduler instances and construct modality-specific masks for video/audio.
+    /// Applies one Euler update to selected modality-specific latent rows. The mask
+    /// has one entry per token and sample/velocity are row-major [tokens, features]
+    /// after the transformer's output projection/unpatchification. Fixed conditioning
+    /// rows are copied through unchanged; video/audio use separate scheduler instances.
     pub fn step_masked(
         &mut self,
         sample: &[f32],
         velocity: &[f32],
         update_mask: &[bool],
-        hidden_size: usize,
+        features_per_token: usize,
     ) -> Result<Vec<f32>> {
-        if hidden_size == 0 || update_mask.is_empty() {
+        if features_per_token == 0 || update_mask.is_empty() {
             bail!("H3 masked scheduler requires nonzero hidden size and at least one token");
         }
-        let expected = update_mask.len().checked_mul(hidden_size)
+        let expected = update_mask.len().checked_mul(features_per_token)
             .ok_or_else(|| anyhow::anyhow!("H3 masked scheduler tensor size overflow"))?;
         if sample.len() != expected || velocity.len() != expected {
             bail!("H3 masked scheduler expects sample and velocity shaped [tokens, hidden]");
@@ -103,8 +103,8 @@ impl H3Scheduler {
         let ratio = sigma_next / sigma;
         let keep = 1.0 - ratio;
         let mut next = Vec::with_capacity(expected);
-        for (token, (sample_row, velocity_row)) in sample.chunks_exact(hidden_size)
-            .zip(velocity.chunks_exact(hidden_size)).enumerate() {
+        for (token, (sample_row, velocity_row)) in sample.chunks_exact(features_per_token)
+            .zip(velocity.chunks_exact(features_per_token)).enumerate() {
             if update_mask[token] {
                 for (&x_t, &v) in sample_row.iter().zip(velocity_row) {
                     let x0 = x_t + sigma * v;
