@@ -36,7 +36,9 @@ The current source defines a versioned C ABI 1.0.9 and implements:
 - A native FP32 pruned AdaLN path: interpolate the checkpoint-wide `adaln_t_table` at each token timestep, gather video/text/audio modality rows, apply each block's FP32 low-rank projection and emit FP32 shifts/scales plus BF16 gates.
 - Original fused QKV layouts are selected explicitly (per-head interleaved or stacked); original `[gate; value]` FFN weights are reordered to the native `[value; gate]` SwiGLU layout. Tensor-key prefix discovery is unique-match only, so ambiguous checkpoint names fail closed.
 - A small zero-gate identity smoke test for the complete block path.
-- A layerwise 1..50 block stack runner that loads one block's weights at a time, runs the pruned AdaLN + transformer block, releases that layer's weights, and ping-pongs the hidden-state buffers. The preferred `run_pruned_transformer_stack_from_checkpoint` entry point resolves and uploads the unique checkpoint-wide `adaln_t_table` automatically; the lower-level entry point accepts a reusable resident table. Stack preflight validates timestep ranges, modality tags, position-buffer shape/device/capacity, table grid/rank/capacity, hidden buffers and transformer dimensions before loading layer weights.
+- A layerwise 1..50 block stack runner that loads one block's weights at a time, runs the pruned AdaLN + transformer block, releases that layer's weights, and ping-pongs the hidden-state buffers. The preferred `run_pruned_transformer_stack_from_checkpoint` entry point resolves and uploads the unique checkpoint-wide `adaln_t_table` automatically; the lower-level entry point accepts a reusable resident table. Stack preflight validates every layer's tensor inventory, shapes, dtypes and AdaLN rank before the first GPU weight upload or activation write.
+- Device buffers now retain explicit BF16/FP32/INT32 element-type metadata. Transformer and AdaLN entry points validate the expected element type, shape, device ordinal, capacity and non-aliasing requirements before passing handles across the C ABI.
+- The H3 Euler scheduler now constructs N+1 sigma boundaries for N requested inference steps, includes the terminal zero sigma, and rejects non-finite sample/velocity inputs. Video and audio continue to use separate shifted schedules.
 
 These are source-level implementation milestones, **not verified build or inference results**. The current Windows CI run must compile the Rust FFI and CUDA DLL before any build claim can be made. The zero-gate smoke test and a nontrivial single-layer/stack parity test must then be run on a real NVIDIA GPU. The attention implementation is a slow correctness baseline, not production FlashAttention.
 
@@ -50,7 +52,7 @@ Initial kernel support should prioritize the actual released H3 checkpoint dtype
 
 ## CI and validation
 
-GitHub Actions can compile the DLL against a pinned CUDA Toolkit. Standard hosted Windows runners do not provide an NVIDIA GPU, so CI can validate compilation, linking, ABI exports and CPU-side tests, but cannot claim a successful GPU execution test. The cuBLAS self-test must be run on a real CUDA machine before publishing a release.
+GitHub Actions can compile the DLL against a pinned CUDA Toolkit. Standard hosted Windows runners do not provide an NVIDIA GPU, so CI can validate compilation, linking, ABI exports and CPU-side tests, but cannot claim a successful GPU execution test. Automatic push-triggered Windows builds are temporarily disabled while artifact storage is blocked; the workflow remains available through manual dispatch. The cuBLAS self-test must be run on a real CUDA machine before publishing a release.
 
 ## Licensing and redistribution
 
