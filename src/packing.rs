@@ -1,0 +1,153 @@
+use anyhow::{anyhow, Result};
+
+/// H3 packed-sequence modality IDs used by the transformer and pruned AdaLN path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum H3Modality {
+    Video = 0,
+    Text = 1,
+    Audio = 2,
+}
+
+impl H3Modality {
+    pub fn tag(self) -> i32 { self as i32 }
+}
+
+/// One already-projected modality segment. Hidden states are row-major BF16
+/// [tokens, hidden_size], positions are H3 (time, height, width) integer triples,
+/// and timesteps are per-token values in the scheduler's [0, 1] convention.
+pub struct H3TokenSegment<'a> {
+    pub modality: H3Modality,
+    pub hidden_bf16: &'a [u16],
+    pub timesteps: &'a [f32],
+    pub positions: &'a [[i32; 3]],
+}
+
+/// CPU-side packed H3 transformer input. This is intentionally downstream of
+/// modality-specific encoders/projections: it does not pretend to tokenize text,
+/// encode video/audio, or create task-specific latent embeddings.
+#[derive(Clone, Debug)]
+pub struct PackedH3Sequence {
+    pub hidden_size: usize,
+    pub tokens: usize,
+    pub hidden_bf16: Vec<u16>,
+    pub timesteps: Vec<f32>,
+    pub modality_tags: Vec<i32>,
+    pub positions: Vec<i32>,
+}
+
+impl PackedH3Sequence {
+    pub fn pack(hidden_size: usize, segments: &[H3TokenSegment<'_>]) -> Result<Self> {
+        if hidden_size == 0 || hidden_size > 8192 {
+            return Err(anyhow!("H3 packed sequence hidden size must be in 1..=8192"));
+        }
+        if segments.is_empty() {
+            return Err(anyhow!("H3 packed sequence requires at least one modality segment"));
+        }
+
+        let mut tokens = 0usize;
+        for (index, segment) in segments.iter().enumerate() {
+            let count = segment.timesteps.len();
+            if count == 0 {
+                return Err(anyhow!("H3 segment {index} is empty"));
+            }
+            if segment.positions.len() != count {
+                return Err(anyhow!("H3 segment {index} has {} positions for {count} tokens", segment.positions.len()));
+            }
+            let expected_hidden = count.checked_mul(hidden_size)
+                .ok_or_else(|| anyhow!("H3 segment {index} hidden-state size overflow"))?;
+            if segment.hidden_bf16.len() != expected_hidden {
+                return Err(anyhow!("H3 segment {index} has {} BF16 values; expected {expected_hidden}", segment.hidden_bf16.len()));
+            }
+            if segment.timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
+                return Err(anyhow!("H3 segment {index} timesteps must be finite values in [0,1]"));
+            }
+            if segment.positions.iter().flatten().any(|coordinate| *coordinate < 0) {
+                return Err(anyhow!("H3 segment {index} contains a negative (time, height, width) position"));
+            }
+            if segment.hidden_bf16.iter().any(|value| !f32::from_bits((*value as u32) << 16).is_finite()) {
+                return Err(anyhow!("H3 segment {index} contains a non-finite BF16 hidden value"));
+            }
+            tokens = tokens.checked_add(count)
+                .ok_or_else(|| anyhow!("H3 packed token count overflow"))?;
+            if tokens > 4096 {
+                return Err(anyhow!("H3 reference packed sequence supports at most 4096 tokens"));
+            }
+        }
+
+        let hidden_values = tokens.checked_mul(hidden_size)
+            .ok_or_else(|| anyhow!("H3 packed hidden-state size overflow"))?;
+        let position_values = tokens.checked_mul(3)
+            .ok_or_else(|| anyhow!("H3 packed position size overflow"))?;
+        let mut hidden_bf16 = Vec::with_capacity(hidden_values);
+        let mut timesteps = Vec::with_capacity(tokens);
+        let mut modality_tags = Vec::with_capacity(tokens);
+        let mut positions = Vec::with_capacity(position_values);
+
+        for segment in segments {
+            hidden_bf16.extend_from_slice(segment.hidden_bf16);
+            timesteps.extend_from_slice(segment.timesteps);
+            modality_tags.extend(std::iter::repeat_n(segment.modality.tag(), segment.timesteps.len()));
+            for position in segment.positions {
+                positions.extend_from_slice(position);
+            }
+        }
+
+        Ok(Self { hidden_size, tokens, hidden_bf16, timesteps, modality_tags, positions })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packs_modalities_in_order_with_per_token_metadata() {
+        let video_hidden = [0x3f80, 0x4000, 0x4040, 0x4080];
+        let text_hidden = [0x40a0, 0x40c0];
+        let video_times = [0.2, 0.4];
+        let text_times = [0.0];
+        let video_positions = [[1, 2, 3], [1, 2, 4]];
+        let text_positions = [[0, 0, 0]];
+        let segments = [
+            H3TokenSegment { modality: H3Modality::Video, hidden_bf16: &video_hidden, timesteps: &video_times, positions: &video_positions },
+            H3TokenSegment { modality: H3Modality::Text, hidden_bf16: &text_hidden, timesteps: &text_times, positions: &text_positions },
+        ];
+        let packed = PackedH3Sequence::pack(2, &segments).unwrap();
+        assert_eq!(packed.tokens, 3);
+        assert_eq!(packed.hidden_bf16, [0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0]);
+        assert_eq!(packed.timesteps, [0.2, 0.4, 0.0]);
+        assert_eq!(packed.modality_tags, [0, 0, 1]);
+        assert_eq!(packed.positions, [1, 2, 3, 1, 2, 4, 0, 0, 0]);
+    }
+
+    #[test]
+    fn rejects_inconsistent_segment_shapes_and_invalid_values() {
+        let hidden = [0x3f80, 0x4000];
+        let time = [0.5];
+        let position = [[0, 0, 0]];
+        let bad_shape = [H3TokenSegment { modality: H3Modality::Audio, hidden_bf16: &hidden, timesteps: &time, positions: &position }];
+        assert!(PackedH3Sequence::pack(1, &bad_shape).is_err());
+
+        let nan_time = [f32::NAN];
+        let bad_time = [H3TokenSegment { modality: H3Modality::Text, hidden_bf16: &hidden[..1], timesteps: &nan_time, positions: &position }];
+        assert!(PackedH3Sequence::pack(1, &bad_time).is_err());
+
+        let negative_position = [[0, -1, 0]];
+        let bad_position = [H3TokenSegment { modality: H3Modality::Video, hidden_bf16: &hidden[..1], timesteps: &time, positions: &negative_position }];
+        assert!(PackedH3Sequence::pack(1, &bad_position).is_err());
+
+        let nan_bf16 = [0x7fc1u16];
+        let bad_hidden = [H3TokenSegment { modality: H3Modality::Text, hidden_bf16: &nan_bf16, timesteps: &time, positions: &position }];
+        assert!(PackedH3Sequence::pack(1, &bad_hidden).is_err());
+    }
+
+    #[test]
+    fn enforces_reference_token_limit() {
+        let hidden = vec![0x3f80u16; 4097];
+        let times = vec![0.5f32; 4097];
+        let positions = vec![[0, 0, 0]; 4097];
+        let segment = [H3TokenSegment { modality: H3Modality::Video, hidden_bf16: &hidden, timesteps: &times, positions: &positions }];
+        assert!(PackedH3Sequence::pack(1, &segment).is_err());
+    }
+}
