@@ -186,6 +186,8 @@ fn required_f32_vec(root: &serde_json::Value, key: &str) -> Result<Vec<f32>> {
 /// vectors. These values must come from the selected model's config, never defaults.
 #[derive(Clone, Debug, PartialEq)]
 pub struct H3VisualVaeConfig {
+    pub in_channels: usize,
+    pub out_channels: usize,
     pub latent_channels: usize,
     pub block_out_channels: Vec<usize>,
     pub layers_per_block: usize,
@@ -215,6 +217,8 @@ impl H3VisualVaeConfig {
             return Err(anyhow!("unsupported H3 visual VAE config class"));
         }
         let config = Self {
+            in_channels: required_usize(&root, "in_channels")?,
+            out_channels: required_usize(&root, "out_channels")?,
             latent_channels: required_usize(&root, "latent_channels")?,
             block_out_channels: required_usize_vec(&root, "block_out_channels")?,
             layers_per_block: required_usize(&root, "layers_per_block")?,
@@ -251,17 +255,16 @@ impl H3VisualVaeConfig {
             .ok_or_else(|| anyhow!("H3 visual VAE spatial downsample product overflow"))?;
         let temporal_factor = self.temporal_downsample_factors.iter().try_fold(1usize, |total, value| total.checked_mul(*value))
             .ok_or_else(|| anyhow!("H3 visual VAE temporal downsample product overflow"))?;
-        if self.latent_channels != 24 || self.block_out_channels.len() != 6 ||
-            self.spatial_downsample_factors.len() != self.block_out_channels.len() ||
-            self.temporal_downsample_factors.len() != self.block_out_channels.len() ||
-            self.block_out_channels.iter().any(|value| *value == 0) ||
-            self.spatial_downsample_factors.iter().any(|value| *value == 0) ||
-            self.temporal_downsample_factors.iter().any(|value| *value == 0) ||
+        if self.in_channels != 3 || self.out_channels != 3 || self.latent_channels != 24 ||
+            self.block_out_channels != [128, 256, 256, 512, 512, 1024] ||
+            self.spatial_downsample_factors != [2, 2, 2, 2, 1, 1] ||
+            self.temporal_downsample_factors != [1, 2, 2, 1, 1, 1] ||
             spatial_factor != 16 || temporal_factor != 4 ||
-            self.layers_per_block == 0 || self.norm_num_groups == 0 ||
+            self.layers_per_block != 2 || self.norm_num_groups != 32 ||
             self.spatial_padding_mode != "reflect" ||
             self.decoder_num_layers != 36 || self.decoder_num_attention_heads != 32 ||
-            self.decoder_attention_head_dim == 0 || self.decoder_ffn_mult == 0 ||
+            self.decoder_attention_head_dim != 64 || self.decoder_num_register_tokens != 4 ||
+            self.decoder_ffn_mult != 4 || self.clip_length != 17 || self.token_drop != 3 ||
             !self.norm_eps.is_finite() || self.norm_eps <= 0.0 ||
             !self.decoder_norm_eps.is_finite() || self.decoder_norm_eps <= 0.0 ||
             !self.decoder_rope_theta.is_finite() || self.decoder_rope_theta <= 0.0 ||
@@ -334,15 +337,13 @@ impl H3AudioVaeConfig {
     }
 
     pub fn validate_supported(&self) -> Result<()> {
-        if self.encoder_dim == 0 || self.encoder_rates != [2, 4, 4, 5, 5] ||
-            self.latent_dim != 2048 || self.latent_channels != 32 || self.decoder_dim == 0 ||
+        if self.encoder_dim != 64 || self.encoder_rates != [2, 4, 4, 5, 5] ||
+            self.latent_dim != 2048 || self.latent_channels != 32 || self.decoder_dim != 1024 ||
             self.decoder_rates != [5, 5, 2, 2, 2, 2, 2] ||
-            self.decoder_kernel_sizes.len() != self.decoder_rates.len() ||
-            self.decoder_kernel_sizes.iter().any(|value| *value == 0) ||
+            self.decoder_kernel_sizes != [9, 9, 4, 4, 4, 4, 4] ||
             self.num_attention_heads != 8 ||
-            self.resblock_kernel_sizes.is_empty() ||
-            self.resblock_dilation_sizes.len() != self.resblock_kernel_sizes.len() ||
-            self.resblock_dilation_sizes.iter().any(|row| row.len() != 3 || row.iter().any(|value| *value == 0)) ||
+            self.resblock_kernel_sizes != [3, 7, 11] ||
+            self.resblock_dilation_sizes != vec![vec![1, 3, 5]; 3] ||
             self.sampling_rate != 32000 ||
             self.latents_mean.len() != 32 || self.latents_std.len() != 32 ||
             self.latents_mean.iter().any(|value| !value.is_finite()) ||
