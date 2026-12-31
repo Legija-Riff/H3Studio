@@ -106,6 +106,20 @@ A 12 GB GPU cannot hold the complete model stack in BF16. The native runtime the
 
 Do not advertise RTX 3060 inference as supported until the complete model can execute within a measured memory budget and produce a validated audio/video result.
 
+## Checkpoint tensor layouts and conversion requirements
+
+The native block weight uploader currently accepts an explicit tensor-name map and BF16 tensors in the **Diffusers-normalized layout**. It does not silently guess the source checkpoint layout.
+
+The official MiniMaxAI transformer shards and the published single-file exports are not identical at the fused projection level:
+
+- Official MiniMaxAI shards store the fused attention projection in per-head interleaved order: `[head0: Q, K, V; head1: Q, K, V; ...]`. A loader must split this by head and projection before passing separate Q, K and V matrices to the native block.
+- The published single-file exports use stacked `[Q; K; V]` rows. The conversion code must be told which source layout is being read; the two layouts cannot be distinguished from shape alone.
+- The original fused FFN projection stores `[gate; value]`, while the native SwiGLU kernel consumes `[value; gate]`. A conversion step must swap the two row halves before upload.
+- Diffusers remaps `blocks.*` to `transformer_blocks.*` and normalizes the attention, norm, FFN and input/output projection key names. It also discards `rope.inv_freq`, which is recomputed from configuration.
+
+The current `TransformerBlockTensorNames` loader expects separate Q/K/V matrices and a pre-reordered `[value; gate]` FFN input matrix. Until the native original-shard converter is implemented, point it only at a checkpoint that has already undergone these exact transformations. Do not pass the original fused tensors directly.
+
+Reference conversion contract: https://github.com/huggingface/diffusers/blob/main/src/diffusers/loaders/single_file_utils.py
 ## Native implementation sequence
 
 1. Safetensors metadata and memory-mapped payload access.
