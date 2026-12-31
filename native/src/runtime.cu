@@ -22,6 +22,11 @@ struct DeviceBuffer {
     int ordinal = -1;
 };
 
+__global__ void add_bias_f32_kernel(float* output, const float* bias, size_t elements, int columns) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index < elements) output[index] += bias[index % static_cast<size_t>(columns)];
+}
+
 __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloat16* weight, __nv_bfloat16* output, int columns, float epsilon) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -395,6 +400,52 @@ int h3_cuda_gemm_bf16(void* opaque_a, void* opaque_b, void* opaque_c, int m, int
         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     int result = fail_cublas(status, "cublasGemmEx(BF16)");
     if (result == 0) result = fail_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+    const auto destroy_status = cublasDestroy(handle);
+    if (result == 0) result = fail_cublas(destroy_status, "cublasDestroy");
+    if (result == 0) last_error.clear();
+    return result;
+}
+
+int h3_cuda_linear_f32(void* opaque_input, void* opaque_weight, void* opaque_bias, void* opaque_output,
+    int rows, int in_features, int out_features) {
+    auto* input = static_cast<DeviceBuffer*>(opaque_input);
+    auto* weight = static_cast<DeviceBuffer*>(opaque_weight);
+    auto* bias = static_cast<DeviceBuffer*>(opaque_bias);
+    auto* output = static_cast<DeviceBuffer*>(opaque_output);
+    if (!input || !weight || !bias || !output || rows <= 0 || in_features <= 0 || out_features <= 0) {
+        last_error = "invalid FP32 linear projection arguments";
+        return -1;
+    }
+    const size_t input_bytes = static_cast<size_t>(rows) * static_cast<size_t>(in_features) * sizeof(float);
+    const size_t weight_bytes = static_cast<size_t>(out_features) * static_cast<size_t>(in_features) * sizeof(float);
+    const size_t bias_bytes = static_cast<size_t>(out_features) * sizeof(float);
+    const size_t output_bytes = static_cast<size_t>(rows) * static_cast<size_t>(out_features) * sizeof(float);
+    if (input->ordinal != weight->ordinal || input->ordinal != bias->ordinal || input->ordinal != output->ordinal ||
+        input->bytes < input_bytes || weight->bytes < weight_bytes || bias->bytes < bias_bytes || output->bytes < output_bytes ||
+        input == output || weight == output || bias == output) {
+        last_error = "FP32 linear buffers have mismatched devices, aliasing, or insufficient capacity";
+        return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(input->ordinal), "cudaSetDevice")) return error;
+    cublasHandle_t handle = nullptr;
+    if (const int error = fail_cublas(cublasCreate(&handle), "cublasCreate")) return error;
+    const float alpha = 1.0f, beta = 0.0f;
+    // Row-major X @ W^T is column-major W @ X^T; Safetensors stores W as [out,in].
+    const auto status = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        out_features, rows, in_features, &alpha,
+        static_cast<const float*>(weight->data), in_features,
+        static_cast<const float*>(input->data), in_features,
+        &beta, static_cast<float*>(output->data), out_features);
+    int result = fail_cublas(status, "cublasSgemm(FP32 Linear)");
+    if (result == 0) {
+        constexpr int threads = 256;
+        const size_t elements = static_cast<size_t>(rows) * static_cast<size_t>(out_features);
+        const int blocks = static_cast<int>((elements + threads - 1) / threads);
+        add_bias_f32_kernel<<<blocks, threads>>>(static_cast<float*>(output->data),
+            static_cast<const float*>(bias->data), elements, out_features);
+        result = fail_cuda(cudaGetLastError(), "FP32 linear bias kernel launch");
+    }
+    if (result == 0) result = fail_cuda(cudaDeviceSynchronize(), "FP32 linear synchronize");
     const auto destroy_status = cublasDestroy(handle);
     if (result == 0) result = fail_cublas(destroy_status, "cublasDestroy");
     if (result == 0) last_error.clear();
