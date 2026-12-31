@@ -128,14 +128,47 @@ __global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* ou
     output[index] = __float2bfloat16_rn(value * __bfloat162float(silu));
 }
 
-__global__ void adaln_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloat16* scale,
-    const __nv_bfloat16* shift, __nv_bfloat16* output, size_t elements, int columns) {
+__global__ void adaln_bf16_kernel(const __nv_bfloat16* input, const float* scale,
+    const float* shift, __nv_bfloat16* output, size_t elements) {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= elements) return;
-    const int column = static_cast<int>(index % columns);
-    const __nv_bfloat16 one_plus_scale = __float2bfloat16_rn(1.0f + __bfloat162float(scale[index]));
-    const __nv_bfloat16 scaled = __float2bfloat16_rn(__bfloat162float(input[index]) * __bfloat162float(one_plus_scale));
-    output[index] = __float2bfloat16_rn(__bfloat162float(scaled) + __bfloat162float(shift[index]));
+    const float value = __bfloat162float(input[index]);
+    output[index] = __float2bfloat16_rn(value * (1.0f + scale[index]) + shift[index]);
+}
+
+__global__ void adaln_table_projection_f32_kernel(
+    const float* table, const float* timesteps, const int32_t* modality_tags,
+    const float* weight, const float* bias,
+    float* shift_msa, float* scale_msa, __nv_bfloat16* gate_msa,
+    float* shift_mlp, float* scale_mlp, __nv_bfloat16* gate_mlp,
+    int tokens, int hidden, int rank, int grid_size) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t elements = static_cast<size_t>(tokens) * 6 * hidden;
+    if (index >= elements) return;
+    const int token = static_cast<int>(index / (static_cast<size_t>(6) * hidden));
+    const int parameter = static_cast<int>((index / hidden) % 6);
+    const int column = static_cast<int>(index % hidden);
+    const int modality = modality_tags[token];
+    const float position = fminf(1.0f, fmaxf(0.0f, timesteps[token])) * static_cast<float>(grid_size - 1);
+    const int lower = min(static_cast<int>(floorf(position)), grid_size - 2);
+    const float fraction = position - static_cast<float>(lower);
+    const size_t row = (static_cast<size_t>(modality) * 6 + parameter) * hidden + column;
+    float result = bias[row];
+    for (int feature = 0; feature < rank; ++feature) {
+        const float low = table[static_cast<size_t>(lower) * rank + feature];
+        const float high = table[static_cast<size_t>(lower + 1) * rank + feature];
+        const float coordinate = low + (high - low) * fraction;
+        result += coordinate * weight[row * rank + feature];
+    }
+    const size_t output_index = static_cast<size_t>(token) * hidden + column;
+    switch (parameter) {
+        case 0: shift_msa[output_index] = result; break;
+        case 1: scale_msa[output_index] = result; break;
+        case 2: gate_msa[output_index] = __float2bfloat16_rn(result); break;
+        case 3: shift_mlp[output_index] = result; break;
+        case 4: scale_mlp[output_index] = result; break;
+        case 5: gate_mlp[output_index] = __float2bfloat16_rn(result); break;
+    }
 }
 
 __global__ void gated_residual_bf16_kernel(const __nv_bfloat16* residual, const __nv_bfloat16* update,
@@ -410,7 +443,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010008u;
+    return 0x00010009u;
 }
 
 }
@@ -513,6 +546,63 @@ int h3_cuda_attention_reference_bf16(void* opaque_query, void* opaque_key, void*
 
 
 
+int h3_cuda_adaln_from_table_f32(void* opaque_table, void* opaque_timesteps, void* opaque_tags,
+    void* opaque_weight, void* opaque_bias, void* opaque_shift_msa, void* opaque_scale_msa,
+    void* opaque_gate_msa, void* opaque_shift_mlp, void* opaque_scale_mlp, void* opaque_gate_mlp,
+    int tokens, int hidden, int rank, int grid_size) {
+    auto* table = static_cast<DeviceBuffer*>(opaque_table);
+    auto* timesteps = static_cast<DeviceBuffer*>(opaque_timesteps);
+    auto* tags = static_cast<DeviceBuffer*>(opaque_tags);
+    auto* weight = static_cast<DeviceBuffer*>(opaque_weight);
+    auto* bias = static_cast<DeviceBuffer*>(opaque_bias);
+    auto* shift_msa = static_cast<DeviceBuffer*>(opaque_shift_msa);
+    auto* scale_msa = static_cast<DeviceBuffer*>(opaque_scale_msa);
+    auto* gate_msa = static_cast<DeviceBuffer*>(opaque_gate_msa);
+    auto* shift_mlp = static_cast<DeviceBuffer*>(opaque_shift_mlp);
+    auto* scale_mlp = static_cast<DeviceBuffer*>(opaque_scale_mlp);
+    auto* gate_mlp = static_cast<DeviceBuffer*>(opaque_gate_mlp);
+    if (!table || !timesteps || !tags || !weight || !bias || !shift_msa || !scale_msa || !gate_msa ||
+        !shift_mlp || !scale_mlp || !gate_mlp || tokens <= 0 || tokens > 4096 || hidden <= 0 ||
+        hidden > 8192 || rank <= 0 || rank > 64 || grid_size < 2 || grid_size > 4097) {
+        last_error = "invalid pruned H3 AdaLN table projection arguments";
+        return -1;
+    }
+    const int ordinal = table->ordinal;
+    const size_t rows = static_cast<size_t>(3) * 6 * hidden;
+    const size_t output_elements = static_cast<size_t>(tokens) * hidden;
+    const size_t table_bytes = static_cast<size_t>(grid_size) * rank * sizeof(float);
+    const size_t timestep_bytes = static_cast<size_t>(tokens) * sizeof(float);
+    const size_t tag_bytes = static_cast<size_t>(tokens) * sizeof(int32_t);
+    const size_t weight_bytes = rows * rank * sizeof(float);
+    const size_t bias_bytes = rows * sizeof(float);
+    const size_t float_output_bytes = output_elements * sizeof(float);
+    const size_t gate_output_bytes = output_elements * sizeof(uint16_t);
+    DeviceBuffer* buffers[] = {table, timesteps, tags, weight, bias, shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp};
+    const size_t sizes[] = {table_bytes, timestep_bytes, tag_bytes, weight_bytes, bias_bytes,
+        float_output_bytes, float_output_bytes, gate_output_bytes, float_output_bytes, float_output_bytes, gate_output_bytes};
+    for (size_t i = 0; i < sizeof(buffers) / sizeof(buffers[0]); ++i) {
+        if (buffers[i]->ordinal != ordinal || buffers[i]->bytes < sizes[i]) {
+            last_error = "pruned H3 AdaLN buffers have mismatched devices or insufficient capacity";
+            return -1;
+        }
+    }
+    if (const int error = fail_cuda(cudaSetDevice(ordinal), "cudaSetDevice")) return error;
+    const size_t elements = output_elements * 6;
+    constexpr int threads = 256;
+    const int blocks = static_cast<int>((elements + threads - 1) / threads);
+    adaln_table_projection_f32_kernel<<<blocks, threads>>>(
+        static_cast<const float*>(table->data), static_cast<const float*>(timesteps->data),
+        static_cast<const int32_t*>(tags->data), static_cast<const float*>(weight->data),
+        static_cast<const float*>(bias->data), static_cast<float*>(shift_msa->data),
+        static_cast<float*>(scale_msa->data), static_cast<__nv_bfloat16*>(gate_msa->data),
+        static_cast<float*>(shift_mlp->data), static_cast<float*>(scale_mlp->data),
+        static_cast<__nv_bfloat16*>(gate_mlp->data), tokens, hidden, rank, grid_size);
+    if (const int error = fail_cuda(cudaGetLastError(), "pruned H3 AdaLN kernel launch")) return error;
+    if (const int error = fail_cuda(cudaDeviceSynchronize(), "pruned H3 AdaLN kernel synchronize")) return error;
+    last_error.clear();
+    return 0;
+}
+
 int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     if (!args) { last_error = "transformer block argument struct is null"; return -1; }
     const int tokens = args->tokens;
@@ -548,10 +638,11 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
         args->positions, args->out_weight, args->norm2_weight, args->shift_mlp, args->scale_mlp,
         args->gate_mlp, args->ffn_in_weight, args->ffn_out_weight, args->output
     };
+    const size_t float_modulation_bytes = static_cast<size_t>(tokens) * hidden * sizeof(float);
     const size_t external_sizes[] = {
-        token_hidden_bytes, norm_bytes, token_hidden_bytes, token_hidden_bytes, token_hidden_bytes,
+        token_hidden_bytes, norm_bytes, float_modulation_bytes, float_modulation_bytes, token_hidden_bytes,
         qkv_weight_bytes, qkv_weight_bytes, qkv_weight_bytes, qk_norm_bytes, qk_norm_bytes,
-        position_bytes, output_weight_bytes, norm_bytes, token_hidden_bytes, token_hidden_bytes,
+        position_bytes, output_weight_bytes, norm_bytes, float_modulation_bytes, float_modulation_bytes,
         token_hidden_bytes, ffn_in_weight_bytes, ffn_out_weight_bytes, token_hidden_bytes
     };
     for (size_t i = 0; i < sizeof(external_ptrs) / sizeof(external_ptrs[0]); ++i) {
@@ -599,8 +690,8 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     constexpr int threads = 256;
     const int hidden_blocks = static_cast<int>((hidden_elements + threads - 1) / threads);
     adaln_bf16_kernel<<<hidden_blocks, threads>>>(static_cast<const __nv_bfloat16*>(norm_work),
-        static_cast<const __nv_bfloat16*>(args->scale_msa), static_cast<const __nv_bfloat16*>(args->shift_msa),
-        static_cast<__nv_bfloat16*>(norm_work), hidden_elements, hidden);
+        static_cast<const float*>(args->scale_msa), static_cast<const float*>(args->shift_msa),
+        static_cast<__nv_bfloat16*>(norm_work), hidden_elements);
     if (const int error = fail_cuda(cudaGetLastError(), "H3 attention AdaLN launch")) return fail(error);
     if (const int error = fail_cuda(cudaDeviceSynchronize(), "H3 attention AdaLN synchronize")) return fail(error);
 
@@ -633,8 +724,8 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     status = h3_cuda_rmsnorm_bf16(args->output, args->norm2_weight, norm_work, tokens, hidden, args->epsilon);
     if (status) return fail(status);
     adaln_bf16_kernel<<<hidden_blocks, threads>>>(static_cast<const __nv_bfloat16*>(norm_work),
-        static_cast<const __nv_bfloat16*>(args->scale_mlp), static_cast<const __nv_bfloat16*>(args->shift_mlp),
-        static_cast<__nv_bfloat16*>(norm_work), hidden_elements, hidden);
+        static_cast<const float*>(args->scale_mlp), static_cast<const float*>(args->shift_mlp),
+        static_cast<__nv_bfloat16*>(norm_work), hidden_elements);
     if (const int error = fail_cuda(cudaGetLastError(), "H3 FFN AdaLN launch")) return fail(error);
     if (const int error = fail_cuda(cudaDeviceSynchronize(), "H3 FFN AdaLN synchronize")) return fail(error);
 
