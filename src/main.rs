@@ -20,10 +20,12 @@ struct H3Studio {
     visual_vae_path: Option<PathBuf>,
     audio_vae_path: Option<PathBuf>,
     text_encoder_path: Option<PathBuf>,
+    vdn_module_path: Option<PathBuf>,
     component_report: String,
     mapped_visual_vae: Option<safetensors::MappedSafetensorsSet>,
     mapped_audio_vae: Option<safetensors::MappedSafetensorsSet>,
     mapped_text_encoder: Option<safetensors::MappedSafetensorsSet>,
+    mapped_vdn_module: Option<safetensors::MappedSafetensorsSet>,
     prompt: String,
     negative_prompt: String,
     reference_images: Vec<PathBuf>,
@@ -77,10 +79,12 @@ impl Default for H3Studio {
             visual_vae_path: None,
             audio_vae_path: None,
             text_encoder_path: None,
+            vdn_module_path: None,
             component_report: "No model components discovered or selected.".to_owned(),
             mapped_visual_vae: None,
             mapped_audio_vae: None,
             mapped_text_encoder: None,
+            mapped_vdn_module: None,
             prompt: String::new(),
             negative_prompt: String::new(),
             reference_images: Vec::new(),
@@ -252,6 +256,7 @@ impl H3Studio {
         self.mapped_visual_vae = None;
         self.mapped_audio_vae = None;
         self.mapped_text_encoder = None;
+        self.mapped_vdn_module = None;
         let mut lines = Vec::new();
         let mut load = |label: &str, path: &Option<PathBuf>| -> Option<safetensors::MappedSafetensorsSet> {
             let Some(path) = path else { lines.push(format!("{label}: MISSING")); return None; };
@@ -267,6 +272,7 @@ impl H3Studio {
         self.mapped_visual_vae = load("Visual VAE", &self.visual_vae_path);
         self.mapped_audio_vae = load("Audio VAE", &self.audio_vae_path);
         self.mapped_text_encoder = load("Text encoder", &self.text_encoder_path);
+        self.mapped_vdn_module = load("Optional VDN module", &self.vdn_module_path);
         self.component_report = lines.join("\n");
         self.preparation_report = "Components indexed using memory-mapped safetensors. Tensor payloads remain file-backed; no VAE/text-encoder weights have been materialized on CPU or uploaded to CUDA. GGUF loading is not implemented.".to_owned();
     }
@@ -278,6 +284,7 @@ impl H3Studio {
         checks.push(format!("Visual VAE: {}", if self.mapped_visual_vae.is_some() { "memory-mapped" } else { "MISSING / unsupported" }));
         checks.push(format!("Audio VAE: {}", if self.mapped_audio_vae.is_some() { "memory-mapped" } else { "MISSING / unsupported" }));
         checks.push(format!("Text encoder: {}", if self.mapped_text_encoder.is_some() { "memory-mapped" } else { "MISSING / unsupported" }));
+        checks.push(format!("Optional VDN module: {}", if self.mapped_vdn_module.is_some() { "memory-mapped (not integrated)" } else { "not selected" }));
         checks.push(format!("CUDA runtime: {}", if self.native_cuda.is_some() { "available" } else { "unavailable" }));
         let complete = self.mapped_checkpoint.is_some() && self.model_configs.is_some() && self.mapped_visual_vae.is_some() && self.mapped_audio_vae.is_some() && self.mapped_text_encoder.is_some() && self.native_cuda.is_some();
         let memory = self.native_cuda.as_ref().and_then(|cuda| cuda.memory_info(0).ok()).map(|(free,total)| format!("GPU memory available: {:.2} GiB / {:.2} GiB", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0)).unwrap_or_else(|| "GPU memory query unavailable".to_owned());
@@ -285,6 +292,12 @@ impl H3Studio {
     }
 
     fn open_checkpoint(&mut self, selected: PathBuf) {
+        let basename = selected.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default().to_ascii_lowercase();
+        if basename.contains("vdn_module") {
+            self.vdn_module_path = Some(selected.clone());
+            self.checkpoint_report = format!("OPTIONAL VDN MODULE DETECTED — {}\nThis is an auxiliary VideoDeltaNet module, not the base H3 transformer. It must be paired with a compatible transformer and explicitly enabled by model configuration. It has not been integrated into the native inference path.", selected.display());
+            return;
+        }
         let (checkpoint_path, model_root) = Self::resolve_checkpoint_selection(&selected, self.architecture);
         self.model_root = model_root;
         self.reload_model_configs();
@@ -413,6 +426,7 @@ impl eframe::App for H3Studio {
                             self.visual_vae_path = found.visual_vae.clone();
                             self.audio_vae_path = found.audio_vae.clone();
                             self.text_encoder_path = found.text_encoder.clone();
+                            self.vdn_module_path = found.vdn_module.clone();
                             self.component_report = found.report;
                             if let Some(transformer) = found.transformer { self.open_checkpoint(transformer); }
                         }
@@ -440,6 +454,12 @@ impl eframe::App for H3Studio {
                         self.text_encoder_path = rfd::FileDialog::new().add_filter("Weights", &["safetensors", "sft", "gguf"]).pick_file();
                     }
                     ui.label(self.text_encoder_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Select optional VDN module").clicked() {
+                        self.vdn_module_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
+                    }
+                    ui.label(self.vdn_module_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
                 });
                 egui::CollapsingHeader::new("Model component paths").default_open(true).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.component_report).desired_rows(6).desired_width(ui.available_width()).interactive(true));
