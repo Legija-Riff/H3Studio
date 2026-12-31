@@ -945,6 +945,9 @@ impl NativeCuda {
         config.validate_supported()?;
         if uploaded.hidden_size != config.hidden_size ||
             uploaded.tokens == 0 ||
+            uploaded.timesteps.len() != uploaded.tokens ||
+            uploaded.modality_tags.len() != uploaded.tokens ||
+            uploaded.scheduler_update_mask.len() != uploaded.tokens ||
             uploaded.hidden_a.shape != vec![uploaded.tokens as u64, config.hidden_size as u64] ||
             uploaded.hidden_b.shape != uploaded.hidden_a.shape ||
             uploaded.positions.shape != vec![uploaded.tokens as u64, 3] {
