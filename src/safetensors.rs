@@ -216,6 +216,7 @@ mod tests {
         let mapped = MappedSafetensors::open(&p).unwrap();
         assert_eq!(mapped.tensor_info("weight").unwrap().shape, vec![2]);
         assert_eq!(mapped.tensor_bytes("weight").unwrap(), &[1,2,3,4,5,6,7,8]);
+        drop(mapped);
         let _ = std::fs::remove_file(p);
     }
 
