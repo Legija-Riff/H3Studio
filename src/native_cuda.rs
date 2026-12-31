@@ -29,6 +29,7 @@ type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32,
 type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 
 pub struct DeviceTensor {
     _library: Arc<Library>,
@@ -61,6 +62,7 @@ pub struct NativeCuda {
     rmsnorm_bf16: RmsNormBf16,
     swiglu_bf16: SwiGluBf16,
     rope_3axis_bf16: Rope3AxisBf16,
+    attention_reference_bf16: AttentionReferenceBf16,
     device_count: i32,
     device_report: String,
 }
@@ -82,7 +84,7 @@ impl NativeCuda {
             let library = Arc::new(Library::new(&path).with_context(|| format!("loading {}", path.display()))?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0005 {
+            if version != 0x0001_0006 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -99,13 +101,14 @@ impl NativeCuda {
             let rmsnorm_bf16: RmsNormBf16 = *library.get(b"h3_cuda_rmsnorm_bf16\0")?;
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
+            let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
 
             let mut count = 0;
             let status = get_count(&mut count);
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.5\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.6\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -136,6 +139,7 @@ impl NativeCuda {
                 rmsnorm_bf16,
                 swiglu_bf16,
                 rope_3axis_bf16,
+                attention_reference_bf16,
                 device_count: count,
                 device_report: report,
             })
@@ -381,6 +385,63 @@ impl NativeCuda {
         let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
         if max_error > 0.02 { return Err(anyhow!("H3 three-axis RoPE mismatch: max error {max_error:.6}")); }
         Ok(format!("PASS — H3 three-axis BF16 RoPE (t=1,h=2,w=3); max error {max_error:.6}"))
+    }
+
+    pub fn attention_reference_test(&self) -> Result<String> {
+        if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
+        fn bf16(value: f32) -> u16 { let bits = value.to_bits(); ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16 }
+        fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
+        const TOKENS: usize = 2;
+        const HEAD_DIM: usize = 128;
+        let query_host = vec![bf16(0.0); TOKENS * HEAD_DIM];
+        let key_host = vec![bf16(0.0); TOKENS * HEAD_DIM];
+        let mut value_host = vec![bf16(0.0); TOKENS * HEAD_DIM];
+        for channel in 0..HEAD_DIM {
+            value_host[channel] = bf16(2.0);
+            value_host[HEAD_DIM + channel] = bf16(6.0);
+        }
+        let mask_host = [0.0f32, f32::NEG_INFINITY, f32::NEG_INFINITY, 0.0f32];
+        let mut output_host = vec![0u16; TOKENS * HEAD_DIM];
+        let tensor_bytes = query_host.len() * std::mem::size_of::<u16>();
+        let mask_bytes = std::mem::size_of_val(&mask_host);
+        unsafe {
+            let query = (self.buffer_create)(0, tensor_bytes);
+            if query.is_null() { return Err(anyhow!("attention query allocation failed: {}", read_error(self.last_error))); }
+            let key = (self.buffer_create)(0, tensor_bytes);
+            if key.is_null() { let e=read_error(self.last_error); (self.buffer_destroy)(query); return Err(anyhow!("attention key allocation failed: {e}")); }
+            let value = (self.buffer_create)(0, tensor_bytes);
+            if value.is_null() { let e=read_error(self.last_error); (self.buffer_destroy)(key); (self.buffer_destroy)(query); return Err(anyhow!("attention value allocation failed: {e}")); }
+            let mask = (self.buffer_create)(0, mask_bytes);
+            if mask.is_null() { let e=read_error(self.last_error); (self.buffer_destroy)(value); (self.buffer_destroy)(key); (self.buffer_destroy)(query); return Err(anyhow!("attention mask allocation failed: {e}")); }
+            let output = (self.buffer_create)(0, tensor_bytes);
+            if output.is_null() { let e=read_error(self.last_error); (self.buffer_destroy)(mask); (self.buffer_destroy)(value); (self.buffer_destroy)(key); (self.buffer_destroy)(query); return Err(anyhow!("attention output allocation failed: {e}")); }
+            let result = (|| -> Result<()> {
+                for (label, buffer, source, bytes) in [
+                    ("query", query, query_host.as_ptr().cast::<c_void>(), tensor_bytes),
+                    ("key", key, key_host.as_ptr().cast::<c_void>(), tensor_bytes),
+                    ("value", value, value_host.as_ptr().cast::<c_void>(), tensor_bytes),
+                    ("mask", mask, mask_host.as_ptr().cast::<c_void>(), mask_bytes),
+                ] {
+                    let status = (self.buffer_upload)(buffer, source, bytes);
+                    if status != 0 { return Err(anyhow!("attention {label} upload failed ({status}): {}", read_error(self.last_error))); }
+                }
+                let status = (self.attention_reference_bf16)(query, key, value, mask, output, TOKENS as i32, 1, 1.0 / (HEAD_DIM as f32).sqrt());
+                if status != 0 { return Err(anyhow!("BF16 packed attention kernel failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(output, output_host.as_mut_ptr().cast(), tensor_bytes);
+                if status != 0 { return Err(anyhow!("attention output download failed ({status}): {}", read_error(self.last_error))); }
+                Ok(())
+            })();
+            (self.buffer_destroy)(output); (self.buffer_destroy)(mask); (self.buffer_destroy)(value); (self.buffer_destroy)(key); (self.buffer_destroy)(query);
+            result?;
+        }
+        let actual = output_host.iter().copied().map(from_bf16).collect::<Vec<_>>();
+        let mut max_error = 0.0f32;
+        for token in 0..TOKENS {
+            let expected = if token == 0 { 2.0 } else { 6.0 };
+            for channel in 0..HEAD_DIM { max_error = max_error.max((actual[token * HEAD_DIM + channel] - expected).abs()); }
+        }
+        if max_error > 0.02 { return Err(anyhow!("masked BF16 attention mismatch: max error {max_error:.6}")); }
+        Ok(format!("PASS — packed BF16 self-attention with additive key mask; 2 tokens × 1 head × 128; max error {max_error:.6}"))
     }
 
     pub fn self_test(&self) -> Result<String> {
