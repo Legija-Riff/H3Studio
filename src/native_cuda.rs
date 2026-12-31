@@ -80,6 +80,18 @@ pub struct DeviceTensor {
     pub element_type: DeviceElementType,
 }
 
+/// GPU-resident initial hidden states and position metadata for a packed H3 sequence.
+/// Keep this object alive while calling the layerwise stack runner.
+pub struct UploadedH3Sequence {
+    pub hidden_a: DeviceTensor,
+    pub hidden_b: DeviceTensor,
+    pub positions: DeviceTensor,
+    pub timesteps: Vec<f32>,
+    pub modality_tags: Vec<i32>,
+    pub tokens: usize,
+    pub hidden_size: usize,
+}
+
 impl Drop for DeviceTensor {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -583,6 +595,56 @@ impl NativeCuda {
             return Err(anyhow!("tensor {name} has dtype {}; this upload path currently accepts BF16 tensors only", info.dtype));
         }
         self.upload_payload(checkpoint.tensor_bytes(name)?, info.shape.clone(), ordinal, name, DeviceElementType::Bf16)
+    }
+
+    /// Uploads validated packed modality projections and allocates the second ping-pong
+    /// activation buffer. Text/video/audio encoders and their input projections remain
+    /// separate upstream stages; this method only prepares their packed transformer input.
+    pub fn upload_packed_h3_sequence(
+        &self,
+        packed: &crate::packing::PackedH3Sequence,
+        ordinal: i32,
+    ) -> Result<UploadedH3Sequence> {
+        if packed.tokens == 0 || packed.tokens > 4096 ||
+            packed.hidden_size == 0 || packed.hidden_size > 8192 {
+            return Err(anyhow!("packed H3 sequence dimensions are outside the supported range"));
+        }
+        let hidden_elements = packed.tokens.checked_mul(packed.hidden_size)
+            .ok_or_else(|| anyhow!("packed H3 hidden-state size overflow"))?;
+        let position_elements = packed.tokens.checked_mul(3)
+            .ok_or_else(|| anyhow!("packed H3 position size overflow"))?;
+        if packed.hidden_bf16.len() != hidden_elements ||
+            packed.timesteps.len() != packed.tokens ||
+            packed.modality_tags.len() != packed.tokens ||
+            packed.positions.len() != position_elements {
+            return Err(anyhow!("packed H3 sequence metadata and payload lengths are inconsistent"));
+        }
+        if packed.timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) ||
+            packed.modality_tags.iter().any(|tag| !(0..=2).contains(tag)) ||
+            packed.positions.iter().any(|coordinate| *coordinate < 0) ||
+            packed.hidden_bf16.iter().any(|value| !f32::from_bits((*value as u32) << 16).is_finite()) {
+            return Err(anyhow!("packed H3 sequence contains invalid timestep, modality, position, or hidden values"));
+        }
+
+        let hidden_shape = vec![packed.tokens as u64, packed.hidden_size as u64];
+        let hidden_a = self.upload_bf16_values(
+            &packed.hidden_bf16, hidden_shape.clone(), ordinal, "packed H3 hidden states",
+        )?;
+        let hidden_b = self.allocate_device_tensor(
+            hidden_shape, 2, ordinal, "packed H3 ping-pong hidden buffer",
+        )?;
+        let positions = self.upload_i32_values(
+            &packed.positions, vec![packed.tokens as u64, 3], ordinal, "packed H3 positions",
+        )?;
+        Ok(UploadedH3Sequence {
+            hidden_a,
+            hidden_b,
+            positions,
+            timesteps: packed.timesteps.clone(),
+            modality_tags: packed.modality_tags.clone(),
+            tokens: packed.tokens,
+            hidden_size: packed.hidden_size,
+        })
     }
 
     /// Loads the checkpoint-wide pruned AdaLN timestep table to the selected GPU.
