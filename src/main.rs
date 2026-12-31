@@ -90,6 +90,9 @@ impl eframe::App for H3Studio {
             if let Some(path) = &self.checkpoint {
                 ui.label(path.display().to_string());
             }
+            if let Some(mapped) = &self.mapped_checkpoint {
+                ui.label(format!("Mapped tensors available on demand: {}", mapped.tensor_count()));
+            }
             ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report).desired_rows(5).interactive(false));
             ui.separator();
 
