@@ -606,7 +606,7 @@ impl NativeCuda {
         ffn_size: usize,
         qkv_layout: OriginalQkvLayout,
     ) -> Result<TransformerBlockWeights> {
-        if hidden_size == 0 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
+        if hidden_size == 0 || hidden_size > 8192 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
             return Err(anyhow!("invalid H3 transformer dimensions: hidden={hidden_size}, heads={heads}, ffn={ffn_size}"));
         }
         let inner = heads.checked_mul(128).ok_or_else(|| anyhow!("attention width overflow"))?;
@@ -856,7 +856,7 @@ impl NativeCuda {
         if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 4096 {
             return Err(anyhow!("pruned H3 stack requires matching timestep/tag arrays with 1..4096 tokens"));
         }
-        if hidden_size == 0 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
+        if hidden_size == 0 || hidden_size > 8192 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
             return Err(anyhow!("invalid H3 transformer dimensions: hidden={hidden_size}, heads={heads}, ffn={ffn_size}"));
         }
         if timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
@@ -868,12 +868,12 @@ impl NativeCuda {
         let expected_positions_shape = vec![timesteps.len() as u64, 3];
         let expected_position_bytes = timesteps.len().checked_mul(3).and_then(|n| n.checked_mul(4))
             .ok_or_else(|| anyhow!("H3 position tensor byte count overflow"))?;
-        if positions.element_type != DeviceElementType::I32 ||
+        if positions.element_type != DeviceElementType::I32 || positions.handle.is_null() ||
             positions.ordinal != ordinal || positions.shape != expected_positions_shape ||
             positions.bytes < expected_position_bytes {
             return Err(anyhow!("H3 positions must be an int32 [tokens, 3] buffer on GPU {ordinal}"));
         }
-        if table.element_type != DeviceElementType::F32 ||
+        if table.element_type != DeviceElementType::F32 || table.handle.is_null() ||
             table.shape.len() != 2 || !(2..=4097).contains(&table.shape[0]) ||
             !(1..=64).contains(&table.shape[1]) ||
             table.bytes < (table.shape[0] as usize).saturating_mul(table.shape[1] as usize).saturating_mul(4) {
@@ -881,7 +881,7 @@ impl NativeCuda {
         }
         let expected_hidden_shape = vec![timesteps.len() as u64, hidden_size as u64];
         for (label, tensor) in [("hidden_a", hidden_a), ("hidden_b", hidden_b)] {
-            if tensor.element_type != DeviceElementType::Bf16 ||
+            if tensor.element_type != DeviceElementType::Bf16 || tensor.handle.is_null() ||
                 tensor.ordinal != ordinal || tensor.shape != expected_hidden_shape ||
                 tensor.bytes < timesteps.len().saturating_mul(hidden_size).saturating_mul(2) {
                 return Err(anyhow!("{label} must be a BF16 [tokens, hidden] buffer on GPU {ordinal}"));
@@ -1084,7 +1084,7 @@ impl NativeCuda {
         heads: usize,
         ffn_size: usize,
     ) -> Result<TransformerBlockWeights> {
-        if hidden_size == 0 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
+        if hidden_size == 0 || hidden_size > 8192 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
             return Err(anyhow!("invalid H3 transformer dimensions: hidden={hidden_size}, heads={heads}, ffn={ffn_size}"));
         }
         let inner = heads.checked_mul(128).ok_or_else(|| anyhow!("attention width overflow"))?;
