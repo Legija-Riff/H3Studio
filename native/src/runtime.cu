@@ -68,6 +68,53 @@ __global__ void rope_3axis_bf16_kernel(const __nv_bfloat16* input, const int32_t
     output[index] = __float2bfloat16_rn(result);
 }
 
+__global__ void attention_reference_bf16_kernel(
+    const __nv_bfloat16* query, const __nv_bfloat16* key, const __nv_bfloat16* value,
+    const float* additive_mask, __nv_bfloat16* output, int tokens, int heads, float scale) {
+    extern __shared__ float scores[];
+    const int query_token = static_cast<int>(blockIdx.x) / heads;
+    const int head = static_cast<int>(blockIdx.x) % heads;
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t head_offset = static_cast<size_t>(head) * 128;
+    const size_t query_offset = (static_cast<size_t>(query_token) * heads * 128) + head_offset;
+
+    for (int key_token = tid; key_token < tokens; key_token += blockDim.x) {
+        const size_t key_offset = static_cast<size_t>(key_token) * heads * 128 + head_offset;
+        float dot = 0.0f;
+        #pragma unroll 4
+        for (int channel = 0; channel < 128; ++channel) {
+            dot += __bfloat162float(query[query_offset + channel]) *
+                   __bfloat162float(key[key_offset + channel]);
+        }
+        float score = dot * scale;
+        if (additive_mask) score += additive_mask[static_cast<size_t>(query_token) * tokens + key_token];
+        scores[key_token] = score;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        float maximum = -CUDART_INF_F;
+        for (int i = 0; i < tokens; ++i) maximum = fmaxf(maximum, scores[i]);
+        float denominator = 0.0f;
+        for (int i = 0; i < tokens; ++i) {
+            scores[i] = isinf(scores[i]) && scores[i] < 0.0f ? 0.0f : expf(scores[i] - maximum);
+            denominator += scores[i];
+        }
+        const float inverse = denominator > 0.0f ? 1.0f / denominator : 0.0f;
+        for (int i = 0; i < tokens; ++i) scores[i] *= inverse;
+    }
+    __syncthreads();
+
+    const int channel = tid;
+    float accumulated = 0.0f;
+    for (int key_token = 0; key_token < tokens; ++key_token) {
+        const size_t value_offset = static_cast<size_t>(key_token) * heads * 128 + head_offset;
+        accumulated += scores[key_token] * __bfloat162float(value[value_offset + channel]);
+    }
+    const size_t output_offset = query_offset + channel;
+    output[output_offset] = __float2bfloat16_rn(accumulated);
+}
+
 __global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* output, size_t elements, int columns) {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= elements) return;
@@ -371,5 +418,40 @@ int h3_cuda_rmsnorm_bf16(void* opaque_input, void* opaque_weight, void* opaque_o
     if (const int error = fail_cuda(cudaDeviceSynchronize(), "RMSNorm kernel synchronize")) return error;
     last_error.clear();
     return 0;
+
+int h3_cuda_attention_reference_bf16(void* opaque_query, void* opaque_key, void* opaque_value,
+    void* opaque_mask, void* opaque_output, int tokens, int heads, float scale) {
+    auto* query = static_cast<DeviceBuffer*>(opaque_query);
+    auto* key = static_cast<DeviceBuffer*>(opaque_key);
+    auto* value = static_cast<DeviceBuffer*>(opaque_value);
+    auto* mask = static_cast<DeviceBuffer*>(opaque_mask);
+    auto* output = static_cast<DeviceBuffer*>(opaque_output);
+    if (!query || !key || !value || !output || tokens <= 0 || tokens > 4096 || heads <= 0 ||
+        !std::isfinite(scale) || scale <= 0.0f) {
+        last_error = "invalid BF16 reference attention arguments (tokens must be 1..4096)";
+        return -1;
+    }
+    const size_t tensor_bytes = static_cast<size_t>(tokens) * static_cast<size_t>(heads) * 128 * sizeof(uint16_t);
+    const size_t mask_bytes = static_cast<size_t>(tokens) * static_cast<size_t>(tokens) * sizeof(float);
+    if (query->ordinal != key->ordinal || query->ordinal != value->ordinal || query->ordinal != output->ordinal ||
+        query->bytes < tensor_bytes || key->bytes < tensor_bytes || value->bytes < tensor_bytes || output->bytes < tensor_bytes ||
+        (mask && (mask->ordinal != query->ordinal || mask->bytes < mask_bytes))) {
+        last_error = "BF16 reference attention buffers have mismatched devices or insufficient capacity";
+        return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(query->ordinal), "cudaSetDevice")) return error;
+    constexpr int threads = 128;
+    const dim3 grid(static_cast<unsigned int>(tokens * heads));
+    attention_reference_bf16_kernel<<<grid, threads, static_cast<size_t>(tokens) * sizeof(float)>>>(
+        static_cast<const __nv_bfloat16*>(query->data), static_cast<const __nv_bfloat16*>(key->data),
+        static_cast<const __nv_bfloat16*>(value->data), mask ? static_cast<const float*>(mask->data) : nullptr,
+        static_cast<__nv_bfloat16*>(output->data), tokens, heads, scale);
+    if (const int error = fail_cuda(cudaGetLastError(), "reference attention kernel launch")) return error;
+    if (const int error = fail_cuda(cudaDeviceSynchronize(), "reference attention kernel synchronize")) return error;
+    last_error.clear();
+    return 0;
+}
+
+
 }
 
