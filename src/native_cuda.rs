@@ -436,7 +436,7 @@ impl NativeCuda {
         let mut weight_values = vec![0.0f32; 3 * 6 * HIDDEN * RANK];
         for row in 0..3 * 6 * HIDDEN {
             weight_values[row * RANK] = 1.0;
-            weight_values[row * RANK + 1] = 2.0;
+            weight_values[row * RANK + 1] = 0.25;
         }
         let bias_values = (0..3 * 6 * HIDDEN).map(|row| row as f32 * 0.01).collect::<Vec<_>>();
         let table = self.upload_f32_values(&table_values, vec![GRID as u64, RANK as u64], 0, "test AdaLN table")?;
@@ -478,7 +478,7 @@ impl NativeCuda {
             for parameter in 0..6 {
                 for column in 0..HIDDEN {
                     let row = (modality_values[token] as usize * 6 + parameter) * HIDDEN + column;
-                    let expected = coordinate0 + 2.0 * coordinate1 + bias_values[row];
+                    let expected = coordinate0 + 0.25 * coordinate1 + bias_values[row];
                     let index = token * HIDDEN + column;
                     max_error = max_error.max((actual[parameter][index] - expected).abs());
                 }
@@ -504,6 +504,23 @@ impl NativeCuda {
         self.upload_bf16_payload(checkpoint.tensor_bytes(name)?, info.shape.clone(), ordinal, name)
     }
 
+    /// Loads the checkpoint-wide pruned AdaLN timestep table to the selected GPU.
+    /// The table is stored as FP32 [grid, rank] and is shared by all transformer layers.
+    pub fn load_pruned_adaln_table(
+        &self,
+        checkpoint: &crate::safetensors::MappedSafetensorsSet,
+        ordinal: i32,
+    ) -> Result<DeviceTensor> {
+        let name = checkpoint.find_unique_tensor_suffix("adaln_t_table")?;
+        let info = checkpoint.tensor_info(name)
+            .ok_or_else(|| anyhow!("resolved pruned AdaLN table tensor '{name}' disappeared"))?;
+        if info.dtype != "F32" || info.shape.len() != 2 ||
+            !(2..=4097).contains(&info.shape[0]) || !(1..=64).contains(&info.shape[1]) {
+            return Err(anyhow!("pruned AdaLN table '{name}' must be FP32 [grid=2..4097, rank=1..64], got {} {:?}", info.dtype, info.shape));
+        }
+        self.upload_f32_tensor(checkpoint, name, ordinal)
+    }
+
     /// Loads one layer from the original MiniMax H3 block naming scheme.
     /// QKV is explicitly split according to the selected source layout, and the
     /// original [gate; value] FFN rows are reordered to native [value; gate].
@@ -522,9 +539,12 @@ impl NativeCuda {
             return Err(anyhow!("invalid H3 transformer dimensions: hidden={hidden_size}, heads={heads}, ffn={ffn_size}"));
         }
         let inner = heads.checked_mul(128).ok_or_else(|| anyhow!("attention width overflow"))?;
-        let prefix = format!("blocks.{layer_index}");
+        let layer_suffix = format!("blocks.{layer_index}.norm1.weight");
+        let norm1_name = checkpoint.find_unique_tensor_suffix(&layer_suffix)?;
+        let prefix = norm1_name.strip_suffix(".norm1.weight")
+            .ok_or_else(|| anyhow!("resolved layer norm1 key has an unexpected suffix"))?;
         let names = [
-            ("norm1_weight", format!("{prefix}.norm1.weight"), vec![hidden_size as u64]),
+            ("norm1_weight", norm1_name.to_owned(), vec![hidden_size as u64]),
             ("qkv_weight", format!("{prefix}.attn.qkv_proj.weight"), vec![(3 * inner) as u64, hidden_size as u64]),
             ("q_norm_weight", format!("{prefix}.attn.q_norm.weight"), vec![128]),
             ("k_norm_weight", format!("{prefix}.attn.k_norm.weight"), vec![128]),
