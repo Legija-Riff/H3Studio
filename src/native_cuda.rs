@@ -1127,8 +1127,9 @@ impl NativeCuda {
         hidden_host[0] = bf16(1.0);
         hidden_host[1] = bf16(2.0);
         let norm_host = vec![bf16(1.0); HIDDEN];
-        let zero_mod = vec![bf16(0.0); TOKENS * HIDDEN];
-        let mut gate_mlp_host = zero_mod.clone();
+        let zero_mod_f32 = vec![0.0f32; TOKENS * HIDDEN];
+        let zero_gate = vec![bf16(0.0); TOKENS * HIDDEN];
+        let mut gate_mlp_host = zero_gate.clone();
         gate_mlp_host[0] = bf16(0.5);
         let zero_qkv = vec![bf16(0.0); HIDDEN * HEADS * 128];
         let qk_norm = vec![bf16(1.0); 128];
@@ -1154,9 +1155,9 @@ impl NativeCuda {
                 };
                 let hidden = upload(hidden_host.as_ptr().cast(), hidden_host.len() * 2, "hidden")?;
                 let norm1 = upload(norm_host.as_ptr().cast(), norm_host.len() * 2, "norm1")?;
-                let shift_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "shift_msa")?;
-                let scale_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "scale_msa")?;
-                let gate_msa = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "gate_msa")?;
+                let shift_msa = upload(zero_mod_f32.as_ptr().cast(), zero_mod_f32.len() * 4, "shift_msa")?;
+                let scale_msa = upload(zero_mod_f32.as_ptr().cast(), zero_mod_f32.len() * 4, "scale_msa")?;
+                let gate_msa = upload(zero_gate.as_ptr().cast(), zero_gate.len() * 2, "gate_msa")?;
                 let q_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len() * 2, "q_weight")?;
                 let k_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len() * 2, "k_weight")?;
                 let v_weight = upload(zero_qkv.as_ptr().cast(), zero_qkv.len() * 2, "v_weight")?;
@@ -1165,8 +1166,8 @@ impl NativeCuda {
                 let position_buffer = upload(positions.as_ptr().cast(), std::mem::size_of_val(&positions), "positions")?;
                 let out_weight = upload(zero_out.as_ptr().cast(), zero_out.len() * 2, "out_weight")?;
                 let norm2 = upload(norm_host.as_ptr().cast(), norm_host.len() * 2, "norm2")?;
-                let shift_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "shift_mlp")?;
-                let scale_mlp = upload(zero_mod.as_ptr().cast(), zero_mod.len() * 2, "scale_mlp")?;
+                let shift_mlp = upload(zero_mod_f32.as_ptr().cast(), zero_mod_f32.len() * 4, "shift_mlp")?;
+                let scale_mlp = upload(zero_mod_f32.as_ptr().cast(), zero_mod_f32.len() * 4, "scale_mlp")?;
                 let gate_mlp = upload(gate_mlp_host.as_ptr().cast(), gate_mlp_host.len() * 2, "gate_mlp")?;
                 let ffn_in = upload(ffn_in_host.as_ptr().cast(), ffn_in_host.len() * 2, "ffn_in")?;
                 let ffn_out = upload(ffn_out_host.as_ptr().cast(), ffn_out_host.len() * 2, "ffn_out")?;
