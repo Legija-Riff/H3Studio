@@ -149,7 +149,7 @@ mod tests {
         assert!(H3Scheduler::new(1, 12.0).is_err());
         assert!(H3Scheduler::new(100_001, 12.0).is_err());
         assert!(H3Scheduler::new(4, 0.0).is_err());
-        assert!(H3Scheduler::new(4, f32::MIN_POSITIVE).is_err());
+        assert!(H3Scheduler::new(4, f32::from_bits(1)).is_err());
         let mut scheduler = H3Scheduler::video(4).unwrap();
         assert!(scheduler.step(&[1.0], &[1.0, 2.0]).is_err());
         assert!(scheduler.step(&[f32::NAN], &[1.0]).is_err());
