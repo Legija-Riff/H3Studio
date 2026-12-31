@@ -485,6 +485,30 @@ mod shard_set_tests {
     }
 
     #[test]
+    fn selects_transformer_and_ignores_separate_wangp_vae_files() {
+        let directory = std::env::temp_dir().join(format!("h3studio_wangp_components_{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let transformer = directory.join("minimax_h3_transformer.safetensors");
+        let vae_a = directory.join("minimax_h3_video_vae_fp16.safetensors");
+        let vae_b = directory.join("minimax_h3_video_vae_int8.safetensors");
+        write_safetensors(&transformer, json!({
+            "blocks.0.norm1.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]},
+            "video_patch_proj.weight":{"dtype":"BF16","shape":[1],"data_offsets":[2,4]}
+        }), &[1,2,3,4]);
+        let duplicate_decoder = json!({"decoder.transformer_blocks.5.ff.w2.weight_scale":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}});
+        write_safetensors(&vae_a, duplicate_decoder.clone(), &[1,2,3,4]);
+        write_safetensors(&vae_b, duplicate_decoder, &[5,6,7,8]);
+
+        let mapped = MappedSafetensorsSet::open(&directory).unwrap();
+        assert_eq!(mapped.shard_count(), 1);
+        assert_eq!(mapped.tensor_count(), 2);
+        assert!(mapped.tensor_info("blocks.0.norm1.weight").is_some());
+        assert!(mapped.tensor_info("decoder.transformer_blocks.5.ff.w2.weight_scale").is_none());
+        drop(mapped);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn rejects_duplicate_tensor_names_across_shards() {
         let directory = std::env::temp_dir().join(format!("h3studio_duplicate_shards_{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
