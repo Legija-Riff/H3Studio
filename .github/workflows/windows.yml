@@ -5,9 +5,10 @@ concurrency:
 permissions:
   actions: write
   contents: read
-# Builds are intentionally manual while GitHub artifact storage is unavailable.
-# Source commits must not launch expensive Windows/CUDA jobs automatically.
 on:
+  push:
+    branches:
+      - feature/portable-cuda-runtime
   workflow_dispatch:
 jobs:
   windows-x64:
@@ -97,12 +98,9 @@ jobs:
           New-Item -ItemType Directory -Force -Path $app | Out-Null
           Copy-Item "target/release/h3-studio.exe" $app
           Copy-Item "dist/native/*" $app -Recurse -Force
-          # CMake install() already stages the app-local MSVC runtime DLLs with the CUDA runtime dependencies.
           Copy-Item "README.md" $app
           Compress-Archive -Path "$app/*" -DestinationPath "dist/H3Studio-win-x64.zip" -Force
-      # Artifact upload is paused until the repository storage quota is available again.
-      - name: Upload standalone package (temporarily disabled)
-        if: false
+      - name: Upload standalone package
         uses: actions/upload-artifact@v4
         with:
           name: H3Studio-win-x64
