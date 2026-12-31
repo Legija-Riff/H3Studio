@@ -28,7 +28,7 @@ Diffusers is used as a *conceptual pipeline reference*, not linked or embedded. 
 
 ## First native milestone
 
-The initial DLL exposes device enumeration, opaque device buffers, FP32/BF16 GEMM, and a BF16 RMSNorm kernel with a numerical GPU test. This proves:
+The initial DLL exposes device enumeration, opaque device buffers, FP32/BF16 GEMM, and BF16 RMSNorm/SwiGLU kernels with numerical GPU tests. This proves:
 - Rust can load a stable native ABI and resolve the native execution functions.
 - The CUDA runtime can enumerate devices and allocate GPU memory.
 - cuBLAS can execute a matrix multiplication and return a numerically checked result.
