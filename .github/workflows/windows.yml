@@ -11,6 +11,13 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Fetch shared branding assets
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/Legija-Riff/brand-assets.git brand-assets
+          New-Item -ItemType Directory -Force assets | Out-Null
+          Copy-Item brand-assets/icons/legija-512.png assets/legija-512.png
+          Copy-Item brand-assets/icons/legija.ico assets/legija.ico
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
         run: cargo test
