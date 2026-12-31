@@ -932,6 +932,42 @@ impl NativeCuda {
         )
     }
 
+    /// Executes the checkpoint-backed stack using dimensions and numerical constants
+    /// read from the official transformer/config.json contract.
+    pub fn run_pruned_transformer_stack_with_config<'a>(
+        &self,
+        checkpoint: &crate::safetensors::MappedSafetensorsSet,
+        uploaded: &'a UploadedH3Sequence,
+        config: &crate::model::H3TransformerConfig,
+        ordinal: i32,
+        qkv_layout: OriginalQkvLayout,
+    ) -> Result<&'a DeviceTensor> {
+        config.validate_supported()?;
+        if uploaded.hidden_size != config.hidden_size ||
+            uploaded.tokens == 0 ||
+            uploaded.hidden_a.shape != vec![uploaded.tokens as u64, config.hidden_size as u64] ||
+            uploaded.hidden_b.shape != uploaded.hidden_a.shape ||
+            uploaded.positions.shape != vec![uploaded.tokens as u64, 3] {
+            return Err(anyhow!("uploaded H3 sequence dimensions do not match the selected transformer config"));
+        }
+        self.run_pruned_transformer_stack_from_checkpoint(
+            checkpoint,
+            &uploaded.hidden_a,
+            &uploaded.hidden_b,
+            &uploaded.positions,
+            &uploaded.timesteps,
+            &uploaded.modality_tags,
+            config.num_layers,
+            ordinal,
+            config.hidden_size,
+            config.num_attention_heads,
+            config.ffn_dim,
+            qkv_layout,
+            config.norm_eps,
+            config.rope_theta,
+        )
+    }
+
     /// Executes the full pruned H3 transformer stack while keeping only one layer's weights resident.
     /// Hidden states ping-pong between caller-owned GPU buffers; each layer's weights are
     /// released before the next layer is loaded, which is required for 12 GiB-class GPUs.
