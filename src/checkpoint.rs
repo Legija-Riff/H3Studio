@@ -288,7 +288,7 @@ pub fn discover_wangp_components(root: &std::path::Path) -> WanGpComponents {
     transformer_candidates.sort();
     transformer_candidates.dedup();
     let transformer_count = transformer_candidates.len();
-    let transformer = if transformer_count == 1 { transformer_candidates.into_iter().next() } else { None };
+    let transformer = if transformer_count == 1 { transformer_candidates.first().cloned() } else { None };
     let mut lines = vec![format!("WanGP model directory: {}", root.display())];
     lines.push(match transformer.as_ref() {
         Some(path) => format!("Transformer: {}", path.display()),
