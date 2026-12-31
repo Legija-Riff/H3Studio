@@ -194,7 +194,7 @@ impl NativeCuda {
         if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
         let a_host = [1.0f32, 2.0, 3.0, 4.0];
         let b_host = [5.0f32, 6.0, 7.0, 8.0];
-        let expected = [23.0f32, 34.0, 31.0, 46.0];
+        let expected = [19.0f32, 22.0, 43.0, 50.0];
         let mut actual = [0.0f32; 4];
         let bytes = std::mem::size_of_val(&a_host);
         unsafe {
@@ -232,7 +232,7 @@ impl NativeCuda {
         fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
         let a_host = [bf16(1.0), bf16(2.0), bf16(3.0), bf16(4.0)];
         let b_host = [bf16(5.0), bf16(6.0), bf16(7.0), bf16(8.0)];
-        let expected = [23.0f32, 34.0, 31.0, 46.0];
+        let expected = [19.0f32, 22.0, 43.0, 50.0];
         let mut actual = [0u16; 4];
         let bytes = std::mem::size_of_val(&a_host);
         unsafe {
