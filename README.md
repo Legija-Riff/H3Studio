@@ -10,7 +10,7 @@ Native Windows application foundation for MiniMax H3 FL2VA and Ref2VA.
 - **New native CUDA backend foundation:** C++/CUDA DLL, stable C ABI, CUDA device enumeration, device tensor buffers, host/device transfer, cuBLAS SGEMM and a Windows CUDA 12.8.1 package workflow.
 - App-local CUDA runtime packaging is being established; the NVIDIA display driver remains a required system prerequisite.
 
-**This is not yet an H3 inference engine and does not generate video.** The native CUDA milestone proves only the GPU runtime and cuBLAS execution path. H3 model loading, Qwen3-VL text encoding, Omni Transformer execution, video/audio VAEs, sampling, latent packing and synchronized output remain to be implemented and validated.
+**This is not yet an H3 inference engine and does not generate video.** The native CUDA milestone proves only the GPU runtime and cuBLAS execution path. H3 model-component loading, Qwen3-VL text/vision encoding, Omni Transformer execution, video/audio VAEs, multimodal latent packing, scheduler-to-model integration and synchronized output remain to be implemented and validated.
 
 ## Architecture
 
