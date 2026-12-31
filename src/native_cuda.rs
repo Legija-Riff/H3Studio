@@ -543,6 +543,77 @@ impl NativeCuda {
         })
     }
 
+    /// Builds per-token AdaLN tensors from the pruned rank-8 timestep curve and a block's FP32 projection.
+    pub fn generate_pruned_adaln(
+        &self,
+        weights: &TransformerBlockWeights,
+        table: &DeviceTensor,
+        timesteps: &[f32],
+        modality_tags: &[i32],
+    ) -> Result<AdalnModulation> {
+        if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 4096 {
+            return Err(anyhow!("pruned H3 AdaLN requires matching timestep/tag arrays with 1..4096 rows"));
+        }
+        if timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
+            return Err(anyhow!("pruned H3 AdaLN timesteps must be finite values in [0,1]"));
+        }
+        if modality_tags.iter().any(|tag| !(0..=2).contains(tag)) {
+            return Err(anyhow!("H3 modality tags must be video=0, text=1, or audio=2"));
+        }
+        if table.ordinal != weights.ordinal || table.shape.len() != 2 ||
+            table.shape[0] < 2 || table.shape[0] > 4097 ||
+            table.shape[1] != weights.adaln_rank as u64 ||
+            table.bytes < table.shape[0] as usize * table.shape[1] as usize * 4 {
+            return Err(anyhow!("pruned H3 AdaLN table must be an FP32 [grid, {}] tensor on GPU {}", weights.adaln_rank, weights.ordinal));
+        }
+        let tokens = timesteps.len();
+        let output_shape = vec![tokens as u64, weights.hidden_size as u64];
+        let timestep_tensor = self.upload_f32_values(timesteps, vec![tokens as u64], weights.ordinal, "H3 timesteps")?;
+        let modality_tensor = self.upload_i32_values(modality_tags, vec![tokens as u64], weights.ordinal, "H3 modality tags")?;
+        let shift_msa = self.allocate_device_tensor(output_shape.clone(), 4, weights.ordinal, "shift_msa")?;
+        let scale_msa = self.allocate_device_tensor(output_shape.clone(), 4, weights.ordinal, "scale_msa")?;
+        let gate_msa = self.allocate_device_tensor(output_shape.clone(), 2, weights.ordinal, "gate_msa")?;
+        let shift_mlp = self.allocate_device_tensor(output_shape.clone(), 4, weights.ordinal, "shift_mlp")?;
+        let scale_mlp = self.allocate_device_tensor(output_shape.clone(), 4, weights.ordinal, "scale_mlp")?;
+        let gate_mlp = self.allocate_device_tensor(output_shape, 2, weights.ordinal, "gate_mlp")?;
+        let status = unsafe {
+            (self.adaln_table_f32)(
+                table.handle, timestep_tensor.handle, modality_tensor.handle,
+                weights.adaln_proj_weight.handle, weights.adaln_proj_bias.handle,
+                shift_msa.handle, scale_msa.handle, gate_msa.handle,
+                shift_mlp.handle, scale_mlp.handle, gate_mlp.handle,
+                tokens as i32, weights.hidden_size as i32, weights.adaln_rank as i32,
+                table.shape[0] as i32,
+            )
+        };
+        if status != 0 {
+            return Err(anyhow!("pruned H3 AdaLN projection failed ({status}): {}", unsafe { read_error(self.last_error) }));
+        }
+        Ok(AdalnModulation { shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp })
+    }
+
+    /// Runs a pruned H3 block end-to-end, including table interpolation and AdaLN projection.
+    pub fn run_pruned_transformer_block(
+        &self,
+        weights: &TransformerBlockWeights,
+        table: &DeviceTensor,
+        hidden: &DeviceTensor,
+        positions: &DeviceTensor,
+        output: &DeviceTensor,
+        timesteps: &[f32],
+        modality_tags: &[i32],
+        epsilon: f32,
+        rope_theta: f32,
+    ) -> Result<()> {
+        let modulation = self.generate_pruned_adaln(weights, table, timesteps, modality_tags)?;
+        self.run_transformer_block(
+            weights, hidden,
+            &modulation.shift_msa, &modulation.scale_msa, &modulation.gate_msa,
+            &modulation.shift_mlp, &modulation.scale_mlp, &modulation.gate_mlp,
+            positions, output, timesteps.len(), epsilon, rope_theta,
+        )
+    }
+
     /// Executes one transformer block using a resident static weight set and per-token conditioning.
     pub fn run_transformer_block(
         &self,
@@ -570,15 +641,17 @@ impl NativeCuda {
             .ok_or_else(|| anyhow!("H3 hidden-state element count overflow"))?;
         let hidden_bytes = hidden_elements.checked_mul(2)
             .ok_or_else(|| anyhow!("H3 hidden-state byte count overflow"))?;
+        let modulation_bytes = hidden_elements.checked_mul(4)
+            .ok_or_else(|| anyhow!("H3 FP32 modulation byte count overflow"))?;
         let position_bytes = tokens.checked_mul(3).and_then(|n| n.checked_mul(4))
             .ok_or_else(|| anyhow!("H3 position byte count overflow"))?;
         let dynamic = [
             ("hidden", hidden, hidden_bytes),
-            ("shift_msa", shift_msa, hidden_bytes),
-            ("scale_msa", scale_msa, hidden_bytes),
+            ("shift_msa", shift_msa, modulation_bytes),
+            ("scale_msa", scale_msa, modulation_bytes),
             ("gate_msa", gate_msa, hidden_bytes),
-            ("shift_mlp", shift_mlp, hidden_bytes),
-            ("scale_mlp", scale_mlp, hidden_bytes),
+            ("shift_mlp", shift_mlp, modulation_bytes),
+            ("scale_mlp", scale_mlp, modulation_bytes),
             ("gate_mlp", gate_mlp, hidden_bytes),
             ("positions", positions, position_bytes),
             ("output", output, hidden_bytes),
