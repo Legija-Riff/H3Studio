@@ -361,6 +361,9 @@ impl NativeCuda {
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
+            if count == 0 {
+                return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
+            }
             let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.10\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
