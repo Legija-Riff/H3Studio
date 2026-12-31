@@ -366,11 +366,22 @@ pub struct H3ModelConfigBundle {
 
 impl H3ModelConfigBundle {
     pub fn load(model_root: &Path, architecture: Architecture) -> Result<Self> {
-        Ok(Self {
-            transformer: H3TransformerConfig::load_for_architecture(model_root, architecture)?,
-            visual_vae: H3VisualVaeConfig::load(model_root)?,
-            audio_vae: H3AudioVaeConfig::load(model_root)?,
-        })
+        let transformer = H3TransformerConfig::load_for_architecture(model_root, architecture)?;
+        let visual_vae = H3VisualVaeConfig::load(model_root)?;
+        let audio_vae = H3AudioVaeConfig::load(model_root)?;
+        if transformer.in_channels != visual_vae.latent_channels {
+            return Err(anyhow!(
+                "H3 transformer video input has {} channels but visual VAE emits {}",
+                transformer.in_channels, visual_vae.latent_channels,
+            ));
+        }
+        if transformer.audio_in_channels != audio_vae.latent_channels {
+            return Err(anyhow!(
+                "H3 transformer audio input has {} channels but audio VAE emits {}",
+                transformer.audio_in_channels, audio_vae.latent_channels,
+            ));
+        }
+        Ok(Self { transformer, visual_vae, audio_vae })
     }
 }
 
