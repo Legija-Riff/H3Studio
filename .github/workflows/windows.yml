@@ -6,9 +6,6 @@ permissions:
   actions: write
   contents: read
 on:
-  push:
-    branches:
-      - feature/portable-cuda-runtime
   workflow_dispatch:
 jobs:
   windows-x64:
