@@ -216,6 +216,7 @@ pub struct WanGpComponents {
     pub audio_vae: Option<std::path::PathBuf>,
     pub text_encoder: Option<std::path::PathBuf>,
     pub vdn_module: Option<std::path::PathBuf>,
+    pub transformer_candidates: Vec<std::path::PathBuf>,
     pub report: String,
 }
 
@@ -310,5 +311,5 @@ pub fn discover_wangp_components(root: &std::path::Path) -> WanGpComponents {
         lines.extend(transformer_candidates.iter().map(|p| format!("  {}", p.display())));
     }
     lines.push("Discovery is metadata/path identification only; it does not load weights or enable inference.".to_owned());
-    WanGpComponents { transformer, visual_vae, audio_vae, text_encoder, vdn_module, report: lines.join("\n") }
+    WanGpComponents { transformer, visual_vae, audio_vae, text_encoder, vdn_module, transformer_candidates, report: lines.join("\n") }
 }
