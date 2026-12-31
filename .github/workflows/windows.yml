@@ -1,7 +1,4 @@
 name: Windows build
-concurrency:
-  group: h3studio-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 on:
   push:
   pull_request:
@@ -14,6 +11,7 @@ jobs:
       - run: cargo test
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: h3-studio-windows-x64
           path: target/release/h3-studio.exe
@@ -48,6 +46,7 @@ jobs:
       - name: Stage portable CUDA runtime
         run: cmake --install build/native --config Release --prefix dist/native
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: h3studio-native-cuda-win-x64
           path: dist/native/**
