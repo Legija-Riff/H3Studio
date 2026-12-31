@@ -68,6 +68,7 @@ pub struct DeviceTensor {
     destroy: BufferDestroy,
     pub bytes: usize,
     pub shape: Vec<u64>,
+    pub ordinal: i32,
 }
 
 impl Drop for DeviceTensor {
@@ -121,6 +122,7 @@ pub struct TransformerBlockWeights {
     pub heads: usize,
     pub ffn_size: usize,
     pub total_bytes: usize,
+    pub ordinal: i32,
 }
 
 fn split_original_qkv_projection(
@@ -309,7 +311,73 @@ impl NativeCuda {
             destroy: self.buffer_destroy,
             bytes: bytes.len(),
             shape,
+            ordinal,
         })
+    }
+
+    /// Uploads an in-memory BF16 tensor, used for timestep/modality conditioning and activations.
+    pub fn upload_bf16_values(&self, values: &[u16], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
+        let expected_elements = shape.iter().try_fold(1usize, |count, &dimension| {
+            count.checked_mul(usize::try_from(dimension).ok()?)
+        }).ok_or_else(|| anyhow!("tensor {label} shape overflows address space"))?;
+        if values.len() != expected_elements {
+            return Err(anyhow!("tensor {label} has {} values; shape {:?} requires {expected_elements}", values.len(), shape));
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        self.upload_bf16_payload(bytes, shape, ordinal, label)
+    }
+
+    /// Uploads an in-memory int32 tensor, used for H3 (t,h,w) position IDs.
+    pub fn upload_i32_values(&self, values: &[i32], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
+        let expected_elements = shape.iter().try_fold(1usize, |count, &dimension| {
+            count.checked_mul(usize::try_from(dimension).ok()?)
+        }).ok_or_else(|| anyhow!("tensor {label} shape overflows address space"))?;
+        if values.len() != expected_elements {
+            return Err(anyhow!("tensor {label} has {} values; shape {:?} requires {expected_elements}", values.len(), shape));
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        self.upload_bf16_payload(bytes, shape, ordinal, label)
+    }
+
+    /// Allocates an uninitialized device tensor for native inference output.
+    pub fn allocate_device_tensor(&self, shape: Vec<u64>, element_bytes: usize, ordinal: i32, label: &str) -> Result<DeviceTensor> {
+        if shape.is_empty() || element_bytes == 0 {
+            return Err(anyhow!("invalid allocation shape or element size for {label}"));
+        }
+        let elements = shape.iter().try_fold(1usize, |count, &dimension| {
+            count.checked_mul(usize::try_from(dimension).ok()?)
+        }).ok_or_else(|| anyhow!("tensor {label} shape overflows address space"))?;
+        let bytes = elements.checked_mul(element_bytes)
+            .ok_or_else(|| anyhow!("tensor {label} allocation size overflows address space"))?;
+        let (free_bytes, total_bytes) = self.memory_info(ordinal)?;
+        const RESERVED_BYTES: usize = 512 * 1024 * 1024;
+        if bytes > free_bytes.saturating_sub(RESERVED_BYTES) {
+            return Err(anyhow!("tensor {label} needs {:.2} GiB; GPU {ordinal} has {:.2} GiB available after the 512 MiB reserve (free {:.2} GiB / total {:.2} GiB)", bytes as f64 / 1_073_741_824.0, free_bytes.saturating_sub(RESERVED_BYTES) as f64 / 1_073_741_824.0, free_bytes as f64 / 1_073_741_824.0, total_bytes as f64 / 1_073_741_824.0));
+        }
+        let handle = unsafe { (self.buffer_create)(ordinal, bytes) };
+        if handle.is_null() {
+            return Err(anyhow!("allocating tensor {label} on GPU {ordinal} failed: {}", unsafe { read_error(self.last_error) }));
+        }
+        Ok(DeviceTensor {
+            _library: Arc::clone(&self._library),
+            handle,
+            destroy: self.buffer_destroy,
+            bytes,
+            shape,
+            ordinal,
+        })
+    }
+
+    pub fn download_bf16_tensor(&self, tensor: &DeviceTensor) -> Result<Vec<u16>> {
+        if tensor.bytes % 2 != 0 { return Err(anyhow!("BF16 tensor byte size is not aligned")); }
+        let mut values = vec![0u16; tensor.bytes / 2];
+        let status = unsafe { (self.buffer_download)(tensor.handle, values.as_mut_ptr().cast(), tensor.bytes) };
+        if status != 0 { return Err(anyhow!("downloading BF16 tensor from GPU {} failed ({status}): {}", tensor.ordinal, unsafe { read_error(self.last_error) })); }
+        Ok(values)
     }
 
     pub fn upload_bf16_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32) -> Result<DeviceTensor> {
@@ -405,8 +473,96 @@ impl NativeCuda {
         Ok(TransformerBlockWeights {
             norm1_weight, q_weight, k_weight, v_weight, q_norm_weight, k_norm_weight,
             out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
-            hidden_size, heads, ffn_size, total_bytes,
+            hidden_size, heads, ffn_size, total_bytes, ordinal,
         })
+    }
+
+    /// Executes one transformer block using a resident static weight set and per-token conditioning.
+    pub fn run_transformer_block(
+        &self,
+        weights: &TransformerBlockWeights,
+        hidden: &DeviceTensor,
+        shift_msa: &DeviceTensor,
+        scale_msa: &DeviceTensor,
+        gate_msa: &DeviceTensor,
+        shift_mlp: &DeviceTensor,
+        scale_mlp: &DeviceTensor,
+        gate_mlp: &DeviceTensor,
+        positions: &DeviceTensor,
+        output: &DeviceTensor,
+        tokens: usize,
+        epsilon: f32,
+        rope_theta: f32,
+    ) -> Result<()> {
+        if tokens == 0 || tokens > 4096 {
+            return Err(anyhow!("native H3 reference block supports 1..4096 tokens"));
+        }
+        if !epsilon.is_finite() || epsilon <= 0.0 || !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(anyhow!("invalid H3 normalization epsilon or RoPE theta"));
+        }
+        let hidden_elements = tokens.checked_mul(weights.hidden_size)
+            .ok_or_else(|| anyhow!("H3 hidden-state element count overflow"))?;
+        let hidden_bytes = hidden_elements.checked_mul(2)
+            .ok_or_else(|| anyhow!("H3 hidden-state byte count overflow"))?;
+        let position_bytes = tokens.checked_mul(3).and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| anyhow!("H3 position byte count overflow"))?;
+        let dynamic = [
+            ("hidden", hidden, hidden_bytes),
+            ("shift_msa", shift_msa, hidden_bytes),
+            ("scale_msa", scale_msa, hidden_bytes),
+            ("gate_msa", gate_msa, hidden_bytes),
+            ("shift_mlp", shift_mlp, hidden_bytes),
+            ("scale_mlp", scale_mlp, hidden_bytes),
+            ("gate_mlp", gate_mlp, hidden_bytes),
+            ("positions", positions, position_bytes),
+            ("output", output, hidden_bytes),
+        ];
+        for (label, tensor, required_bytes) in dynamic {
+            if tensor.ordinal != weights.ordinal || tensor.bytes < required_bytes {
+                return Err(anyhow!("H3 {label} tensor is on the wrong GPU or has insufficient capacity"));
+            }
+        }
+        if hidden.shape != vec![tokens as u64, weights.hidden_size as u64] ||
+            output.shape != vec![tokens as u64, weights.hidden_size as u64] ||
+            positions.shape != vec![tokens as u64, 3] {
+            return Err(anyhow!("H3 hidden/output tensors must be [tokens, hidden] and positions [tokens, 3]"));
+        }
+        let tokens_i32 = i32::try_from(tokens).map_err(|_| anyhow!("token count exceeds native ABI range"))?;
+        let hidden_i32 = i32::try_from(weights.hidden_size).map_err(|_| anyhow!("hidden size exceeds native ABI range"))?;
+        let heads_i32 = i32::try_from(weights.heads).map_err(|_| anyhow!("head count exceeds native ABI range"))?;
+        let ffn_i32 = i32::try_from(weights.ffn_size).map_err(|_| anyhow!("FFN size exceeds native ABI range"))?;
+        let args = TransformerBlockArgs {
+            hidden: hidden.handle,
+            norm1_weight: weights.norm1_weight.handle,
+            shift_msa: shift_msa.handle,
+            scale_msa: scale_msa.handle,
+            gate_msa: gate_msa.handle,
+            q_weight: weights.q_weight.handle,
+            k_weight: weights.k_weight.handle,
+            v_weight: weights.v_weight.handle,
+            q_norm_weight: weights.q_norm_weight.handle,
+            k_norm_weight: weights.k_norm_weight.handle,
+            positions: positions.handle,
+            out_weight: weights.out_weight.handle,
+            norm2_weight: weights.norm2_weight.handle,
+            shift_mlp: shift_mlp.handle,
+            scale_mlp: scale_mlp.handle,
+            gate_mlp: gate_mlp.handle,
+            ffn_in_weight: weights.ffn_in_weight.handle,
+            ffn_out_weight: weights.ffn_out_weight.handle,
+            output: output.handle,
+            tokens: tokens_i32,
+            hidden_size: hidden_i32,
+            heads: heads_i32,
+            ffn_size: ffn_i32,
+            epsilon,
+            rope_theta,
+        };
+        let status = unsafe { (self.transformer_block_bf16)(&args) };
+        if status != 0 {
+            return Err(anyhow!("native H3 transformer block failed ({status}): {}", unsafe { read_error(self.last_error) }));
+        }
+        Ok(())
     }
 
     /// Validates and uploads one complete BF16 transformer block's static weights.
