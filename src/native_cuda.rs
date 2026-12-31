@@ -475,6 +475,26 @@ impl NativeCuda {
             total_bytes = total_bytes.checked_add(bytes)
                 .ok_or_else(|| anyhow!("transformer block weight byte count overflow"))?;
         }
+        let adaln_output = 18usize.checked_mul(hidden_size).ok_or_else(|| anyhow!("AdaLN output dimension overflow"))?;
+        let adaln_weight_name = format!("{prefix}.adaln_proj.linear.weight");
+        let adaln_bias_name = format!("{prefix}.adaln_proj.linear.bias");
+        let adaln_weight_info = checkpoint.tensor_info(&adaln_weight_name)
+            .ok_or_else(|| anyhow!("checkpoint is missing pruned AdaLN weight '{adaln_weight_name}'"))?;
+        let adaln_rank = adaln_weight_info.shape.get(1).copied().unwrap_or(0) as usize;
+        if adaln_weight_info.dtype != "F32" || adaln_weight_info.shape.len() != 2 ||
+            adaln_weight_info.shape[0] != adaln_output as u64 || !(1..=64).contains(&adaln_rank) {
+            return Err(anyhow!("pruned AdaLN weight '{adaln_weight_name}' must be F32 [3*6*hidden, rank<=64], got {} {:?}", adaln_weight_info.dtype, adaln_weight_info.shape));
+        }
+        let adaln_bias_info = checkpoint.tensor_info(&adaln_bias_name)
+            .ok_or_else(|| anyhow!("checkpoint is missing pruned AdaLN bias '{adaln_bias_name}'"))?;
+        if adaln_bias_info.dtype != "F32" || adaln_bias_info.shape.as_slice() != [adaln_output as u64] {
+            return Err(anyhow!("pruned AdaLN bias '{adaln_bias_name}' must be F32 [{}], got {} {:?}", adaln_output, adaln_bias_info.dtype, adaln_bias_info.shape));
+        }
+        for (label, info) in [("AdaLN projection", adaln_weight_info), ("AdaLN bias", adaln_bias_info)] {
+            total_bytes = total_bytes.checked_add(usize::try_from(info.end - info.start)
+                .map_err(|_| anyhow!("{label} exceeds addressable memory"))?)
+                .ok_or_else(|| anyhow!("transformer block weight byte count overflow"))?;
+        }
         let (free_bytes, total_vram) = self.memory_info(ordinal)?;
         const RESERVED_BYTES: usize = 512 * 1024 * 1024;
         let available = free_bytes.saturating_sub(RESERVED_BYTES);
@@ -512,10 +532,13 @@ impl NativeCuda {
             &format!("{prefix}.mlp.fc1.weight (value/gate reordered)"),
         )?;
         let ffn_out_weight = self.upload_bf16_tensor(checkpoint, &names[7].1, ordinal)?;
+        let adaln_proj_weight = self.upload_f32_tensor(checkpoint, &adaln_weight_name, ordinal)?;
+        let adaln_proj_bias = self.upload_f32_tensor(checkpoint, &adaln_bias_name, ordinal)?;
 
         Ok(TransformerBlockWeights {
             norm1_weight, q_weight, k_weight, v_weight, q_norm_weight, k_norm_weight,
             out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
+            adaln_proj_weight, adaln_proj_bias, adaln_rank,
             hidden_size, heads, ffn_size, total_bytes, ordinal,
         })
     }
@@ -651,6 +674,24 @@ impl NativeCuda {
             total_bytes = total_bytes.checked_add(bytes)
                 .ok_or_else(|| anyhow!("transformer block weight byte count overflow"))?;
         }
+        let adaln_output = 18usize.checked_mul(hidden_size).ok_or_else(|| anyhow!("AdaLN output dimension overflow"))?;
+        let adaln_weight_info = checkpoint.tensor_info(&names.adaln_proj_weight)
+            .ok_or_else(|| anyhow!("checkpoint is missing pruned AdaLN weight '{}'", names.adaln_proj_weight))?;
+        let adaln_rank = adaln_weight_info.shape.get(1).copied().unwrap_or(0) as usize;
+        if adaln_weight_info.dtype != "F32" || adaln_weight_info.shape.len() != 2 ||
+            adaln_weight_info.shape[0] != adaln_output as u64 || !(1..=64).contains(&adaln_rank) {
+            return Err(anyhow!("pruned AdaLN weight '{}' must be F32 [3*6*hidden, rank<=64], got {} {:?}", names.adaln_proj_weight, adaln_weight_info.dtype, adaln_weight_info.shape));
+        }
+        let adaln_bias_info = checkpoint.tensor_info(&names.adaln_proj_bias)
+            .ok_or_else(|| anyhow!("checkpoint is missing pruned AdaLN bias '{}'", names.adaln_proj_bias))?;
+        if adaln_bias_info.dtype != "F32" || adaln_bias_info.shape.as_slice() != [adaln_output as u64] {
+            return Err(anyhow!("pruned AdaLN bias '{}' must be F32 [{}], got {} {:?}", names.adaln_proj_bias, adaln_output, adaln_bias_info.dtype, adaln_bias_info.shape));
+        }
+        for (label, info) in [("AdaLN projection", adaln_weight_info), ("AdaLN bias", adaln_bias_info)] {
+            total_bytes = total_bytes.checked_add(usize::try_from(info.end - info.start)
+                .map_err(|_| anyhow!("{label} exceeds addressable memory"))?)
+                .ok_or_else(|| anyhow!("transformer block weight byte count overflow"))?;
+        }
         let (free_bytes, total_vram) = self.memory_info(ordinal)?;
         const RESERVED_BYTES: usize = 512 * 1024 * 1024;
         let available = free_bytes.saturating_sub(RESERVED_BYTES);
@@ -674,10 +715,13 @@ impl NativeCuda {
         let norm2_weight = self.upload_bf16_tensor(checkpoint, &names.norm2_weight, ordinal)?;
         let ffn_in_weight = self.upload_bf16_tensor(checkpoint, &names.ffn_in_weight, ordinal)?;
         let ffn_out_weight = self.upload_bf16_tensor(checkpoint, &names.ffn_out_weight, ordinal)?;
+        let adaln_proj_weight = self.upload_f32_tensor(checkpoint, &names.adaln_proj_weight, ordinal)?;
+        let adaln_proj_bias = self.upload_f32_tensor(checkpoint, &names.adaln_proj_bias, ordinal)?;
 
         Ok(TransformerBlockWeights {
             norm1_weight, q_weight, k_weight, v_weight, q_norm_weight, k_norm_weight,
             out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
+            adaln_proj_weight, adaln_proj_bias, adaln_rank,
             hidden_size, heads, ffn_size, total_bytes, ordinal,
         })
     }
