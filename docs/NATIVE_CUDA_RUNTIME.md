@@ -10,7 +10,7 @@ An NVIDIA display driver remains mandatory. CUDA applications communicate with t
 
 - Build-time only: CUDA Toolkit 12.8.1, MSVC, CMake, CUDA headers, nvcc, cuBLAS development import libraries.
 - Bundled runtime: only the CUDA/cuBLAS DLLs actually required by the linked backend, copied from the matching toolkit distribution after checking NVIDIA redistribution terms.
-- System prerequisite: compatible NVIDIA driver and the supported Microsoft Visual C++ runtime.
+- System prerequisite: a compatible NVIDIA display driver. The package stages the matching app-local Microsoft Visual C++ runtime DLLs.
 - Never bundle `nvcuda.dll`; it belongs to the NVIDIA driver.
 - Never search arbitrary CUDA Toolkit installations at runtime. Resolve the app-local runtime directory first and load the backend from the application directory.
 
