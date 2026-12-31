@@ -15,6 +15,7 @@ use std::path::PathBuf;
 struct H3Studio {
     architecture: Architecture,
     variant: ModelVariant,
+    logo_texture: Option<egui::TextureHandle>,
     checkpoint: Option<PathBuf>,
     checkpoint_report: String,
     model_root: Option<PathBuf>,
@@ -58,6 +59,7 @@ impl Default for H3Studio {
         Self {
             architecture: Architecture::Fl2va,
             variant: ModelVariant::Pruned20B,
+            logo_texture: None,
             checkpoint: None,
             checkpoint_report: "No checkpoint inspected.".to_owned(),
             model_root: None,
@@ -252,9 +254,20 @@ mod model_root_selection_tests {
 
 impl eframe::App for H3Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.logo_texture.is_none() {
+            if let Ok(image) = image::load_from_memory(include_bytes!("../assets/legija-512.png")) {
+                let rgba = image.into_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                self.logo_texture = Some(ctx.load_texture("h3studio-brand", color, egui::TextureOptions::LINEAR));
+            }
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if let Some(logo) = self.logo_texture.as_ref() {
+                        ui.image((logo.id(), egui::vec2(36.0, 36.0)));
+                    }
                     ui.heading("H3 Studio");
                     ui.separator();
                     ui.label("MiniMax H3 · FL2VA / Ref2VA");
