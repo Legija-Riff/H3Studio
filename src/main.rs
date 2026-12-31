@@ -341,12 +341,12 @@ impl eframe::App for H3Studio {
                 }
 
                 ui.add_space(6.0);
-                ui.collapsing("Checkpoint report", |ui| {
+                egui::CollapsingHeader::new("Checkpoint report").default_open(false).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report)
                         .desired_rows(8).desired_width(ui.available_width()).interactive(true));
                     if ui.button("Copy checkpoint report").clicked() { ctx.copy_text(self.checkpoint_report.clone()); }
                 });
-                ui.collapsing("Model configuration", |ui| {
+                egui::CollapsingHeader::new("Model configuration").default_open(false).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.model_config_report)
                         .desired_rows(5).desired_width(ui.available_width()).interactive(true));
                     if ui.button("Copy model configuration").clicked() { ctx.copy_text(self.model_config_report.clone()); }
@@ -375,14 +375,14 @@ impl eframe::App for H3Studio {
                 });
                 ui.label(if self.native_cuda.is_some() { "Native CUDA backend loaded" } else { "Native CUDA backend not loaded" });
                 ui.label(&self.gpu_memory_report);
-                ui.collapsing("CUDA details and errors", |ui| {
+                egui::CollapsingHeader::new("CUDA details and errors").default_open(false).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.cuda_report)
                         .desired_rows(6).desired_width(ui.available_width()).interactive(true));
                     if ui.button("Copy CUDA report").clicked() { ctx.copy_text(self.cuda_report.clone()); }
                 });
 
                 if let Some(mapped) = &self.mapped_checkpoint {
-                    ui.collapsing("Advanced tensor tools", |ui| {
+                    egui::CollapsingHeader::new("Advanced tensor tools").default_open(false).show(ui, |ui| {
                         ui.label(format!("Tensor examples: {}", mapped.tensor_names().take(8).collect::<Vec<_>>().join(", ")));
                         ui.horizontal(|ui| {
                             ui.label("Tensor");
@@ -405,7 +405,7 @@ impl eframe::App for H3Studio {
                     });
                 }
 
-                ui.collapsing("GPU kernel diagnostics", |ui| {
+                egui::CollapsingHeader::new("GPU kernel diagnostics").default_open(false).show(ui, |ui| {
                     let tests: [(&str, &mut String, fn(&native_cuda::NativeCuda) -> anyhow::Result<String>); 10] = [
                         ("cuBLAS", &mut self.cuda_test_report, native_cuda::NativeCuda::self_test),
                         ("Tensor transfer / GEMM", &mut self.tensor_test_report, native_cuda::NativeCuda::tensor_test),
