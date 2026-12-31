@@ -26,14 +26,18 @@ CUDA 12.8.1 is the initial pinned build baseline. The BF16 execution path target
 
 Diffusers is used as a *conceptual pipeline reference*, not linked or embedded. H3's actual component graph and tensor semantics must be implemented from the model configuration and validated against known reference outputs.
 
-## First native milestone
+## Current native source milestone
 
-The initial DLL exposes device enumeration, opaque device buffers, FP32/BF16 GEMM, and BF16 RMSNorm/SwiGLU, H3 three-axis RoPE, correctness-first packed-sequence BF16 self-attention with additive masks (up to 4,096 tokens), PyTorch-layout BF16 Linear, and a native H3 transformer-block orchestration path; CUDA free-memory reporting, and a memory-mapped BF16 tensor upload path with a 256 MiB safety reserve. This proves:
-- Rust can load a stable native ABI and resolve the native execution functions.
-- The CUDA runtime can enumerate devices and allocate GPU memory.
-- cuBLAS can execute a matrix multiplication and return a numerically checked result.
+The current source defines a versioned C ABI 1.0.8 and implements:
+- Device enumeration, VRAM reporting, opaque CUDA buffers and Safetensors-to-GPU BF16 uploads.
+- Row-major FP32/BF16 GEMM and a PyTorch Linear projection path that consumes checkpoint weights in [out_features, in_features] layout.
+- BF16 RMSNorm, SwiGLU, H3 three-axis RoPE and a correctness-first packed-sequence self-attention reference kernel with optional additive masks (maximum 4,096 tokens).
+- An H3 transformer-block orchestration function: pre-RMSNorm, per-row AdaLN, Q/K/V projections, Q/K RMSNorm, RoPE, full self-attention, output projection and gated residual, followed by the second RMSNorm/AdaLN, SwiGLU FFN and gated residual.
+- A small zero-gate identity smoke test for the complete block path.
 
-It does **not** load H3 weights or perform H3 inference. That claim is reserved for a later milestone after real model tensors have been parsed and an H3 component has been executed and numerically validated.
+These are source-level implementation milestones, **not verified build or inference results**. The current Windows CI run must compile the Rust FFI and CUDA DLL before any build claim can be made. The zero-gate smoke test must then be run on a real NVIDIA GPU. The attention implementation is a slow correctness baseline, not production FlashAttention.
+
+This still does **not** load and execute a real H3 checkpoint or perform video/audio generation. That claim is reserved for a later milestone after real model tensors have been parsed and reference outputs have been matched.
 
 ## RTX 3060 12 GB target
 
@@ -83,11 +87,11 @@ TensorRT is not the primary execution engine. It may accelerate isolated, well-s
 
 ### Execution milestones
 
-- **M0 — CUDA smoke test:** enumerate devices and pass cuBLAS SGEMM. This is the current backend target.
+- **M0 — CUDA smoke test:** enumerate devices and pass cuBLAS SGEMM. The source path exists; Windows CI and real-GPU execution remain to be confirmed.
 - **M1 — Tensor foundation:** map safetensors payloads, validate tensor shapes/dtypes/offsets, implement device buffers and host-pinned staging.
-- **M2 — Numeric primitives:** compare CUDA implementations of RMSNorm, RoPE, SiLU/SwiGLU, reductions, BF16/FP16/FP8/INT8 conversions and GEMM against CPU reference vectors.
+- **M2 — Numeric primitives:** BF16 RMSNorm, SwiGLU, three-axis RoPE, packed attention, row-major GEMM and PyTorch-layout Linear are implemented in source with small test paths; compile, GPU execution and full reference-vector coverage remain outstanding.
 - **M3 — Text encoder:** load and execute the Qwen3-VL component block-by-block, including attention and tokenizer parity.
-- **M4 — H3 transformer:** reproduce one Omni Transformer block, then the full stack, with deterministic latent/tensor comparisons.
+- **M4 — H3 transformer:** a native single-block execution path is wired in source, with a zero-gate smoke test; compile it, run it on GPU, then compare nontrivial intermediate and final tensors against upstream PyTorch before implementing the full stack.
 - **M5 — VAEs and sampler:** validate visual/audio encode/decode and the exact distilled sampling loop.
 - **M6 — End-to-end tasks:** FL2VA first, then Ref2VA, followed by output synchronization and packaging.
 
