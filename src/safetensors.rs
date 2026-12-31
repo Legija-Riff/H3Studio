@@ -216,7 +216,36 @@ impl MappedSafetensorsSet {
                     })
                     .collect::<Vec<_>>();
                 files.sort();
-                files
+
+                // WanGP stores the transformer and VAEs as separate checkpoint files
+                // in the same ckpts/minimax_h3 directory. Never merge every file:
+                // VAE decoder tensors can share names across VAE variants and are not
+                // transformer shards. Prefer the unique file that actually contains
+                // H3 transformer anchor tensors. Multi-file transformer shards require
+                // an index so we cannot silently merge unrelated variants.
+                let mut transformer_files = Vec::new();
+                for candidate in &files {
+                    let inspection = inspect(candidate).with_context(|| format!("inspecting checkpoint candidate {}", candidate.display()))?;
+                    let is_transformer = inspection.tensors.iter().any(|tensor| {
+                        let name = tensor.name.as_str();
+                        [
+                            "blocks.0.norm1.weight",
+                            "transformer_blocks.0.norm1.weight",
+                            "video_patch_proj.weight",
+                            "time_embedder.proj_in.weight",
+                            "time_embedder.linear_1.weight",
+                        ].iter().any(|anchor| name == *anchor || name.ends_with(&format!(".{anchor}")))
+                    });
+                    if is_transformer { transformer_files.push(candidate.clone()); }
+                }
+                match transformer_files.len() {
+                    1 => transformer_files,
+                    n if n > 1 => {
+                        bail!("{} contains {n} separate H3 transformer checkpoint candidates but no .safetensors.index.json; select one transformer file or provide its shard index. Candidates: {}",
+                            path.display(), transformer_files.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy()).collect::<Vec<_>>().join(", "));
+                    }
+                    _ => files,
+                }
             }
         } else {
             bail!("checkpoint path is neither a file nor a directory: {}", path.display());
