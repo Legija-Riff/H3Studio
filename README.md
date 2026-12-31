@@ -7,7 +7,7 @@ Native Windows application foundation for MiniMax H3 FL2VA and Ref2VA.
 - Rust/egui desktop UI with FL2VA / Ref2VA and original / pruned model selection.
 - Safetensors metadata validation (dtype, shape, byte counts and non-overlapping contiguous ranges) without loading or executing tensor payloads.
 - CUDA driver diagnostics.
-- **Native CUDA backend foundation:** C++/CUDA DLL, versioned C ABI 1.0.4, CUDA device enumeration, device tensor buffers, host/device transfer, FP32/BF16 cuBLAS GEMM, BF16 RMSNorm, BF16 SwiGLU and H3 three-axis BF16 RoPE kernels, each with a small numerical GPU self-test in the UI; one BF16 tensor can be uploaded directly from the memory-mapped Safetensors file and kept resident on the GPU.
+- **Native CUDA backend foundation:** C++/CUDA DLL, versioned C ABI 1.0.4, CUDA device enumeration, device tensor buffers, host/device transfer, FP32/BF16 cuBLAS GEMM, BF16 RMSNorm, BF16 SwiGLU and H3 three-axis BF16 RoPE kernels, each with a small numerical GPU self-test in the UI; one BF16 tensor can be uploaded directly from the memory-mapped Safetensors file and kept resident on the GPU, with a live VRAM preflight and 256 MiB safety reserve.
 - CUDA 12.8.1 Windows packaging excludes Windows API-set DLLs from app-local staging and targets SM 80, 86, 89 and 90 (Ampere+), including the RTX 3060.
 - App-local CUDA runtime packaging is being established; the NVIDIA display driver remains a required system prerequisite.
 
