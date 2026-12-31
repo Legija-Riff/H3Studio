@@ -3,6 +3,7 @@
 mod model;
 mod safetensors;
 mod native_cuda;
+pub mod packing;
 pub mod scheduler;
 
 use eframe::egui;
