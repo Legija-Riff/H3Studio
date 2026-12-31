@@ -139,6 +139,12 @@ impl eframe::App for H3Studio {
 
             ui.heading("Native CUDA device");
             ui.add(egui::TextEdit::multiline(&mut self.cuda_report).desired_rows(7).interactive(false));
+            if let Some(runtime) = &self.native_cuda {
+                match runtime.memory_info(0) {
+                    Ok((free, total)) => ui.label(format!("GPU 0 memory: {:.2} GiB free / {:.2} GiB total", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0)),
+                    Err(error) => ui.label(format!("GPU memory query failed: {error:#}")),
+                };
+            }
             if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run cuBLAS GPU self-test")).clicked() {
                 self.cuda_test_report = self.native_cuda.as_ref()
                     .expect("button is enabled only when native CUDA is loaded")
