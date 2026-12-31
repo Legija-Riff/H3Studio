@@ -248,169 +248,163 @@ mod model_root_selection_tests {
 impl eframe::App for H3Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("H3 Studio");
-            ui.label("Native Windows model manager — FL2VA / Ref2VA");
-            ui.separator();
-
-            ui.horizontal(|ui| {
-                ui.label("Pipeline:");
-                egui::ComboBox::from_id_salt("architecture")
-                    .selected_text(self.architecture.label())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.architecture, Architecture::Fl2va, "FL2VA");
-                        ui.selectable_value(&mut self.architecture, Architecture::Ref2va, "Ref2VA");
-                    });
-            });
-            if self.model_root.is_some() && self.model_config_architecture != Some(self.architecture) {
-                if let Some(root) = self.model_root.clone() {
-                    self.open_checkpoint(root);
-                }
-            }
-            ui.horizontal(|ui| {
-                ui.label("Model:");
-                egui::ComboBox::from_id_salt("variant")
-                    .selected_text(self.variant.label())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.variant, ModelVariant::Pruned20B, "Pruned 20B");
-                        ui.selectable_value(&mut self.variant, ModelVariant::Original33B, "Original 33B");
-                    });
-            });
-            ui.label(format!("Architecture ID: {}", self.architecture.id(self.variant)));
-            ui.separator();
-
-            ui.horizontal(|ui| {
-                if ui.button("Select Safetensors file").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
-                        self.open_checkpoint(path);
-                    }
-                }
-                if ui.button("Select sharded checkpoint folder").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        self.open_checkpoint(path);
-                    }
-                }
-            });
-            if let Some(path) = &self.checkpoint {
-                ui.label(path.display().to_string());
-            }
-            if let Some(mapped) = &self.mapped_checkpoint {
-                ui.label(format!("Mapped tensors available on demand: {}", mapped.tensor_count()));
-            }
-            ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report).desired_rows(5).interactive(false));
-            ui.add(egui::TextEdit::multiline(&mut self.model_config_report).desired_rows(4).interactive(false));
-            if self.model_configs.is_some() {
-                ui.label("Official transformer, visual VAE and audio VAE configs are loaded and validated.");
-            }
-            if let Some(mapped) = &self.mapped_checkpoint {
-                ui.separator();
-                ui.heading("Checkpoint tensor transfer");
-                ui.label(format!("Example tensor names: {}", mapped.tensor_names().take(6).collect::<Vec<_>>().join(", ")));
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Tensor name:");
-                    ui.text_edit_singleline(&mut self.tensor_name);
-                    if ui.add_enabled(self.native_cuda.is_some() && !self.tensor_name.is_empty(), egui::Button::new("Upload BF16 tensor to GPU")).clicked() {
-                        match self.native_cuda.as_ref().expect("button requires CUDA runtime").upload_bf16_tensor(mapped, &self.tensor_name, 0) {
-                            Ok(tensor) => {
-                                self.upload_report = format!("RESIDENT ON GPU 0 — BF16 {:?}, {:.2} MiB", tensor.shape, tensor.bytes as f64 / 1_048_576.0);
-                                self.uploaded_tensor = Some(tensor);
+                    ui.heading("H3 Studio");
+                    ui.separator();
+                    ui.label("MiniMax H3 · FL2VA / Ref2VA");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Copy all logs").clicked() {
+                            ctx.copy_text(format!(
+                                "CHECKPOINT\n{}\n\nMODEL CONFIG\n{}\n\nCUDA\n{}\n{}\n\nTESTS\ncuBLAS: {}\nTensor: {}\nBF16: {}\nLinear: {}\nRMSNorm: {}\nSwiGLU: {}\nRoPE: {}\nAttention: {}\nAdaLN: {}\nBlock: {}\n\nUPLOAD\n{}",
+                                self.checkpoint_report, self.model_config_report, self.cuda_report, self.gpu_memory_report,
+                                self.cuda_test_report, self.tensor_test_report, self.bf16_test_report, self.linear_test_report,
+                                self.rmsnorm_test_report, self.swiglu_test_report, self.rope_test_report,
+                                self.attention_test_report, self.adaln_test_report, self.block_test_report, self.upload_report
+                            ));
+                        }
+                    });
+                });
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    ui.label("Pipeline");
+                    egui::ComboBox::from_id_salt("architecture")
+                        .selected_text(self.architecture.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.architecture, Architecture::Fl2va, "FL2VA");
+                            ui.selectable_value(&mut self.architecture, Architecture::Ref2va, "Ref2VA");
+                        });
+                    ui.add_space(16.0);
+                    ui.label("Checkpoint");
+                    egui::ComboBox::from_id_salt("variant")
+                        .selected_text(self.variant.label())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.variant, ModelVariant::Pruned20B, "Pruned 20B");
+                            ui.selectable_value(&mut self.variant, ModelVariant::Original33B, "Original 33B");
+                        });
+                });
+                if self.model_root.is_some() && self.model_config_architecture != Some(self.architecture) {
+                    if let Some(root) = self.model_root.clone() { self.open_checkpoint(root); }
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open transformer checkpoint").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
+                            self.open_checkpoint(path);
+                        }
+                    }
+                    if ui.button("Open model folder").clicked() {
+                        if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                            self.open_checkpoint(path);
+                        }
+                    }
+                });
+                if let Some(path) = &self.checkpoint {
+                    ui.label(format!("Selected: {}", path.display()));
+                }
+                if let Some(mapped) = &self.mapped_checkpoint {
+                    ui.label(format!("{} tensors mapped across {} shard(s)", mapped.tensor_count(), mapped.shard_count()));
+                }
+
+                ui.add_space(6.0);
+                ui.collapsing("Checkpoint report", |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report)
+                        .desired_rows(8).desired_width(f32::INFINITY).interactive(true));
+                    if ui.button("Copy checkpoint report").clicked() { ctx.copy_text(self.checkpoint_report.clone()); }
+                });
+                ui.collapsing("Model configuration", |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut self.model_config_report)
+                        .desired_rows(5).desired_width(f32::INFINITY).interactive(true));
+                    if ui.button("Copy model configuration").clicked() { ctx.copy_text(self.model_config_report.clone()); }
+                });
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.heading("CUDA");
+                    if ui.button("Detect / reload CUDA").clicked() {
+                        match native_cuda::NativeCuda::load() {
+                            Ok(runtime) => {
+                                self.cuda_report = runtime.report().to_owned();
+                                self.native_cuda = Some(runtime);
+                                self.gpu_memory_report = match self.native_cuda.as_ref().unwrap().memory_info(0) {
+                                    Ok((free, total)) => format!("VRAM: {:.2} GiB free / {:.2} GiB total", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0),
+                                    Err(error) => format!("VRAM query failed: {error:#}"),
+                                };
                             }
                             Err(error) => {
-                                self.upload_report = format!("UPLOAD FAILED — {error:#}");
-                                self.uploaded_tensor = None;
+                                self.native_cuda = None;
+                                self.cuda_report = format!("CUDA unavailable: {error:#}");
+                                self.gpu_memory_report = "VRAM unavailable".to_owned();
                             }
                         }
                     }
                 });
-                ui.label(&self.upload_report);
-            }
-            ui.separator();
-
-            ui.heading("Native CUDA device");
-            ui.add(egui::TextEdit::multiline(&mut self.cuda_report).desired_rows(7).interactive(false));
-            ui.horizontal(|ui| {
+                ui.label(if self.native_cuda.is_some() { "Native CUDA backend loaded" } else { "Native CUDA backend not loaded" });
                 ui.label(&self.gpu_memory_report);
-                if ui.button("Refresh VRAM").clicked() {
-                    self.gpu_memory_report = if let Some(runtime) = self.native_cuda.as_ref() {
-                        match runtime.memory_info(0) {
-                            Ok((free, total)) => format!("GPU 0 memory: {:.2} GiB free / {:.2} GiB total", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0),
-                            Err(error) => format!("GPU memory query failed: {error:#}"),
-                        }
-                    } else { "CUDA memory unavailable.".to_owned() };
+                ui.collapsing("CUDA details and errors", |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut self.cuda_report)
+                        .desired_rows(6).desired_width(f32::INFINITY).interactive(true));
+                    if ui.button("Copy CUDA report").clicked() { ctx.copy_text(self.cuda_report.clone()); }
+                });
+
+                if let Some(mapped) = &self.mapped_checkpoint {
+                    ui.collapsing("Advanced tensor tools", |ui| {
+                        ui.label(format!("Tensor examples: {}", mapped.tensor_names().take(8).collect::<Vec<_>>().join(", ")));
+                        ui.horizontal(|ui| {
+                            ui.label("Tensor");
+                            ui.text_edit_singleline(&mut self.tensor_name);
+                            if ui.add_enabled(self.native_cuda.is_some() && !self.tensor_name.is_empty(),
+                                egui::Button::new("Upload BF16 to GPU")).clicked() {
+                                match self.native_cuda.as_ref().unwrap().upload_bf16_tensor(mapped, &self.tensor_name, 0) {
+                                    Ok(tensor) => {
+                                        self.upload_report = format!("GPU 0 resident — BF16 {:?}, {:.2} MiB", tensor.shape, tensor.bytes as f64 / 1_048_576.0);
+                                        self.uploaded_tensor = Some(tensor);
+                                    }
+                                    Err(error) => {
+                                        self.upload_report = format!("UPLOAD FAILED — {error:#}");
+                                        self.uploaded_tensor = None;
+                                    }
+                                }
+                            }
+                        });
+                        ui.add(egui::TextEdit::multiline(&mut self.upload_report).desired_rows(2).interactive(true));
+                    });
                 }
+
+                ui.collapsing("GPU kernel diagnostics", |ui| {
+                    let tests: [(&str, &mut String, fn(&native_cuda::NativeCuda) -> anyhow::Result<String>); 10] = [
+                        ("cuBLAS", &mut self.cuda_test_report, native_cuda::NativeCuda::self_test),
+                        ("Tensor transfer / GEMM", &mut self.tensor_test_report, native_cuda::NativeCuda::tensor_test),
+                        ("BF16 Tensor Core GEMM", &mut self.bf16_test_report, native_cuda::NativeCuda::bf16_test),
+                        ("BF16 Linear layout", &mut self.linear_test_report, native_cuda::NativeCuda::linear_bf16_test),
+                        ("RMSNorm", &mut self.rmsnorm_test_report, native_cuda::NativeCuda::rmsnorm_test),
+                        ("SwiGLU", &mut self.swiglu_test_report, native_cuda::NativeCuda::swiglu_test),
+                        ("Three-axis RoPE", &mut self.rope_test_report, native_cuda::NativeCuda::rope_3axis_test),
+                        ("Packed attention", &mut self.attention_test_report, native_cuda::NativeCuda::attention_reference_test),
+                        ("AdaLN table", &mut self.adaln_test_report, native_cuda::NativeCuda::pruned_adaln_table_test),
+                        ("Transformer block", &mut self.block_test_report, native_cuda::NativeCuda::transformer_block_smoke_test),
+                    ];
+                    for (label, report, test) in tests {
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new(format!("Run {label}"))).clicked() {
+                                *report = test(self.native_cuda.as_ref().unwrap()).unwrap_or_else(|error| format!("FAIL — {error:#}"));
+                            }
+                            ui.add(egui::TextEdit::singleline(report).desired_width(f32::INFINITY).interactive(true));
+                        });
+                    }
+                    if ui.button("Copy kernel test results").clicked() {
+                        ctx.copy_text(format!("cuBLAS: {}\nTensor: {}\nBF16: {}\nLinear: {}\nRMSNorm: {}\nSwiGLU: {}\nRoPE: {}\nAttention: {}\nAdaLN: {}\nBlock: {}",
+                            self.cuda_test_report, self.tensor_test_report, self.bf16_test_report, self.linear_test_report,
+                            self.rmsnorm_test_report, self.swiglu_test_report, self.rope_test_report,
+                            self.attention_test_report, self.adaln_test_report, self.block_test_report));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label("Checkpoint inspection and CUDA primitives are available; end-to-end H3 video inference is not yet implemented.");
             });
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run cuBLAS GPU self-test")).clicked() {
-                self.cuda_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .self_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.cuda_test_report).interactive(false));
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run CUDA tensor upload / GEMM / download test")).clicked() {
-                self.tensor_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .tensor_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.tensor_test_report).interactive(false));
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run BF16 Tensor Core GEMM test")).clicked() {
-                self.bf16_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .bf16_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.bf16_test_report).interactive(false));
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run BF16 PyTorch Linear layout test")).clicked() {
-                self.linear_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .linear_bf16_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.linear_test_report).interactive(false));
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run BF16 RMSNorm kernel test")).clicked() {
-                self.rmsnorm_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .rmsnorm_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.rmsnorm_test_report).interactive(false));
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run BF16 SwiGLU kernel test")).clicked() {
-                self.swiglu_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .swiglu_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.swiglu_test_report).interactive(false));
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run H3 three-axis RoPE kernel test")).clicked() {
-                self.rope_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .rope_3axis_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.rope_test_report).interactive(false));
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run packed BF16 self-attention test")).clicked() {
-                self.attention_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .attention_reference_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.attention_test_report).interactive(false));
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run pruned H3 AdaLN table test")).clicked() {
-                self.adaln_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .pruned_adaln_table_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.adaln_test_report).interactive(false));
-            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run native H3 transformer block smoke test")).clicked() {
-                self.block_test_report = self.native_cuda.as_ref()
-                    .expect("button is enabled only when native CUDA is loaded")
-                    .transformer_block_smoke_test()
-                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
-            }
-            ui.add(egui::TextEdit::singleline(&mut self.block_test_report).interactive(false));
-            ui.separator();
-            ui.colored_label(egui::Color32::YELLOW,
-                "CUDA runtime integration is in progress. This test validates GPU execution and cuBLAS only; H3 model inference and video generation are not implemented yet.");
         });
     }
 }
