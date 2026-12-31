@@ -363,6 +363,20 @@ mod tests {
     }
 
     #[test]
+    fn validates_fp8_variants_and_packed_f4_payloads() {
+        let p = std::env::temp_dir().join("h3studio_fp8_f4.safetensors");
+        write_safetensors(&p, json!({
+            "fp8":{"dtype":"F8_E4M3FNUZ","shape":[4],"data_offsets":[0,4]},
+            "f4":{"dtype":"F4","shape":[3],"data_offsets":[4,6]}
+        }), &[0u8; 6]);
+        let result = inspect(&p).unwrap();
+        assert_eq!(result.tensor_count, 2);
+        assert!(result.summary.contains("F8_E4M3FNUZ: 1"));
+        assert!(result.summary.contains("F4: 1"));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
     fn rejects_shape_payload_mismatch() {
         let p = std::env::temp_dir().join("h3studio_mismatch.safetensors");
         write_safetensors(&p, json!({"weight":{"dtype":"BF16","shape":[4],"data_offsets":[0,4]}}), &[0u8; 4]);
