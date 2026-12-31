@@ -21,6 +21,13 @@ struct H3Studio {
     audio_vae_path: Option<PathBuf>,
     text_encoder_path: Option<PathBuf>,
     component_report: String,
+    mapped_visual_vae: Option<safetensors::MappedSafetensorsSet>,
+    mapped_audio_vae: Option<safetensors::MappedSafetensorsSet>,
+    mapped_text_encoder: Option<safetensors::MappedSafetensorsSet>,
+    prompt: String,
+    negative_prompt: String,
+    reference_images: Vec<PathBuf>,
+    preparation_report: String,
     model_root: Option<PathBuf>,
     model_config_architecture: Option<Architecture>,
     model_config_report: String,
@@ -71,6 +78,13 @@ impl Default for H3Studio {
             audio_vae_path: None,
             text_encoder_path: None,
             component_report: "No model components discovered or selected.".to_owned(),
+            mapped_visual_vae: None,
+            mapped_audio_vae: None,
+            mapped_text_encoder: None,
+            prompt: String::new(),
+            negative_prompt: String::new(),
+            reference_images: Vec::new(),
+            preparation_report: "Model not loaded. Select components, then run Load components.".to_owned(),
             model_root: None,
             model_config_architecture: None,
             model_config_report: "No official H3 model configuration loaded.".to_owned(),
@@ -234,6 +248,42 @@ impl H3Studio {
         }
     }
 
+    fn load_components(&mut self) {
+        self.mapped_visual_vae = None;
+        self.mapped_audio_vae = None;
+        self.mapped_text_encoder = None;
+        let mut lines = Vec::new();
+        let mut load = |label: &str, path: &Option<PathBuf>| -> Option<safetensors::MappedSafetensorsSet> {
+            let Some(path) = path else { lines.push(format!("{label}: MISSING")); return None; };
+            if path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|ext| ext.eq_ignore_ascii_case("gguf")) {
+                lines.push(format!("{label}: UNSUPPORTED — GGUF reader is not implemented ({})", path.display()));
+                return None;
+            }
+            match safetensors::MappedSafetensorsSet::open(path) {
+                Ok(mapped) => { lines.push(format!("{label}: MEMORY-MAPPED — {} tensors, {} shard(s), {}", mapped.tensor_count(), mapped.shard_count(), path.display())); Some(mapped) },
+                Err(error) => { lines.push(format!("{label}: FAILED — {} — {error:#}", path.display())); None }
+            }
+        };
+        self.mapped_visual_vae = load("Visual VAE", &self.visual_vae_path);
+        self.mapped_audio_vae = load("Audio VAE", &self.audio_vae_path);
+        self.mapped_text_encoder = load("Text encoder", &self.text_encoder_path);
+        self.component_report = lines.join("\n");
+        self.preparation_report = "Components indexed using memory-mapped safetensors. Tensor payloads remain file-backed; no VAE/text-encoder weights have been materialized on CPU or uploaded to CUDA. GGUF loading is not implemented.".to_owned();
+    }
+
+    fn prepare_inference_dry_run(&mut self) {
+        let mut checks = Vec::new();
+        checks.push(format!("Transformer: {}", if self.mapped_checkpoint.is_some() { "memory-mapped" } else { "MISSING" }));
+        checks.push(format!("Official H3 config: {}", if self.model_configs.is_some() { "loaded" } else { "MISSING" }));
+        checks.push(format!("Visual VAE: {}", if self.mapped_visual_vae.is_some() { "memory-mapped" } else { "MISSING / unsupported" }));
+        checks.push(format!("Audio VAE: {}", if self.mapped_audio_vae.is_some() { "memory-mapped" } else { "MISSING / unsupported" }));
+        checks.push(format!("Text encoder: {}", if self.mapped_text_encoder.is_some() { "memory-mapped" } else { "MISSING / unsupported" }));
+        checks.push(format!("CUDA runtime: {}", if self.native_cuda.is_some() { "available" } else { "unavailable" }));
+        let complete = self.mapped_checkpoint.is_some() && self.model_configs.is_some() && self.mapped_visual_vae.is_some() && self.mapped_audio_vae.is_some() && self.mapped_text_encoder.is_some() && self.native_cuda.is_some();
+        let memory = self.native_cuda.as_ref().and_then(|cuda| cuda.memory_info(0).ok()).map(|(free,total)| format!("GPU memory available: {:.2} GiB / {:.2} GiB", free as f64 / 1_073_741_824.0, total as f64 / 1_073_741_824.0)).unwrap_or_else(|| "GPU memory query unavailable".to_owned());
+        self.preparation_report = format!("H3 INFERENCE PREPARATION DRY RUN\n{}\n{}\nPrompt: {} characters\nReference images: {}\n\n{}\n\n{}", checks.join("\n"), memory, self.prompt.chars().count(), self.reference_images.len(), if complete { "All component files are indexed, but this is not a generation-ready state: model weight conversion, text processing, VAE execution, scheduler orchestration and video/audio decoding are not implemented." } else { "BLOCKED — one or more required components/configurations are missing or unsupported. No inference can start." }, "CPU offload status: NOT IMPLEMENTED. Memory mapping is file-backed access, not an actual CPU-offload execution engine.");
+    }
+
     fn open_checkpoint(&mut self, selected: PathBuf) {
         let (checkpoint_path, model_root) = Self::resolve_checkpoint_selection(&selected, self.architecture);
         self.model_root = model_root;
@@ -330,8 +380,8 @@ impl eframe::App for H3Studio {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("Copy all logs").clicked() {
                             ctx.copy_text(format!(
-                                "CHECKPOINT\n{}\n\nMODEL CONFIG\n{}\n\nCUDA\n{}\n{}\n\nTESTS\ncuBLAS: {}\nTensor: {}\nBF16: {}\nLinear: {}\nRMSNorm: {}\nSwiGLU: {}\nRoPE: {}\nAttention: {}\nAdaLN: {}\nBlock: {}\n\nUPLOAD\n{}",
-                                self.checkpoint_report, self.model_config_report, self.cuda_report, self.gpu_memory_report,
+                                "CHECKPOINT\n{}\n\nMODEL CONFIG\n{}\n\nCOMPONENTS\n{}\n\nPREPARATION\n{}\n\nCUDA\n{}\n{}\n\nTESTS\ncuBLAS: {}\nTensor: {}\nBF16: {}\nLinear: {}\nRMSNorm: {}\nSwiGLU: {}\nRoPE: {}\nAttention: {}\nAdaLN: {}\nBlock: {}\n\nUPLOAD\n{}",
+                                self.checkpoint_report, self.model_config_report, self.component_report, self.preparation_report, self.cuda_report, self.gpu_memory_report,
                                 self.cuda_test_report, self.tensor_test_report, self.bf16_test_report, self.linear_test_report,
                                 self.rmsnorm_test_report, self.swiglu_test_report, self.rope_test_report,
                                 self.attention_test_report, self.adaln_test_report, self.block_test_report, self.upload_report
@@ -414,6 +464,27 @@ impl eframe::App for H3Studio {
                     if ui.button("Copy model configuration").clicked() { ctx.copy_text(self.model_config_report.clone()); }
                 });
 
+                ui.separator();
+                ui.heading("Generation input");
+                ui.label("Prompt");
+                ui.add(egui::TextEdit::multiline(&mut self.prompt).hint_text("Describe the video to generate…").desired_rows(4).desired_width(ui.available_width()));
+                ui.label("Negative prompt");
+                ui.add(egui::TextEdit::multiline(&mut self.negative_prompt).hint_text("Optional exclusions…").desired_rows(2).desired_width(ui.available_width()));
+                ui.horizontal(|ui| {
+                    if ui.button("Add reference images…").clicked() {
+                        self.reference_images.extend(rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_files().unwrap_or_default());
+                        self.reference_images.sort();
+                        self.reference_images.dedup();
+                    }
+                    if ui.button("Clear references").clicked() { self.reference_images.clear(); }
+                });
+                for path in &self.reference_images { ui.label(path.display().to_string()); }
+                ui.horizontal(|ui| {
+                    if ui.button("Load components").clicked() { self.load_components(); }
+                    if ui.button("Prepare inference (dry run)").clicked() { self.prepare_inference_dry_run(); }
+                    ui.add_enabled(false, egui::Button::new("Generate video — not implemented"));
+                });
+                ui.add(egui::TextEdit::multiline(&mut self.preparation_report).desired_rows(7).desired_width(ui.available_width()).interactive(true));
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.heading("CUDA");
