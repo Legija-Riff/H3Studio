@@ -10,6 +10,7 @@
 #include <string>
 #include <new>
 #include <limits>
+#include <vector>
 
 namespace {
 thread_local std::string last_error;
