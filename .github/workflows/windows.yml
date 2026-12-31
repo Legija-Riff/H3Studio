@@ -1,25 +1,18 @@
 name: Windows build
 on:
   push:
-  pull_request:
+    branches: ["**"]
+  workflow_dispatch:
 jobs:
-  build:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test
-      - run: cargo build --release
-      - uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: h3-studio-windows-x64
-          path: target/release/h3-studio.exe
-
-  native-cuda:
+  windows-x64:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Rust application
+        run: cargo test
+      - name: Build Rust application
+        run: cargo build --release
       - name: Install CUDA Toolkit 12.8.1
         shell: pwsh
         run: |
@@ -30,14 +23,10 @@ jobs:
           Invoke-WebRequest -Uri $url -OutFile $installer
           $packages = "nvcc_$short cudart_$short cublas_$short cublas_dev_$short visual_studio_integration_$short"
           $process = Start-Process -FilePath $installer -ArgumentList "-s $packages" -Wait -PassThru -NoNewWindow
-          if ($process.ExitCode -ne 0) {
-            Get-ChildItem $env:TEMP -Filter "*.log" -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 5 | ForEach-Object { Write-Host "Installer log: $($_.FullName)"; Get-Content $_.FullName -Tail 100 }
-            throw "CUDA Toolkit installation failed with exit code $($process.ExitCode)"
-          }
+          if ($process.ExitCode -ne 0) { throw "CUDA Toolkit installation failed with exit code $($process.ExitCode)" }
           $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$short"
           if (!(Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) { throw "nvcc.exe was not installed at $cudaPath" }
           "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "CudaToolkitDir=$cudaPath\" | Out-File -FilePath $env:GITHUB_ENV -Append
           "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Configure native CUDA backend
         run: cmake -S native -B build/native -A x64 -T "cuda=$env:CUDA_PATH" -DCUDAToolkit_ROOT="$env:CUDA_PATH" -DCMAKE_CUDA_ARCHITECTURES="75;80;86;89;90"
@@ -45,8 +34,19 @@ jobs:
         run: cmake --build build/native --config Release
       - name: Stage portable CUDA runtime
         run: cmake --install build/native --config Release --prefix dist/native
+      - name: Assemble standalone Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $app = "dist/H3Studio"
+          New-Item -ItemType Directory -Force -Path $app | Out-Null
+          Copy-Item "target/release/h3-studio.exe" $app
+          Copy-Item "dist/native/*" $app -Recurse -Force
+          Copy-Item "README.md" $app
+          Compress-Archive -Path "$app/*" -DestinationPath "dist/H3Studio-win-x64.zip" -Force
       - uses: actions/upload-artifact@v4
         continue-on-error: true
         with:
-          name: h3studio-native-cuda-win-x64
-          path: dist/native/**
+          name: H3Studio-win-x64
+          path: dist/H3Studio-win-x64.zip
+          retention-days: 7
