@@ -27,7 +27,7 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP "cuda_12.8.1_windows_network.exe"
           $url = "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
           Invoke-WebRequest -Uri $url -OutFile $installer
-          $packages = "nvcc_$short cudart_$short cublas_$short cublas_dev_$short"
+          $packages = "nvcc_$short cudart_$short cublas_$short cublas_dev_$short visual_studio_integration_$short"
           $process = Start-Process -FilePath $installer -ArgumentList "-s $packages" -Wait -PassThru -NoNewWindow
           if ($process.ExitCode -ne 0) {
             Get-ChildItem $env:TEMP -Filter "*.log" -Recurse -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 5 | ForEach-Object { Write-Host "Installer log: $($_.FullName)"; Get-Content $_.FullName -Tail 100 }
