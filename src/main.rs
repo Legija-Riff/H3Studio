@@ -241,6 +241,28 @@ mod model_root_selection_tests {
     use super::*;
 
     #[test]
+    fn resolves_official_hugging_face_task_roots() {
+        let base = std::env::temp_dir().join(format!("h3studio_hf_layout_{}", std::process::id()));
+        let fl = base.join("FL2VA");
+        let rf = base.join("Ref2VA");
+        for task in [&fl, &rf] {
+            std::fs::create_dir_all(task.join("transformer")).unwrap();
+            std::fs::create_dir_all(task.join("visual_vae")).unwrap();
+            std::fs::create_dir_all(task.join("audio_vae")).unwrap();
+            std::fs::write(task.join("visual_vae/config.json"), "{}").unwrap();
+            std::fs::write(task.join("audio_vae/config.json"), "{}").unwrap();
+            std::fs::write(task.join("transformer/config.json"), "{}").unwrap();
+        }
+        let (fl_component, fl_root) = H3Studio::resolve_checkpoint_selection(&base, Architecture::Fl2va);
+        let (rf_component, rf_root) = H3Studio::resolve_checkpoint_selection(&base, Architecture::Ref2va);
+        assert_eq!(fl_component, fl.join("transformer"));
+        assert_eq!(fl_root, Some(fl.clone()));
+        assert_eq!(rf_component, rf.join("transformer"));
+        assert_eq!(rf_root, Some(rf.clone()));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn transformer_component_candidates_cover_official_and_wangp_layouts() {
         assert!(Architecture::Fl2va.transformer_config_candidates().contains(&"FL2VA/transformer/config.json"));
         assert!(Architecture::Fl2va.transformer_config_candidates().contains(&"transformer/config.json"));
