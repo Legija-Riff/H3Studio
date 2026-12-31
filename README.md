@@ -5,9 +5,9 @@ Native Windows application foundation for MiniMax H3 FL2VA and Ref2VA.
 ## Current status
 
 - Rust/egui desktop UI with FL2VA / Ref2VA and original / pruned model selection.
-- Safetensors header inspection without loading or executing tensor payloads.
+- Safetensors metadata validation (dtype, shape, byte counts and non-overlapping contiguous ranges) without loading or executing tensor payloads.
 - CUDA driver diagnostics.
-- **New native CUDA backend foundation:** C++/CUDA DLL, stable C ABI, CUDA device enumeration, cuBLAS SGEMM self-test, and a Windows CUDA 12.8.1 build/package workflow.
+- **New native CUDA backend foundation:** C++/CUDA DLL, stable C ABI, CUDA device enumeration, device tensor buffers, host/device transfer, cuBLAS SGEMM and a Windows CUDA 12.8.1 package workflow.
 - App-local CUDA runtime packaging is being established; the NVIDIA display driver remains a required system prerequisite.
 
 **This is not yet an H3 inference engine and does not generate video.** The native CUDA milestone proves only the GPU runtime and cuBLAS execution path. H3 model loading, Qwen3-VL text encoding, Omni Transformer execution, video/audio VAEs, sampling, latent packing and synchronized output remain to be implemented and validated.
@@ -21,7 +21,7 @@ Native Windows application foundation for MiniMax H3 FL2VA and Ref2VA.
 - Native video/audio decode, encode and mux.
 - No WanGP, Python, PyTorch, Diffusers, ComfyUI or external inference server at runtime.
 
-Diffusers is a design reference for modular pipeline orchestration, not a runtime dependency. See [docs/NATIVE_CUDA_RUNTIME.md](docs/NATIVE_CUDA_RUNTIME.md).
+Diffusers is a design reference for modular pipeline orchestration, not a runtime dependency. See [docs/NATIVE_CUDA_RUNTIME.md](docs/NATIVE_CUDA_RUNTIME.md) and the verified [H3 component specification](docs/H3_MODEL_SPEC.md).
 
 ## Portable deployment boundary
 
@@ -31,7 +31,7 @@ The native backend is initially pinned to CUDA 12.8.1 and targets common NVIDIA 
 
 ## Build and CI
 
-The Rust UI is built by the Windows workflow. The native CUDA backend is built by the `native-cuda` job in [windows.yml](.github/workflows/windows.yml), which installs the pinned CUDA SDK in GitHub Actions and uploads the staged native DLL/runtime package.
+The Windows workflow builds the Rust UI and native CUDA DLL together, stages the required app-local CUDA/cuBLAS runtime DLLs, and assembles a single portable ZIP package. GitHub Actions artifact storage is currently at quota, so the upload step is allowed to fail without hiding compilation failures.
 
 GitHub-hosted Windows runners generally have no NVIDIA GPU. CI can prove compilation and linking, but GPU execution of the cuBLAS self-test must be validated on a real CUDA machine before a release is declared GPU-tested.
 
