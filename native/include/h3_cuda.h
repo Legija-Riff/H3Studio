@@ -41,6 +41,8 @@ H3_CUDA_API int h3_cuda_buffer_download(void* buffer, void* destination, size_t 
 H3_CUDA_API int h3_cuda_buffer_destroy(void* buffer);
 H3_CUDA_API int h3_cuda_sgemm_f32(void* a, void* b, void* c, int m, int n, int k);
 H3_CUDA_API int h3_cuda_gemm_bf16(void* a, void* b, void* c, int m, int n, int k);
+/* PyTorch Linear: input [rows,in], weight [out,in], output [rows,out], all row-major BF16. */
+H3_CUDA_API int h3_cuda_linear_bf16(void* input, void* weight, void* output, int rows, int in_features, int out_features);
 /* BF16 RMSNorm over contiguous [rows, columns] with a shared [columns] scale. */
 H3_CUDA_API int h3_cuda_rmsnorm_bf16(void* input, void* weight, void* output, int rows, int columns, float epsilon);
 /* BF16 SwiGLU: input rows are packed as [value columns | gate columns]. */
