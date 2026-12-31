@@ -707,6 +707,32 @@ impl NativeCuda {
         )
     }
 
+    /// Loads the checkpoint-wide AdaLN table automatically, then executes the pruned H3 stack.
+    /// This is the preferred entry point for callers that do not need to reuse the table.
+    pub fn run_pruned_transformer_stack_from_checkpoint<'a>(
+        &self,
+        checkpoint: &crate::safetensors::MappedSafetensorsSet,
+        hidden_a: &'a DeviceTensor,
+        hidden_b: &'a DeviceTensor,
+        positions: &DeviceTensor,
+        timesteps: &[f32],
+        modality_tags: &[i32],
+        layer_count: usize,
+        ordinal: i32,
+        hidden_size: usize,
+        heads: usize,
+        ffn_size: usize,
+        qkv_layout: OriginalQkvLayout,
+        epsilon: f32,
+        rope_theta: f32,
+    ) -> Result<&'a DeviceTensor> {
+        let table = self.load_pruned_adaln_table(checkpoint, ordinal)?;
+        self.run_pruned_transformer_stack(
+            checkpoint, &table, hidden_a, hidden_b, positions, timesteps, modality_tags,
+            layer_count, ordinal, hidden_size, heads, ffn_size, qkv_layout, epsilon, rope_theta,
+        )
+    }
+
     /// Executes the full pruned H3 transformer stack while keeping only one layer's weights resident.
     /// Hidden states ping-pong between caller-owned GPU buffers; each layer's weights are
     /// released before the next layer is loaded, which is required for 12 GiB-class GPUs.
@@ -733,6 +759,27 @@ impl NativeCuda {
         }
         if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 4096 {
             return Err(anyhow!("pruned H3 stack requires matching timestep/tag arrays with 1..4096 tokens"));
+        }
+        if hidden_size == 0 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
+            return Err(anyhow!("invalid H3 transformer dimensions: hidden={hidden_size}, heads={heads}, ffn={ffn_size}"));
+        }
+        if timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
+            return Err(anyhow!("pruned H3 stack timesteps must be finite values in [0,1]"));
+        }
+        if modality_tags.iter().any(|tag| !(0..=2).contains(tag)) {
+            return Err(anyhow!("H3 modality tags must be video=0, text=1, or audio=2"));
+        }
+        let expected_positions_shape = vec![timesteps.len() as u64, 3];
+        let expected_position_bytes = timesteps.len().checked_mul(3).and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| anyhow!("H3 position tensor byte count overflow"))?;
+        if positions.ordinal != ordinal || positions.shape != expected_positions_shape ||
+            positions.bytes < expected_position_bytes {
+            return Err(anyhow!("H3 positions must be an int32 [tokens, 3] buffer on GPU {ordinal}"));
+        }
+        if table.shape.len() != 2 || !(2..=4097).contains(&table.shape[0]) ||
+            !(1..=64).contains(&table.shape[1]) ||
+            table.bytes < (table.shape[0] as usize).saturating_mul(table.shape[1] as usize).saturating_mul(4) {
+            return Err(anyhow!("pruned H3 AdaLN table must be FP32 [grid=2..4097, rank=1..64]"));
         }
         let expected_hidden_shape = vec![timesteps.len() as u64, hidden_size as u64];
         for (label, tensor) in [("hidden_a", hidden_a), ("hidden_b", hidden_b)] {
