@@ -100,7 +100,11 @@ impl H3Studio {
                 let config = selected.join(relative);
                 if config.is_file() {
                     if let Some(component_dir) = config.parent() {
-                        return (component_dir.to_path_buf(), Some(selected.to_path_buf()));
+                        // Official HF layout is <repo>/<FL2VA|Ref2VA>/<components>.
+                        // The VAE and transformer configs are relative to the task
+                        // directory, not the repository root.
+                        let task_root = component_dir.parent().unwrap_or(selected);
+                        return (component_dir.to_path_buf(), Some(task_root.to_path_buf()));
                     }
                 }
             }
