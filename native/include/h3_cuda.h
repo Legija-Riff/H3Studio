@@ -33,6 +33,13 @@ H3_CUDA_API int h3_cuda_get_device_info(int ordinal, h3_cuda_device_info* info);
 /* Executes a real cuBLAS SGEMM on the selected GPU and validates the result. */
 H3_CUDA_API int h3_cuda_cublas_self_test(int ordinal, float* max_absolute_error);
 
+/* Opaque device tensor buffers and column-major FP32 GEMM. */
+H3_CUDA_API void* h3_cuda_buffer_create(int ordinal, size_t bytes);
+H3_CUDA_API int h3_cuda_buffer_upload(void* buffer, const void* source, size_t bytes);
+H3_CUDA_API int h3_cuda_buffer_download(void* buffer, void* destination, size_t bytes);
+H3_CUDA_API int h3_cuda_buffer_destroy(void* buffer);
+H3_CUDA_API int h3_cuda_sgemm_f32(void* a, void* b, void* c, int m, int n, int k);
+
 /* Thread-local diagnostic for the last failed API call. */
 H3_CUDA_API const char* h3_cuda_last_error(void);
 H3_CUDA_API uint32_t h3_cuda_abi_version(void);
