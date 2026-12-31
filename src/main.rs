@@ -455,6 +455,15 @@ impl eframe::App for H3Studio {
                 self.logo_texture = Some(ctx.load_texture("h3studio-brand", color, egui::TextureOptions::LINEAR));
             }
         }
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = egui::Color32::from_rgb(15, 17, 22);
+        visuals.window_fill = egui::Color32::from_rgb(20, 22, 28);
+        visuals.extreme_bg_color = egui::Color32::from_rgb(10, 12, 16);
+        visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(31, 34, 42);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(54, 47, 30);
+        visuals.widgets.active.bg_fill = egui::Color32::from_rgb(91, 68, 28);
+        visuals.selection.bg_fill = egui::Color32::from_rgb(145, 105, 35);
+        ctx.set_visuals(visuals);
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -587,55 +596,65 @@ impl eframe::App for H3Studio {
                 });
 
                 ui.separator();
-                ui.heading("Generation input");
-                ui.label("Prompt");
-                ui.add(egui::TextEdit::multiline(&mut self.prompt).hint_text("Describe the video to generate…").desired_rows(4).desired_width(ui.available_width()));
-                ui.label("Negative prompt");
-                ui.add(egui::TextEdit::multiline(&mut self.negative_prompt).hint_text("Optional exclusions…").desired_rows(2).desired_width(ui.available_width()));
-                egui::CollapsingHeader::new("Generation settings").default_open(true).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Video length");
-                        ui.add(egui::DragValue::new(&mut self.generation.duration_seconds).speed(0.1).clamp_range(4.0..=120.0).suffix(" s"));
-                        ui.label(format!("{} frames", self.generation.frame_count()));
-                        ui.label("FPS");
-                        ui.add(egui::DragValue::new(&mut self.generation.frame_rate).clamp_range(12..=60));
+                ui.columns(2, |columns| {
+                    columns[0].vertical(|ui| {
+                        ui.heading("01  ·  Prompt");
+                        ui.label("Prompt");
+                        ui.add(egui::TextEdit::multiline(&mut self.prompt).hint_text("Describe the video to generate…").desired_rows(4).desired_width(ui.available_width()));
+                        ui.add_space(6.0);
+                        ui.label("Negative prompt");
+                        ui.add(egui::TextEdit::multiline(&mut self.negative_prompt).hint_text("Optional exclusions…").desired_rows(2).desired_width(ui.available_width()));
+        
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Output size");
-                        ui.add(egui::DragValue::new(&mut self.generation.width).clamp_range(256..=4096).speed(8).suffix(" px"));
-                        ui.label("×");
-                        ui.add(egui::DragValue::new(&mut self.generation.height).clamp_range(256..=4096).speed(8).suffix(" px"));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Inference steps");
-                        ui.add(egui::DragValue::new(&mut self.generation.inference_steps).clamp_range(1..=100));
-                        ui.label("Guidance scale");
-                        ui.add(egui::DragValue::new(&mut self.generation.guidance_scale).speed(0.05).clamp_range(0.0..=20.0));
-                        ui.label("Flow shift");
-                        ui.add(egui::DragValue::new(&mut self.generation.flow_shift).speed(0.1).clamp_range(0.1..=50.0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Sampler");
-                        egui::ComboBox::from_id_salt("h3_sample_solver").selected_text(match self.generation.sample_solver.as_str() { "res_multistep" => "RES Multistep", "ralston_2s" => "Ralston 2S", _ => "Euler" }).show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.generation.sample_solver, "euler".to_owned(), "Euler");
-                            ui.selectable_value(&mut self.generation.sample_solver, "res_multistep".to_owned(), "RES Multistep");
-                            ui.selectable_value(&mut self.generation.sample_solver, "ralston_2s".to_owned(), "Ralston 2S (slower)");
+                    columns[1].vertical(|ui| {
+                        ui.heading("02  ·  Output");
+                        egui::CollapsingHeader::new("Generation settings").default_open(true).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Video length");
+                                ui.add(egui::DragValue::new(&mut self.generation.duration_seconds).speed(0.1).clamp_range(4.0..=120.0).suffix(" s"));
+                                ui.label(format!("{} frames", self.generation.frame_count()));
+                                ui.label("FPS");
+                                ui.add(egui::DragValue::new(&mut self.generation.frame_rate).clamp_range(12..=60));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Output size");
+                                ui.add(egui::DragValue::new(&mut self.generation.width).clamp_range(256..=4096).speed(8).suffix(" px"));
+                                ui.label("×");
+                                ui.add(egui::DragValue::new(&mut self.generation.height).clamp_range(256..=4096).speed(8).suffix(" px"));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Inference steps");
+                                ui.add(egui::DragValue::new(&mut self.generation.inference_steps).clamp_range(1..=100));
+                                ui.label("Guidance scale");
+                                ui.add(egui::DragValue::new(&mut self.generation.guidance_scale).speed(0.05).clamp_range(0.0..=20.0));
+                                ui.label("Flow shift");
+                                ui.add(egui::DragValue::new(&mut self.generation.flow_shift).speed(0.1).clamp_range(0.1..=50.0));
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Sampler");
+                                egui::ComboBox::from_id_salt("h3_sample_solver").selected_text(match self.generation.sample_solver.as_str() { "res_multistep" => "RES Multistep", "ralston_2s" => "Ralston 2S", _ => "Euler" }).show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.generation.sample_solver, "euler".to_owned(), "Euler");
+                                    ui.selectable_value(&mut self.generation.sample_solver, "res_multistep".to_owned(), "RES Multistep");
+                                    ui.selectable_value(&mut self.generation.sample_solver, "ralston_2s".to_owned(), "Ralston 2S (slower)");
+                                });
+                                ui.label("Seed");
+                                ui.add(egui::DragValue::new(&mut self.generation.seed).speed(1.0).clamp_range(-1..=i64::MAX));
+                                ui.label("(-1 = random)");
+                            });
+                            ui.separator();
+                            ui.label("Long video / sliding-window controls");
+                            ui.horizontal(|ui| {
+                                ui.label("Window size");
+                                ui.add(egui::DragValue::new(&mut self.generation.sliding_window_size).clamp_range(17..=362));
+                                ui.label("Overlap");
+                                ui.add(egui::DragValue::new(&mut self.generation.sliding_window_overlap).clamp_range(1..=107));
+                                ui.label("Discard tail");
+                                ui.add(egui::DragValue::new(&mut self.generation.discard_last_frames).clamp_range(0..=30));
+                            });
+                            ui.label("H3-compatible overlap values are rounded by WanGP; common values are 1, 18, 35, 52… frames.");
                         });
-                        ui.label("Seed");
-                        ui.add(egui::DragValue::new(&mut self.generation.seed).speed(1.0).clamp_range(-1..=i64::MAX));
-                        ui.label("(-1 = random)");
+        
                     });
-                    ui.separator();
-                    ui.label("Long video / sliding-window controls");
-                    ui.horizontal(|ui| {
-                        ui.label("Window size");
-                        ui.add(egui::DragValue::new(&mut self.generation.sliding_window_size).clamp_range(17..=362));
-                        ui.label("Overlap");
-                        ui.add(egui::DragValue::new(&mut self.generation.sliding_window_overlap).clamp_range(1..=107));
-                        ui.label("Discard tail");
-                        ui.add(egui::DragValue::new(&mut self.generation.discard_last_frames).clamp_range(0..=30));
-                    });
-                    ui.label("H3-compatible overlap values are rounded by WanGP; common values are 1, 18, 35, 52… frames.");
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Add reference images…").clicked() {
@@ -751,8 +770,8 @@ fn main() -> eframe::Result<()> {
         egui::IconData { rgba: rgba.into_raw(), width, height }
     });
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([960.0, 760.0])
-        .with_min_inner_size([720.0, 560.0]);
+        .with_inner_size([1240.0, 860.0])
+        .with_min_inner_size([900.0, 640.0]);
     if let Some(icon) = icon { viewport = viewport.with_icon(icon); }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("H3 Studio", options, Box::new(|_cc| Ok(Box::<H3Studio>::default())))
