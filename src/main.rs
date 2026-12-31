@@ -19,6 +19,11 @@ struct H3Studio {
     wangp_root: String,
     python_exe: String,
     output_dir: String,
+    image_start: String,
+    image_end: String,
+    image_refs: Vec<PathBuf>,
+    video_source: String,
+    audio_guide: String,
     prompt: String,
     duration: f32,
     fps: u32,
@@ -38,6 +43,11 @@ impl Default for H3Studio {
             wangp_root: String::new(),
             python_exe: "python".to_owned(),
             output_dir: String::new(),
+            image_start: String::new(),
+            image_end: String::new(),
+            image_refs: Vec::new(),
+            video_source: String::new(),
+            audio_guide: String::new(),
             prompt: String::new(),
             duration: 5.0,
             fps: 24,
@@ -69,6 +79,11 @@ impl H3Studio {
             } else {
                 Some(PathBuf::from(self.output_dir.trim()))
             },
+            image_start: if self.image_start.trim().is_empty() { None } else { Some(PathBuf::from(self.image_start.trim())) },
+            image_end: if self.image_end.trim().is_empty() { None } else { Some(PathBuf::from(self.image_end.trim())) },
+            image_refs: self.image_refs.clone(),
+            video_source: if self.video_source.trim().is_empty() { None } else { Some(PathBuf::from(self.video_source.trim())) },
+            audio_guide: if self.audio_guide.trim().is_empty() { None } else { Some(PathBuf::from(self.audio_guide.trim())) },
         };
         match backend::start_generation(config, tx) {
             Ok(()) => {
@@ -155,6 +170,60 @@ impl eframe::App for H3Studio {
                     });
             });
             ui.label(format!("WanGP model type: {}", self.architecture.id(self.variant)));
+            ui.separator();
+
+            ui.heading("Reference media (optional)");
+            ui.horizontal(|ui| {
+                ui.label("First frame:");
+                ui.text_edit_singleline(&mut self.image_start);
+                if ui.button("Browse##start").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
+                        self.image_start = path.display().to_string();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Last frame:");
+                ui.text_edit_singleline(&mut self.image_end);
+                if ui.button("Browse##end").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
+                        self.image_end = path.display().to_string();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Reference images:");
+                if ui.button("Add images…").clicked() {
+                    if let Some(paths) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_files() {
+                        self.image_refs.extend(paths);
+                    }
+                }
+                if ui.button("Clear").clicked() {
+                    self.image_refs.clear();
+                }
+                ui.label(format!("{} selected", self.image_refs.len()));
+            });
+            for path in &self.image_refs {
+                ui.label(path.display().to_string());
+            }
+            ui.horizontal(|ui| {
+                ui.label("Reference video:");
+                ui.text_edit_singleline(&mut self.video_source);
+                if ui.button("Browse##video").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Video", &["mp4", "mov", "webm"]).pick_file() {
+                        self.video_source = path.display().to_string();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Audio guide:");
+                ui.text_edit_singleline(&mut self.audio_guide);
+                if ui.button("Browse##audio").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().add_filter("Audio", &["wav", "mp3", "flac", "m4a"]).pick_file() {
+                        self.audio_guide = path.display().to_string();
+                    }
+                }
+            });
             ui.separator();
 
             ui.heading("Generation");
