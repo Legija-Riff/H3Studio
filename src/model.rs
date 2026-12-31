@@ -246,6 +246,28 @@ pub struct H3VisualVaeConfig {
 }
 
 impl H3VisualVaeConfig {
+    /// Converts pixel dimensions to the VAE's spatially compressed latent dimensions.
+    pub fn latent_spatial_size(&self, height: usize, width: usize) -> Result<(usize, usize)> {
+        self.validate_supported()?;
+        let factor = self.spatial_downsample_factors.iter().try_fold(1usize, |total, value| total.checked_mul(*value))
+            .ok_or_else(|| anyhow!("visual VAE spatial compression overflow"))?;
+        if height == 0 || width == 0 || height % factor != 0 || width % factor != 0 {
+            return Err(anyhow!("video height and width must be nonzero multiples of the VAE spatial factor {factor}"));
+        }
+        Ok((height / factor, width / factor))
+    }
+
+    /// H3's temporal encoder maps 17*n+5 pixel frames to 5*n+2 latent frames.
+    pub fn latent_frame_count(&self, pixel_frames: usize) -> Result<usize> {
+        self.validate_supported()?;
+        if pixel_frames < 5 || (pixel_frames - 5) % self.clip_length != 0 {
+            return Err(anyhow!("H3 visual VAE frame count must follow 17*n+5 temporal chunk geometry"));
+        }
+        let chunks = (pixel_frames - 5) / self.clip_length;
+        chunks.checked_mul(5).and_then(|value| value.checked_add(2))
+            .ok_or_else(|| anyhow!("visual VAE latent frame count overflow"))
+    }
+
     /// Normalizes channel-first [batch, 24, ...] VAE latents using the model's
     /// exact per-channel (latent - mean) / std convention.
     pub fn normalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
@@ -345,6 +367,27 @@ pub struct H3AudioVaeConfig {
 }
 
 impl H3AudioVaeConfig {
+    /// Audio VAE temporal compression is the product of encoder rates (800 samples).
+    pub fn latent_frame_count(&self, audio_samples: usize) -> Result<usize> {
+        self.validate_supported()?;
+        let hop = self.encoder_rates.iter().try_fold(1usize, |total, value| total.checked_mul(*value))
+            .ok_or_else(|| anyhow!("audio VAE hop length overflow"))?;
+        if audio_samples == 0 || audio_samples % hop != 0 {
+            return Err(anyhow!("H3 audio sample count must be a nonzero multiple of the {hop}-sample VAE hop"));
+        }
+        Ok(audio_samples / hop)
+    }
+
+    pub fn audio_samples_for_latent_frames(&self, latent_frames: usize) -> Result<usize> {
+        self.validate_supported()?;
+        if latent_frames == 0 {
+            return Err(anyhow!("H3 audio latent frame count must be nonzero"));
+        }
+        let hop = self.encoder_rates.iter().try_fold(1usize, |total, value| total.checked_mul(*value))
+            .ok_or_else(|| anyhow!("audio VAE hop length overflow"))?;
+        latent_frames.checked_mul(hop).ok_or_else(|| anyhow!("audio sample count overflow"))
+    }
+
     /// Normalizes channel-first [batch, 32, ...] audio latents using the
     /// model's exact per-channel (latent - mean) / std convention.
     pub fn normalize_latents(&self, values: &[f32], batch_size: usize) -> Result<Vec<f32>> {
