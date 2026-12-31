@@ -24,6 +24,7 @@ type BufferDownload = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i
 type BufferDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
+type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 
 pub struct NativeCuda {
     _library: Library,
@@ -35,6 +36,7 @@ pub struct NativeCuda {
     buffer_destroy: BufferDestroy,
     sgemm_f32: SgemmF32,
     gemm_bf16: GemmBf16,
+    rmsnorm_bf16: RmsNormBf16,
     device_count: i32,
     device_report: String,
 }
@@ -102,6 +104,7 @@ impl NativeCuda {
                 buffer_destroy,
                 sgemm_f32,
                 gemm_bf16,
+                rmsnorm_bf16,
                 device_count: count,
                 device_report: report,
             })
@@ -182,6 +185,47 @@ impl NativeCuda {
         let max_error = actual_f32.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
         if max_error > 0.05 { return Err(anyhow!("BF16 tensor GEMM mismatch: expected {expected:?}, received {actual_f32:?}")); }
         Ok(format!("PASS — BF16 tensors uploaded, cuBLAS Tensor Core GEMM executed, result downloaded: {actual_f32:?}; max error: {max_error:.6}"))
+    }
+
+    pub fn rmsnorm_test(&self) -> Result<String> {
+        if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
+        fn bf16(value: f32) -> u16 {
+            let bits = value.to_bits();
+            ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16
+        }
+        fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
+        let input_host = [bf16(1.0), bf16(2.0), bf16(3.0), bf16(4.0)];
+        let weight_host = [bf16(1.0), bf16(1.0), bf16(1.0), bf16(1.0)];
+        let mut output_host = [0u16; 4];
+        let matrix_bytes = std::mem::size_of_val(&input_host);
+        let weight_bytes = std::mem::size_of_val(&weight_host);
+        unsafe {
+            let input = (self.buffer_create)(0, matrix_bytes);
+            if input.is_null() { return Err(anyhow!("RMSNorm input allocation failed: {}", read_error(self.last_error))); }
+            let weight = (self.buffer_create)(0, weight_bytes);
+            if weight.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(input); return Err(anyhow!("RMSNorm weight allocation failed: {error}")); }
+            let output = (self.buffer_create)(0, matrix_bytes);
+            if output.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(weight); (self.buffer_destroy)(input); return Err(anyhow!("RMSNorm output allocation failed: {error}")); }
+            let result = (|| -> Result<()> {
+                for (label, buffer, source, bytes) in [("input", input, input_host.as_ptr().cast::<c_void>(), matrix_bytes), ("weight", weight, weight_host.as_ptr().cast::<c_void>(), weight_bytes)] {
+                    let status = (self.buffer_upload)(buffer, source, bytes);
+                    if status != 0 { return Err(anyhow!("RMSNorm {label} upload failed ({status}): {}", read_error(self.last_error))); }
+                }
+                let status = (self.rmsnorm_bf16)(input, weight, output, 1, 4, 1e-6);
+                if status != 0 { return Err(anyhow!("BF16 RMSNorm kernel failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(output, output_host.as_mut_ptr().cast(), matrix_bytes);
+                if status != 0 { return Err(anyhow!("RMSNorm output download failed ({status}): {}", read_error(self.last_error))); }
+                Ok(())
+            })();
+            (self.buffer_destroy)(output); (self.buffer_destroy)(weight); (self.buffer_destroy)(input);
+            result?;
+        }
+        let actual = output_host.map(from_bf16);
+        let rms = (7.5f32 + 1e-6).sqrt();
+        let expected = [1.0 / rms, 2.0 / rms, 3.0 / rms, 4.0 / rms];
+        let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
+        if max_error > 0.01 { return Err(anyhow!("BF16 RMSNorm mismatch: expected {expected:?}, received {actual:?}")); }
+        Ok(format!("PASS — native BF16 RMSNorm on GPU; output {actual:?}; max error {max_error:.6}"))
     }
 
     pub fn self_test(&self) -> Result<String> {
