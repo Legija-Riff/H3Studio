@@ -324,12 +324,12 @@ impl eframe::App for H3Studio {
                 ui.add_space(6.0);
                 ui.collapsing("Checkpoint report", |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report)
-                        .desired_rows(8).desired_width(f32::INFINITY).interactive(true));
+                        .desired_rows(8).desired_width(ui.available_width()).interactive(true));
                     if ui.button("Copy checkpoint report").clicked() { ctx.copy_text(self.checkpoint_report.clone()); }
                 });
                 ui.collapsing("Model configuration", |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.model_config_report)
-                        .desired_rows(5).desired_width(f32::INFINITY).interactive(true));
+                        .desired_rows(5).desired_width(ui.available_width()).interactive(true));
                     if ui.button("Copy model configuration").clicked() { ctx.copy_text(self.model_config_report.clone()); }
                 });
 
@@ -358,7 +358,7 @@ impl eframe::App for H3Studio {
                 ui.label(&self.gpu_memory_report);
                 ui.collapsing("CUDA details and errors", |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.cuda_report)
-                        .desired_rows(6).desired_width(f32::INFINITY).interactive(true));
+                        .desired_rows(6).desired_width(ui.available_width()).interactive(true));
                     if ui.button("Copy CUDA report").clicked() { ctx.copy_text(self.cuda_report.clone()); }
                 });
 
@@ -404,7 +404,7 @@ impl eframe::App for H3Studio {
                             if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new(format!("Run {label}"))).clicked() {
                                 *report = test(self.native_cuda.as_ref().unwrap()).unwrap_or_else(|error| format!("FAIL — {error:#}"));
                             }
-                            ui.add(egui::TextEdit::singleline(report).desired_width(f32::INFINITY).interactive(true));
+                            ui.add(egui::TextEdit::singleline(report).desired_width(ui.available_width()).interactive(true));
                         });
                     }
                     if ui.button("Copy kernel test results").clicked() {
