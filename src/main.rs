@@ -23,6 +23,9 @@ struct H3Studio {
     rmsnorm_test_report: String,
     swiglu_test_report: String,
     rope_test_report: String,
+    tensor_name: String,
+    uploaded_tensor: Option<native_cuda::DeviceTensor>,
+    upload_report: String,
 }
 
 impl Default for H3Studio {
@@ -48,6 +51,9 @@ impl Default for H3Studio {
             rmsnorm_test_report: "BF16 RMSNorm test has not been run.".to_owned(),
             swiglu_test_report: "BF16 SwiGLU test has not been run.".to_owned(),
             rope_test_report: "H3 three-axis RoPE test has not been run.".to_owned(),
+            tensor_name: String::new(),
+            uploaded_tensor: None,
+            upload_report: "No checkpoint tensor uploaded.".to_owned(),
         }
     }
 }
@@ -86,6 +92,8 @@ impl eframe::App for H3Studio {
                         Ok(mapped) => {
                             self.checkpoint_report = format!("VALIDATED + MEMORY-MAPPED\n{} tensors\n{}\nPayload pages are loaded by Windows on demand; no full-file RAM copy.", mapped.tensor_count(), mapped.summary());
                             self.mapped_checkpoint = Some(mapped);
+                            self.uploaded_tensor = None;
+                            self.upload_report = "No checkpoint tensor uploaded.".to_owned();
                             self.checkpoint = Some(path);
                         }
                         Err(error) => {
@@ -103,6 +111,28 @@ impl eframe::App for H3Studio {
                 ui.label(format!("Mapped tensors available on demand: {}", mapped.tensor_count()));
             }
             ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report).desired_rows(5).interactive(false));
+            if let Some(mapped) = &self.mapped_checkpoint {
+                ui.separator();
+                ui.heading("Checkpoint tensor transfer");
+                ui.label(format!("Example tensor names: {}", mapped.tensor_names().take(6).collect::<Vec<_>>().join(", ")));
+                ui.horizontal(|ui| {
+                    ui.label("Tensor name:");
+                    ui.text_edit_singleline(&mut self.tensor_name);
+                    if ui.add_enabled(self.native_cuda.is_some() && !self.tensor_name.is_empty(), egui::Button::new("Upload BF16 tensor to GPU")).clicked() {
+                        match self.native_cuda.as_ref().expect("button requires CUDA runtime").upload_bf16_tensor(mapped, &self.tensor_name, 0) {
+                            Ok(tensor) => {
+                                self.upload_report = format!("RESIDENT ON GPU 0 — BF16 {:?}, {:.2} MiB", tensor.shape, tensor.bytes as f64 / 1_048_576.0);
+                                self.uploaded_tensor = Some(tensor);
+                            }
+                            Err(error) => {
+                                self.upload_report = format!("UPLOAD FAILED — {error:#}");
+                                self.uploaded_tensor = None;
+                            }
+                        }
+                    }
+                });
+                ui.label(&self.upload_report);
+            }
             ui.separator();
 
             ui.heading("Native CUDA device");
