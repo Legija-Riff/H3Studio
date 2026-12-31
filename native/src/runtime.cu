@@ -126,6 +126,24 @@ __global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* ou
     output[index] = __float2bfloat16_rn(value * __bfloat162float(silu));
 }
 
+__global__ void adaln_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloat16* scale,
+    const __nv_bfloat16* shift, __nv_bfloat16* output, size_t elements, int columns) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= elements) return;
+    const int column = static_cast<int>(index % columns);
+    const __nv_bfloat16 one_plus_scale = __float2bfloat16_rn(1.0f + __bfloat162float(scale[index]));
+    const __nv_bfloat16 scaled = __float2bfloat16_rn(__bfloat162float(input[index]) * __bfloat162float(one_plus_scale));
+    output[index] = __float2bfloat16_rn(__bfloat162float(scaled) + __bfloat162float(shift[index]));
+}
+
+__global__ void gated_residual_bf16_kernel(const __nv_bfloat16* residual, const __nv_bfloat16* update,
+    const __nv_bfloat16* gate, __nv_bfloat16* output, size_t elements) {
+    const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= elements) return;
+    const __nv_bfloat16 gated = __float2bfloat16_rn(__bfloat162float(update[index]) * __bfloat162float(gate[index]));
+    output[index] = __float2bfloat16_rn(__bfloat162float(residual[index]) + __bfloat162float(gated));
+}
+
 int fail_cuda(cudaError_t status, const char* operation) {
     if (status == cudaSuccess) return 0;
     last_error = std::string(operation) + ": " + cudaGetErrorString(status);
