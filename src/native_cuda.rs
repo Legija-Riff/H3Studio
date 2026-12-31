@@ -454,6 +454,25 @@ impl NativeCuda {
         self.upload_f32_payload(bytes, shape, ordinal, label)
     }
 
+    /// Converts finite FP32 values to BF16 on the CPU, then uploads the typed tensor.
+    /// Used at the CPU scheduler boundary when a denoised latent must return to CUDA.
+    pub fn upload_f32_as_bf16_values(
+        &self,
+        values: &[f32],
+        shape: Vec<u64>,
+        ordinal: i32,
+        label: &str,
+    ) -> Result<DeviceTensor> {
+        if values.iter().any(|value| !value.is_finite()) {
+            return Err(anyhow!("tensor {label} contains non-finite FP32 values"));
+        }
+        let converted = values.iter().map(|value| crate::dtype::f32_to_bf16(*value)).collect::<Vec<_>>();
+        if converted.iter().any(|value| !crate::dtype::bf16_to_f32(*value).is_finite()) {
+            return Err(anyhow!("tensor {label} overflows the finite BF16 range"));
+        }
+        self.upload_bf16_values(&converted, shape, ordinal, label)
+    }
+
     /// Uploads an in-memory int32 tensor, used for H3 (t,h,w) position IDs.
     pub fn upload_i32_values(&self, values: &[i32], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
         let expected_elements = shape.iter().try_fold(1usize, |count, &dimension| {
@@ -588,6 +607,14 @@ impl NativeCuda {
         let status = unsafe { (self.buffer_download)(tensor.handle, values.as_mut_ptr().cast(), tensor.bytes) };
         if status != 0 { return Err(anyhow!("downloading BF16 tensor from GPU {} failed ({status}): {}", tensor.ordinal, unsafe { read_error(self.last_error) })); }
         Ok(values)
+    }
+
+    /// Downloads BF16 storage and expands it to FP32 for the reference CPU scheduler.
+    pub fn download_bf16_as_f32(&self, tensor: &DeviceTensor) -> Result<Vec<f32>> {
+        Ok(self.download_bf16_tensor(tensor)?
+            .into_iter()
+            .map(crate::dtype::bf16_to_f32)
+            .collect())
     }
 
     pub fn upload_bf16_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32) -> Result<DeviceTensor> {
