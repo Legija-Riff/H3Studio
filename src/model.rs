@@ -554,9 +554,18 @@ mod tests {
             "sampling_rate":32000,
             "latents_mean":vec![0.0;32], "latents_std":vec![1.0;32]
         }).to_string();
-        let config = H3AudioVaeConfig::from_json(&source).unwrap();
+        let mut config = H3AudioVaeConfig::from_json(&source).unwrap();
         assert_eq!(config.latents_mean.len(), 32);
         assert_eq!(config.latents_std, vec![1.0;32]);
+        config.latents_mean[0] = 0.5;
+        config.latents_std[0] = 2.0;
+        let mut latent = vec![0.0f32; 64];
+        latent[0] = 2.0;
+        latent[1] = 4.0;
+        latent[2] = 6.0;
+        let normalized = config.normalize_latents(&latent, 1).unwrap();
+        assert_eq!(&normalized[..3], &[0.75, 1.75, 6.0]);
+        assert_eq!(config.denormalize_latents(&normalized, 1).unwrap(), latent);
     }
 
     #[test]
