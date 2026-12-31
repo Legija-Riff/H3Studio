@@ -415,6 +415,79 @@ impl NativeCuda {
         })
     }
 
+    pub fn download_f32_tensor(&self, tensor: &DeviceTensor) -> Result<Vec<f32>> {
+        if tensor.bytes % 4 != 0 { return Err(anyhow!("FP32 tensor byte size is not aligned")); }
+        let mut values = vec![0.0f32; tensor.bytes / 4];
+        let status = unsafe { (self.buffer_download)(tensor.handle, values.as_mut_ptr().cast(), tensor.bytes) };
+        if status != 0 { return Err(anyhow!("downloading FP32 tensor from GPU {} failed ({status}): {}", tensor.ordinal, unsafe { read_error(self.last_error) })); }
+        Ok(values)
+    }
+
+    /// GPU parity test for the pruned rank-N H3 AdaLN table projection and modality gather.
+    pub fn pruned_adaln_table_test(&self) -> Result<String> {
+        if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
+        const TOKENS: usize = 3;
+        const HIDDEN: usize = 2;
+        const RANK: usize = 2;
+        const GRID: usize = 2;
+        let table_values = [1.0f32, 2.0, 3.0, 4.0];
+        let timestep_values = [0.0f32, 0.5, 1.0];
+        let modality_values = [0i32, 1, 2];
+        let mut weight_values = vec![0.0f32; 3 * 6 * HIDDEN * RANK];
+        for row in 0..3 * 6 * HIDDEN {
+            weight_values[row * RANK] = 1.0;
+            weight_values[row * RANK + 1] = 2.0;
+        }
+        let bias_values = (0..3 * 6 * HIDDEN).map(|row| row as f32 * 0.01).collect::<Vec<_>>();
+        let table = self.upload_f32_values(&table_values, vec![GRID as u64, RANK as u64], 0, "test AdaLN table")?;
+        let timesteps = self.upload_f32_values(&timestep_values, vec![TOKENS as u64], 0, "test AdaLN timesteps")?;
+        let tags = self.upload_i32_values(&modality_values, vec![TOKENS as u64], 0, "test AdaLN tags")?;
+        let weight = self.upload_f32_values(&weight_values, vec![(3 * 6 * HIDDEN) as u64, RANK as u64], 0, "test AdaLN weight")?;
+        let bias = self.upload_f32_values(&bias_values, vec![(3 * 6 * HIDDEN) as u64], 0, "test AdaLN bias")?;
+        let shape = vec![TOKENS as u64, HIDDEN as u64];
+        let shift_msa = self.allocate_device_tensor(shape.clone(), 4, 0, "test shift_msa")?;
+        let scale_msa = self.allocate_device_tensor(shape.clone(), 4, 0, "test scale_msa")?;
+        let gate_msa = self.allocate_device_tensor(shape.clone(), 2, 0, "test gate_msa")?;
+        let shift_mlp = self.allocate_device_tensor(shape.clone(), 4, 0, "test shift_mlp")?;
+        let scale_mlp = self.allocate_device_tensor(shape.clone(), 4, 0, "test scale_mlp")?;
+        let gate_mlp = self.allocate_device_tensor(shape, 2, 0, "test gate_mlp")?;
+        let status = unsafe {
+            (self.adaln_table_f32)(
+                table.handle, timesteps.handle, tags.handle, weight.handle, bias.handle,
+                shift_msa.handle, scale_msa.handle, gate_msa.handle,
+                shift_mlp.handle, scale_mlp.handle, gate_mlp.handle,
+                TOKENS as i32, HIDDEN as i32, RANK as i32, GRID as i32,
+            )
+        };
+        if status != 0 { return Err(anyhow!("pruned AdaLN CUDA test failed ({status}): {}", unsafe { read_error(self.last_error) })); }
+        let actual = [
+            self.download_f32_tensor(&shift_msa)?,
+            self.download_f32_tensor(&scale_msa)?,
+            self.download_bf16_tensor(&gate_msa)?.into_iter().map(|v| f32::from_bits((v as u32) << 16)).collect(),
+            self.download_f32_tensor(&shift_mlp)?,
+            self.download_f32_tensor(&scale_mlp)?,
+            self.download_bf16_tensor(&gate_mlp)?.into_iter().map(|v| f32::from_bits((v as u32) << 16)).collect(),
+        ];
+        let mut max_error = 0.0f32;
+        for token in 0..TOKENS {
+            let position = timestep_values[token] * (GRID - 1) as f32;
+            let lower = (position.floor() as usize).min(GRID - 2);
+            let fraction = position - lower as f32;
+            let coordinate0 = table_values[lower * RANK] + (table_values[(lower + 1) * RANK] - table_values[lower * RANK]) * fraction;
+            let coordinate1 = table_values[lower * RANK + 1] + (table_values[(lower + 1) * RANK + 1] - table_values[lower * RANK + 1]) * fraction;
+            for parameter in 0..6 {
+                for column in 0..HIDDEN {
+                    let row = (modality_values[token] as usize * 6 + parameter) * HIDDEN + column;
+                    let expected = coordinate0 + 2.0 * coordinate1 + bias_values[row];
+                    let index = token * HIDDEN + column;
+                    max_error = max_error.max((actual[parameter][index] - expected).abs());
+                }
+            }
+        }
+        if max_error > 0.02 { return Err(anyhow!("pruned AdaLN table projection mismatch: max error {max_error:.6}")); }
+        Ok(format!("PASS — pruned H3 AdaLN table interpolation, FP32 projection and modality gather; max error {max_error:.6}"))
+    }
+
     pub fn download_bf16_tensor(&self, tensor: &DeviceTensor) -> Result<Vec<u16>> {
         if tensor.bytes % 2 != 0 { return Err(anyhow!("BF16 tensor byte size is not aligned")); }
         let mut values = vec![0u16; tensor.bytes / 2];
