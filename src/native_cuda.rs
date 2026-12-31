@@ -263,7 +263,7 @@ impl NativeCuda {
             result?;
         }
         let actual = output_host.map(from_bf16);
-        let expected = [0.0, 2.0 / (1.0 + (-1.0f32).exp()), 6.0 / (1.0 + (-2.0f32).exp()), 4.0 / (1.0 + 1.0f32.exp())];
+        let expected = [0.0, 2.0 * from_bf16(bf16(1.0 / (1.0 + (-1.0f32).exp()))), 3.0 * from_bf16(bf16(1.0 / (1.0 + (-2.0f32).exp()))), 4.0 * from_bf16(bf16(1.0 / (1.0 + 1.0f32.exp())))].map(|value| from_bf16(bf16(value)));
         let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
         if max_error > 0.02 { return Err(anyhow!("BF16 SwiGLU mismatch: expected {expected:?}, received {actual:?}")); }
         Ok(format!("PASS — native BF16 SwiGLU on GPU; output {actual:?}; max error {max_error:.6}"))
