@@ -13,6 +13,7 @@ struct H3Studio {
     variant: ModelVariant,
     checkpoint: Option<PathBuf>,
     checkpoint_report: String,
+    mapped_checkpoint: Option<safetensors::MappedSafetensors>,
     native_cuda: Option<native_cuda::NativeCuda>,
     cuda_report: String,
     cuda_test_report: String,
@@ -33,6 +34,7 @@ impl Default for H3Studio {
             variant: ModelVariant::Pruned20B,
             checkpoint: None,
             checkpoint_report: "No checkpoint inspected.".to_owned(),
+            mapped_checkpoint: None,
             native_cuda,
             cuda_report,
             cuda_test_report: "cuBLAS self-test has not been run.".to_owned(),
@@ -71,11 +73,22 @@ impl eframe::App for H3Studio {
 
             if ui.button("Select Safetensors checkpoint").clicked() {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
-                    self.checkpoint_report = match safetensors::inspect(&path) {
-                        Ok(report) => format!("VALID HEADER\n{} tensors\n{}\n", report.tensor_count, report.summary),
-                        Err(error) => format!("INVALID CHECKPOINT\n{error:#}"),
-                    };
-                    self.checkpoint = Some(path);
+                    match safetensors::MappedSafetensors::open(&path) {
+                        Ok(mapped) => {
+                            let report = safetensors::inspect(&path);
+                            self.checkpoint_report = match report {
+                                Ok(report) => format!("VALIDATED + MEMORY-MAPPED\n{} tensors\n{}\nPayload pages are loaded by Windows on demand; no full-file RAM copy.", report.tensor_count, report.summary),
+                                Err(error) => format!("INTERNAL METADATA ERROR\n{error:#}"),
+                            };
+                            self.mapped_checkpoint = Some(mapped);
+                            self.checkpoint = Some(path);
+                        }
+                        Err(error) => {
+                            self.checkpoint_report = format!("INVALID CHECKPOINT\n{error:#}");
+                            self.mapped_checkpoint = None;
+                            self.checkpoint = None;
+                        }
+                    }
                 }
             }
             if let Some(path) = &self.checkpoint {
