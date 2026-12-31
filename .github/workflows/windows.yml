@@ -5,17 +5,9 @@ concurrency:
 permissions:
   actions: write
   contents: read
+# Builds are intentionally manual while GitHub artifact storage is unavailable.
+# Source commits must not launch expensive Windows/CUDA jobs automatically.
 on:
-  push:
-    branches: ["**"]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "build.rs"
-      - "src/**"
-      - "native/**"
-      - "assets/**"
-      - ".github/workflows/windows.yml"
   workflow_dispatch:
 jobs:
   windows-x64:
