@@ -26,6 +26,7 @@ type BufferDownload = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i
 type BufferDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
+type LinearBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
@@ -59,6 +60,7 @@ pub struct NativeCuda {
     buffer_destroy: BufferDestroy,
     sgemm_f32: SgemmF32,
     gemm_bf16: GemmBf16,
+    linear_bf16: LinearBf16,
     rmsnorm_bf16: RmsNormBf16,
     swiglu_bf16: SwiGluBf16,
     rope_3axis_bf16: Rope3AxisBf16,
@@ -84,7 +86,7 @@ impl NativeCuda {
             let library = Arc::new(Library::new(&path).with_context(|| format!("loading {}", path.display()))?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0006 {
+            if version != 0x0001_0007 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -98,6 +100,7 @@ impl NativeCuda {
             let buffer_destroy: BufferDestroy = *library.get(b"h3_cuda_buffer_destroy\0")?;
             let sgemm_f32: SgemmF32 = *library.get(b"h3_cuda_sgemm_f32\0")?;
             let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
+            let linear_bf16: LinearBf16 = *library.get(b"h3_cuda_linear_bf16\0")?;
             let rmsnorm_bf16: RmsNormBf16 = *library.get(b"h3_cuda_rmsnorm_bf16\0")?;
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
@@ -108,7 +111,7 @@ impl NativeCuda {
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.6\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.7\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -136,6 +139,7 @@ impl NativeCuda {
                 buffer_destroy,
                 sgemm_f32,
                 gemm_bf16,
+                linear_bf16,
                 rmsnorm_bf16,
                 swiglu_bf16,
                 rope_3axis_bf16,
@@ -261,6 +265,47 @@ impl NativeCuda {
         let max_error = actual_f32.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
         if max_error > 0.25 { return Err(anyhow!("row-major BF16 GEMM mismatch: expected {expected:?}, received {actual_f32:?}")); }
         Ok(format!("PASS — row-major 2×2 × 2×3 BF16 Tensor Core GEMM; result {actual_f32:?}; max error {max_error:.6}"))
+    }
+
+    pub fn linear_bf16_test(&self) -> Result<String> {
+        if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
+        fn bf16(value: f32) -> u16 { let bits = value.to_bits(); ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16 }
+        fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
+        let input_host = [bf16(1.0), bf16(2.0), bf16(3.0), bf16(4.0)];
+        let weight_host = [bf16(5.0), bf16(6.0), bf16(7.0), bf16(8.0), bf16(9.0), bf16(10.0)];
+        let expected = [17.0f32, 23.0, 29.0, 39.0, 53.0, 67.0];
+        let mut output_host = [0u16; 6];
+        let input_bytes = std::mem::size_of_val(&input_host);
+        let weight_bytes = std::mem::size_of_val(&weight_host);
+        let output_bytes = std::mem::size_of_val(&output_host);
+        unsafe {
+            let input = (self.buffer_create)(0, input_bytes);
+            if input.is_null() { return Err(anyhow!("Linear input allocation failed: {}", read_error(self.last_error))); }
+            let weight = (self.buffer_create)(0, weight_bytes);
+            if weight.is_null() { let e=read_error(self.last_error); (self.buffer_destroy)(input); return Err(anyhow!("Linear weight allocation failed: {e}")); }
+            let output = (self.buffer_create)(0, output_bytes);
+            if output.is_null() { let e=read_error(self.last_error); (self.buffer_destroy)(weight); (self.buffer_destroy)(input); return Err(anyhow!("Linear output allocation failed: {e}")); }
+            let result = (|| -> Result<()> {
+                for (label, buffer, source, bytes) in [
+                    ("input", input, input_host.as_ptr().cast::<c_void>(), input_bytes),
+                    ("weight", weight, weight_host.as_ptr().cast::<c_void>(), weight_bytes),
+                ] {
+                    let status = (self.buffer_upload)(buffer, source, bytes);
+                    if status != 0 { return Err(anyhow!("Linear {label} upload failed ({status}): {}", read_error(self.last_error))); }
+                }
+                let status = (self.linear_bf16)(input, weight, output, 2, 2, 3);
+                if status != 0 { return Err(anyhow!("BF16 PyTorch Linear failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(output, output_host.as_mut_ptr().cast(), output_bytes);
+                if status != 0 { return Err(anyhow!("Linear output download failed ({status}): {}", read_error(self.last_error))); }
+                Ok(())
+            })();
+            (self.buffer_destroy)(output); (self.buffer_destroy)(weight); (self.buffer_destroy)(input);
+            result?;
+        }
+        let actual = output_host.map(from_bf16);
+        let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
+        if max_error > 0.25 { return Err(anyhow!("BF16 Linear mismatch: expected {expected:?}, received {actual:?}")); }
+        Ok(format!("PASS — PyTorch-layout BF16 Linear [2,2] × weight [3,2] → [2,3]; max error {max_error:.6}"))
     }
 
     pub fn rmsnorm_test(&self) -> Result<String> {
