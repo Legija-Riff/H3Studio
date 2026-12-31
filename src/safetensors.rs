@@ -27,12 +27,15 @@ pub struct MappedSafetensors {
     summary: String,
 }
 
-fn dtype_bytes(dtype: &str) -> Option<u64> {
+fn tensor_payload_bytes(dtype: &str, elements: u64) -> Option<u64> {
     match dtype {
-        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" | "F8_E4M3FN" | "F8_E8M0" => Some(1),
-        "F16" | "BF16" | "I16" | "U16" => Some(2),
-        "F32" | "I32" | "U32" => Some(4),
-        "F64" | "I64" | "U64" => Some(8),
+        // Safetensors F4 stores two 4-bit values per byte.
+        "F4" => elements.checked_add(1).map(|count| count / 2),
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" | "F8_E4M3FN"
+        | "F8_E4M3FNUZ" | "F8_E4M3B11FNUZ" | "F8_E5M2FNUZ" | "F8_E8M0" => Some(elements),
+        "F16" | "BF16" | "I16" | "U16" => elements.checked_mul(2),
+        "F32" | "I32" | "U32" => elements.checked_mul(4),
+        "F64" | "I64" | "U64" => elements.checked_mul(8),
         _ => None,
     }
 }
@@ -78,8 +81,9 @@ fn inspect_file(file: &mut File) -> Result<Inspection> {
 
         let dtype = item.get("dtype").and_then(Value::as_str)
             .with_context(|| format!("{name}: missing or invalid dtype"))?;
-        let element_bytes = dtype_bytes(dtype)
-            .with_context(|| format!("{name}: unsupported safetensors dtype {dtype}"))?;
+        if tensor_payload_bytes(dtype, 0).is_none() {
+            bail!("{name}: unsupported safetensors dtype {dtype}");
+        }
         let shape_json = item.get("shape").and_then(Value::as_array)
             .with_context(|| format!("{name}: missing or invalid shape"))?;
         let mut shape = Vec::with_capacity(shape_json.len());
@@ -89,7 +93,7 @@ fn inspect_file(file: &mut File) -> Result<Inspection> {
             elements = elements.checked_mul(dimension).with_context(|| format!("{name}: shape element count overflow"))?;
             shape.push(dimension);
         }
-        let expected_bytes = elements.checked_mul(element_bytes)
+        let expected_bytes = tensor_payload_bytes(dtype, elements)
             .with_context(|| format!("{name}: tensor byte size overflow"))?;
 
         let offsets = item.get("data_offsets").and_then(Value::as_array)
