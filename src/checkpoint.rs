@@ -228,7 +228,9 @@ pub fn discover_wangp_components(root: &std::path::Path) -> WanGpComponents {
             if path.is_dir() {
                 dirs.push(path.clone());
                 collect(&path, depth + 1, files, dirs);
-            } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("sft")) {
+            } else if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("safetensors") || ext.eq_ignore_ascii_case("sft") || ext.eq_ignore_ascii_case("gguf")) {
+                // Include GGUF in discovery so the UI can identify it and report
+                // the current reader limitation instead of silently missing it.
                 files.push(path);
             }
         }
