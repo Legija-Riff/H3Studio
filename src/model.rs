@@ -256,9 +256,9 @@ impl H3VisualVaeConfig {
         let temporal_factor = self.temporal_downsample_factors.iter().try_fold(1usize, |total, value| total.checked_mul(*value))
             .ok_or_else(|| anyhow!("H3 visual VAE temporal downsample product overflow"))?;
         if self.in_channels != 3 || self.out_channels != 3 || self.latent_channels != 24 ||
-            self.block_out_channels.as_slice() != &[128, 256, 256, 512, 512, 1024] ||
-            self.spatial_downsample_factors.as_slice() != &[2, 2, 2, 2, 1, 1] ||
-            self.temporal_downsample_factors.as_slice() != &[1, 2, 2, 1, 1, 1] ||
+            self.block_out_channels != vec![128, 256, 256, 512, 512, 1024] ||
+            self.spatial_downsample_factors != vec![2, 2, 2, 2, 1, 1] ||
+            self.temporal_downsample_factors != vec![1, 2, 2, 1, 1, 1] ||
             spatial_factor != 16 || temporal_factor != 4 ||
             self.layers_per_block != 2 || self.norm_num_groups != 32 ||
             self.spatial_padding_mode != "reflect" ||
@@ -337,12 +337,12 @@ impl H3AudioVaeConfig {
     }
 
     pub fn validate_supported(&self) -> Result<()> {
-        if self.encoder_dim != 64 || self.encoder_rates.as_slice() != &[2, 4, 4, 5, 5] ||
+        if self.encoder_dim != 64 || self.encoder_rates != vec![2, 4, 4, 5, 5] ||
             self.latent_dim != 2048 || self.latent_channels != 32 || self.decoder_dim != 1024 ||
-            self.decoder_rates.as_slice() != &[5, 5, 2, 2, 2, 2, 2] ||
-            self.decoder_kernel_sizes.as_slice() != &[9, 9, 4, 4, 4, 4, 4] ||
+            self.decoder_rates != vec![5, 5, 2, 2, 2, 2, 2] ||
+            self.decoder_kernel_sizes != vec![9, 9, 4, 4, 4, 4, 4] ||
             self.num_attention_heads != 8 ||
-            self.resblock_kernel_sizes.as_slice() != &[3, 7, 11] ||
+            self.resblock_kernel_sizes != vec![3, 7, 11] ||
             self.resblock_dilation_sizes != vec![vec![1, 3, 5]; 3] ||
             self.sampling_rate != 32000 ||
             self.latents_mean.len() != 32 || self.latents_std.len() != 32 ||
