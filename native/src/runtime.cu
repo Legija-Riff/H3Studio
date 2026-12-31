@@ -274,7 +274,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010002u;
+    return 0x00010003u;
 }
 
 }
