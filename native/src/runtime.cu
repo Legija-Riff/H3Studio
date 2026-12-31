@@ -228,10 +228,6 @@ int h3_cuda_gemm_bf16(void* opaque_a, void* opaque_b, void* opaque_c, int m, int
     return result;
 }
 
-uint32_t h3_cuda_abi_version(void) {
-    return 0x00010001u;
-}
-
 const char* h3_cuda_last_error(void) {
     return last_error.c_str();
 }
