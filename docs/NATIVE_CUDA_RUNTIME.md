@@ -36,10 +36,11 @@ The current source defines a versioned C ABI 1.0.9 and implements:
 - A native FP32 pruned AdaLN path: interpolate the checkpoint-wide `adaln_t_table` at each token timestep, gather video/text/audio modality rows, apply each block's FP32 low-rank projection and emit FP32 shifts/scales plus BF16 gates.
 - Original fused QKV layouts are selected explicitly (per-head interleaved or stacked); original `[gate; value]` FFN weights are reordered to the native `[value; gate]` SwiGLU layout. Tensor-key prefix discovery is unique-match only, so ambiguous checkpoint names fail closed.
 - A small zero-gate identity smoke test for the complete block path.
+- A layerwise 1..50 block stack runner that loads one block's weights at a time, runs the pruned AdaLN + transformer block, releases that layer's weights, and ping-pongs the hidden-state buffers. The checkpoint-wide AdaLN table remains resident for the stack call.
 
-These are source-level implementation milestones, **not verified build or inference results**. The current Windows CI run must compile the Rust FFI and CUDA DLL before any build claim can be made. The zero-gate smoke test must then be run on a real NVIDIA GPU. The attention implementation is a slow correctness baseline, not production FlashAttention.
+These are source-level implementation milestones, **not verified build or inference results**. The current Windows CI run must compile the Rust FFI and CUDA DLL before any build claim can be made. The zero-gate smoke test and a nontrivial single-layer/stack parity test must then be run on a real NVIDIA GPU. The attention implementation is a slow correctness baseline, not production FlashAttention.
 
-This still does **not** load and execute a real H3 checkpoint or perform video/audio generation. That claim is reserved for a later milestone after real model tensors have been parsed and reference outputs have been matched.
+The native source now has a checkpoint-backed 50-layer execution orchestration API, but this is not yet validated end-to-end against a real H3 checkpoint or upstream reference tensors. It also does **not** perform video/audio generation: token refinement, input/output projections, conditioning and multimodal packing, production attention, scheduler integration, both VAEs and synchronized output remain outstanding.
 
 ## RTX 3060 12 GB target
 
