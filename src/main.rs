@@ -99,6 +99,8 @@ impl eframe::App for H3Studio {
                         Err(error) => {
                             self.checkpoint_report = format!("INVALID CHECKPOINT\n{error:#}");
                             self.mapped_checkpoint = None;
+                            self.uploaded_tensor = None;
+                            self.upload_report = "No checkpoint tensor uploaded.".to_owned();
                             self.checkpoint = None;
                         }
                     }
