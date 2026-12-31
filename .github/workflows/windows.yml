@@ -2,6 +2,14 @@ name: Windows build
 on:
   push:
     branches: ["**"]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - "src/**"
+      - "native/**"
+      - "assets/**"
+      - ".github/workflows/windows.yml"
   workflow_dispatch:
 jobs:
   windows-x64:
