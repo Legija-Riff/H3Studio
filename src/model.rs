@@ -366,22 +366,32 @@ pub struct H3ModelConfigBundle {
 
 impl H3ModelConfigBundle {
     pub fn load(model_root: &Path, architecture: Architecture) -> Result<Self> {
-        let transformer = H3TransformerConfig::load_for_architecture(model_root, architecture)?;
-        let visual_vae = H3VisualVaeConfig::load(model_root)?;
-        let audio_vae = H3AudioVaeConfig::load(model_root)?;
-        if transformer.in_channels != visual_vae.latent_channels {
+        let bundle = Self {
+            transformer: H3TransformerConfig::load_for_architecture(model_root, architecture)?,
+            visual_vae: H3VisualVaeConfig::load(model_root)?,
+            audio_vae: H3AudioVaeConfig::load(model_root)?,
+        };
+        bundle.validate()?;
+        Ok(bundle)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.transformer.validate_supported()?;
+        self.visual_vae.validate_supported()?;
+        self.audio_vae.validate_supported()?;
+        if self.transformer.in_channels != self.visual_vae.latent_channels {
             return Err(anyhow!(
                 "H3 transformer video input has {} channels but visual VAE emits {}",
-                transformer.in_channels, visual_vae.latent_channels,
+                self.transformer.in_channels, self.visual_vae.latent_channels,
             ));
         }
-        if transformer.audio_in_channels != audio_vae.latent_channels {
+        if self.transformer.audio_in_channels != self.audio_vae.latent_channels {
             return Err(anyhow!(
                 "H3 transformer audio input has {} channels but audio VAE emits {}",
-                transformer.audio_in_channels, audio_vae.latent_channels,
+                self.transformer.audio_in_channels, self.audio_vae.latent_channels,
             ));
         }
-        Ok(Self { transformer, visual_vae, audio_vae })
+        Ok(())
     }
 }
 
