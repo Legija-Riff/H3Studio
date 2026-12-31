@@ -363,6 +363,7 @@ mod shard_set_tests {
         assert_eq!(mapped.tensor_info("layer1.weight").unwrap().dtype, "BF16");
         assert_eq!(mapped.tensor_bytes("layer0.weight").unwrap(), &[1,2]);
         assert_eq!(mapped.tensor_bytes("layer1.weight").unwrap(), &[3,4]);
+        assert_eq!(mapped.find_unique_tensor_suffix("layer0.weight").unwrap(), "layer0.weight");
         drop(mapped);
         std::fs::remove_dir_all(directory).unwrap();
     }
