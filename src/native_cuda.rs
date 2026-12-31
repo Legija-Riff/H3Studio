@@ -325,7 +325,7 @@ impl NativeCuda {
             let library = Arc::new(Library::new(&path).map_err(|error| {
                 #[cfg(windows)]
                 {
-                    let code = GetLastError();
+                    let code = unsafe { GetLastError() };
                     anyhow!("loading {} failed: {error}; Win32 error {code}. Check that cudart, cuBLAS and the MSVC runtime DLLs are present beside the executable.", path.display())
                 }
                 #[cfg(not(windows))]
