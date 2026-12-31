@@ -44,6 +44,8 @@ H3_CUDA_API int h3_cuda_gemm_bf16(void* a, void* b, void* c, int m, int n, int k
 H3_CUDA_API int h3_cuda_rmsnorm_bf16(void* input, void* weight, void* output, int rows, int columns, float epsilon);
 /* BF16 SwiGLU: input rows are packed as [value columns | gate columns]. */
 H3_CUDA_API int h3_cuda_swiglu_bf16(void* input, void* output, int rows, int columns);
+/* H3 three-axis RoPE for contiguous [tokens, heads, 128] BF16 tensors and int32 [tokens, 3] (t,h,w) positions. */
+H3_CUDA_API int h3_cuda_rope_3axis_bf16(void* input, void* positions, void* output, int tokens, int heads, float theta);
 
 /* Thread-local diagnostic for the last failed API call. */
 H3_CUDA_API const char* h3_cuda_last_error(void);
