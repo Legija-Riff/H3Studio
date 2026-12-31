@@ -427,7 +427,7 @@ int h3_cuda_attention_reference_bf16(void* opaque_query, void* opaque_key, void*
     auto* value = static_cast<DeviceBuffer*>(opaque_value);
     auto* mask = static_cast<DeviceBuffer*>(opaque_mask);
     auto* output = static_cast<DeviceBuffer*>(opaque_output);
-    if (!query || !key || !value || !output || tokens <= 0 || tokens > 4096 || heads <= 0 ||
+    if (!query || !key || !value || !output || tokens <= 0 || tokens > 4096 || heads <= 0 || heads > 256 ||
         !std::isfinite(scale) || scale <= 0.0f) {
         last_error = "invalid BF16 reference attention arguments (tokens must be 1..4096)";
         return -1;
