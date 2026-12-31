@@ -202,12 +202,42 @@ int h3_cuda_sgemm_f32(void* opaque_a, void* opaque_b, void* opaque_c, int m, int
     return result;
 }
 
+int h3_cuda_gemm_bf16(void* opaque_a, void* opaque_b, void* opaque_c, int m, int n, int k) {
+    auto* a = static_cast<DeviceBuffer*>(opaque_a);
+    auto* b = static_cast<DeviceBuffer*>(opaque_b);
+    auto* c = static_cast<DeviceBuffer*>(opaque_c);
+    if (!a || !b || !c || m <= 0 || n <= 0 || k <= 0) { last_error = "invalid BF16 GEMM arguments"; return -1; }
+    const auto required_a = static_cast<size_t>(m) * static_cast<size_t>(k) * sizeof(uint16_t);
+    const auto required_b = static_cast<size_t>(k) * static_cast<size_t>(n) * sizeof(uint16_t);
+    const auto required_c = static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(uint16_t);
+    if (a->ordinal != b->ordinal || a->ordinal != c->ordinal || a->bytes < required_a || b->bytes < required_b || c->bytes < required_c) {
+        last_error = "BF16 GEMM device buffers have mismatched devices or insufficient capacity"; return -1;
+    }
+    if (const int error = fail_cuda(cudaSetDevice(a->ordinal), "cudaSetDevice")) return error;
+    cublasHandle_t handle = nullptr;
+    if (const int error = fail_cublas(cublasCreate(&handle), "cublasCreate")) return error;
+    const float alpha = 1.0f, beta = 0.0f;
+    const auto status = cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, m, n, k, &alpha,
+        a->data, CUDA_R_16BF, m, b->data, CUDA_R_16BF, k, &beta, c->data, CUDA_R_16BF, m,
+        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    int result = fail_cublas(status, "cublasGemmEx(BF16)");
+    if (result == 0) result = fail_cuda(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
+    const auto destroy_status = cublasDestroy(handle);
+    if (result == 0) result = fail_cublas(destroy_status, "cublasDestroy");
+    if (result == 0) last_error.clear();
+    return result;
+}
+
+uint32_t h3_cuda_abi_version(void) {
+    return 0x00010001u;
+}
+
 const char* h3_cuda_last_error(void) {
     return last_error.c_str();
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010000u;
+    return 0x00010001u;
 }
 
 }
