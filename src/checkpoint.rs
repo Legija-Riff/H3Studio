@@ -74,6 +74,26 @@ pub fn validate_pruned_h3_components(
     }
     let rank = table.shape[1];
     checked.push(table_name.to_owned());
+
+    // Every DiT block has its own compressed six-way AdaLN projection. The
+    // final output layer has a separate two-way projection below.
+    let block_adaln_width = 6 * hidden;
+    for layer in 0..config.num_layers {
+        let base = format!("blocks.{layer}.adaln_proj.linear");
+        checked.push(require(
+            checkpoint,
+            &format!("{base}.weight"),
+            "F32",
+            &[block_adaln_width, rank],
+        )?);
+        checked.push(require(
+            checkpoint,
+            &format!("{base}.bias"),
+            "F32",
+            &[block_adaln_width],
+        )?);
+    }
+
     let adaln_width = 2 * hidden;
     checked.push(require(checkpoint, "final_layer.adaln_proj.linear.weight", "F32", &[adaln_width, rank])?);
     checked.push(require(checkpoint, "final_layer.adaln_proj.linear.bias", "F32", &[adaln_width])?);
@@ -149,6 +169,8 @@ mod tests {
         add_tensor(&mut header, &mut payload, "final_layer.audio_out.weight".into(), "F32", vec![audio, h]);
         add_tensor(&mut header, &mut payload, "final_layer.audio_out.bias".into(), "F32", vec![audio]);
         add_tensor(&mut header, &mut payload, "adaln_t_table".into(), "F32", vec![1025, 8]);
+        add_tensor(&mut header, &mut payload, "blocks.0.adaln_proj.linear.weight".into(), "F32", vec![6 * h, 8]);
+        add_tensor(&mut header, &mut payload, "blocks.0.adaln_proj.linear.bias".into(), "F32", vec![6 * h]);
         add_tensor(&mut header, &mut payload, "final_layer.adaln_proj.linear.weight".into(), "F32", vec![2 * h, 8]);
         add_tensor(&mut header, &mut payload, "final_layer.adaln_proj.linear.bias".into(), "F32", vec![2 * h]);
 
@@ -165,7 +187,7 @@ mod tests {
         fixture(&path, false);
         let mapped = MappedSafetensorsSet::open(&path).unwrap();
         let report = validate_pruned_h3_components(&mapped, &config()).unwrap();
-        assert!(report.contains("31 tensors checked"));
+        assert!(report.contains("33 tensors checked"));
         assert!(report.contains("rank 8"));
         drop(mapped);
         std::fs::remove_file(path).unwrap();
