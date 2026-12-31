@@ -784,30 +784,37 @@ impl NativeCuda {
         })
     }
 
-    /// Builds per-token AdaLN tensors from the pruned rank-8 timestep curve and a block's FP32 projection.
-    pub fn generate_pruned_adaln(
+    /// Applies a block's pruned AdaLN projection using reusable device-side timestep
+    /// and modality tensors. The stack runner uses this to avoid re-uploading the same
+    /// conditioning arrays for every transformer layer.
+    fn generate_pruned_adaln_from_device(
         &self,
         weights: &TransformerBlockWeights,
         table: &DeviceTensor,
-        timesteps: &[f32],
-        modality_tags: &[i32],
+        timestep_tensor: &DeviceTensor,
+        modality_tensor: &DeviceTensor,
+        tokens: usize,
     ) -> Result<AdalnModulation> {
-        if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 4096 {
-            return Err(anyhow!("pruned H3 AdaLN requires matching timestep/tag arrays with 1..4096 rows"));
+        if tokens == 0 || tokens > 4096 {
+            return Err(anyhow!("pruned H3 AdaLN requires 1..4096 token rows"));
         }
-        if timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
-            return Err(anyhow!("pruned H3 AdaLN timesteps must be finite values in [0,1]"));
-        }
-        if modality_tags.iter().any(|tag| !(0..=2).contains(tag)) {
-            return Err(anyhow!("H3 modality tags must be video=0, text=1, or audio=2"));
-        }
-        if table.element_type != DeviceElementType::F32 ||
-            table.ordinal != weights.ordinal || table.shape.len() != 2 ||
-            table.shape[0] < 2 || table.shape[0] > 4097 ||
+        if table.element_type != DeviceElementType::F32 || table.ordinal != weights.ordinal ||
+            table.shape.len() != 2 || table.shape[0] < 2 || table.shape[0] > 4097 ||
             table.shape[1] != weights.adaln_rank as u64 ||
             table.bytes < table.shape[0] as usize * table.shape[1] as usize * 4 ||
             table.handle.is_null() {
             return Err(anyhow!("pruned H3 AdaLN table must be a valid FP32 [grid, {}] tensor on GPU {}", weights.adaln_rank, weights.ordinal));
+        }
+        let expected_token_shape = vec![tokens as u64];
+        for (label, tensor, expected_type) in [
+            ("timestep", timestep_tensor, DeviceElementType::F32),
+            ("modality", modality_tensor, DeviceElementType::I32),
+        ] {
+            if tensor.element_type != expected_type || tensor.ordinal != weights.ordinal ||
+                tensor.shape != expected_token_shape || tensor.bytes < tokens * 4 ||
+                tensor.handle.is_null() {
+                return Err(anyhow!("H3 {label} tensor has an invalid device, dtype, shape, or capacity"));
+            }
         }
         let adaln_output = weights.hidden_size.checked_mul(18)
             .ok_or_else(|| anyhow!("pruned AdaLN output dimension overflow"))?;
@@ -830,10 +837,7 @@ impl NativeCuda {
             weights.adaln_proj_bias.handle.is_null() {
             return Err(anyhow!("pruned H3 AdaLN projection weights have an invalid device, shape, or capacity"));
         }
-        let tokens = timesteps.len();
         let output_shape = vec![tokens as u64, weights.hidden_size as u64];
-        let timestep_tensor = self.upload_f32_values(timesteps, vec![tokens as u64], weights.ordinal, "H3 timesteps")?;
-        let modality_tensor = self.upload_i32_values(modality_tags, vec![tokens as u64], weights.ordinal, "H3 modality tags")?;
         let shift_msa = self.allocate_device_tensor(output_shape.clone(), 4, weights.ordinal, "shift_msa")?;
         let scale_msa = self.allocate_device_tensor(output_shape.clone(), 4, weights.ordinal, "scale_msa")?;
         let gate_msa = self.allocate_device_tensor(output_shape.clone(), 2, weights.ordinal, "gate_msa")?;
@@ -854,6 +858,30 @@ impl NativeCuda {
             return Err(anyhow!("pruned H3 AdaLN projection failed ({status}): {}", unsafe { read_error(self.last_error) }));
         }
         Ok(AdalnModulation { shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp })
+    }
+
+    /// Builds per-token AdaLN tensors from host timestep and modality metadata.
+    /// Use the packed stack runner to reuse their GPU uploads across all layers.
+    pub fn generate_pruned_adaln(
+        &self,
+        weights: &TransformerBlockWeights,
+        table: &DeviceTensor,
+        timesteps: &[f32],
+        modality_tags: &[i32],
+    ) -> Result<AdalnModulation> {
+        if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 4096 {
+            return Err(anyhow!("pruned H3 AdaLN requires matching timestep/tag arrays with 1..4096 rows"));
+        }
+        if timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
+            return Err(anyhow!("pruned H3 AdaLN timesteps must be finite values in [0,1]"));
+        }
+        if modality_tags.iter().any(|tag| !(0..=2).contains(tag)) {
+            return Err(anyhow!("H3 modality tags must be video=0, text=1, or audio=2"));
+        }
+        let tokens = timesteps.len();
+        let timestep_tensor = self.upload_f32_values(timesteps, vec![tokens as u64], weights.ordinal, "H3 timesteps")?;
+        let modality_tensor = self.upload_i32_values(modality_tags, vec![tokens as u64], weights.ordinal, "H3 modality tags")?;
+        self.generate_pruned_adaln_from_device(weights, table, &timestep_tensor, &modality_tensor, tokens)
     }
 
     /// Runs a pruned H3 block end-to-end, including table interpolation and AdaLN projection.
