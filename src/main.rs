@@ -548,30 +548,42 @@ impl eframe::App for H3Studio {
                             }
                         });
                 }
-                ui.horizontal(|ui| {
-                    if ui.button("Select visual VAE").clicked() {
-                        self.visual_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
-                    }
-                    ui.label(self.visual_vae_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Select audio VAE").clicked() {
-                        self.audio_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
-                    }
-                    ui.label(self.audio_vae_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Select text encoder").clicked() {
-                        self.text_encoder_path = rfd::FileDialog::new().add_filter("Weights", &["safetensors", "sft", "gguf"]).pick_file();
-                    }
-                    ui.label(self.text_encoder_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Select optional VDN module").clicked() {
-                        self.vdn_module_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
-                    }
-                    ui.label(self.vdn_module_path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                });
+                egui::Grid::new("model_component_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 8.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.strong("Visual VAE");
+                            if ui.button("Choose visual VAE…").clicked() {
+                                self.visual_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
+                            }
+                            ui.label(self.visual_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                        });
+                        ui.vertical(|ui| {
+                            ui.strong("Audio VAE");
+                            if ui.button("Choose audio VAE…").clicked() {
+                                self.audio_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
+                            }
+                            ui.label(self.audio_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                        });
+                        ui.end_row();
+                        ui.vertical(|ui| {
+                            ui.strong("Text encoder");
+                            if ui.button("Choose text encoder…").clicked() {
+                                self.text_encoder_path = rfd::FileDialog::new().add_filter("Weights", &["safetensors", "sft", "gguf"]).pick_file();
+                            }
+                            ui.label(self.text_encoder_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                        });
+                        ui.vertical(|ui| {
+                            ui.strong("VDN module");
+                            if ui.button("Choose VDN module…").clicked() {
+                                self.vdn_module_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
+                            }
+                            ui.label(self.vdn_module_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                        });
+                        ui.end_row();
+                    });
                 egui::CollapsingHeader::new("Model component paths").default_open(true).show(ui, |ui| {
                     ui.add(egui::TextEdit::multiline(&mut self.component_report).desired_rows(6).desired_width(ui.available_width()).interactive(true));
                     if ui.button("Copy component paths").clicked() { ctx.copy_text(self.component_report.clone()); }
