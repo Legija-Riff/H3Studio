@@ -408,7 +408,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010007u;
+    return 0x00010008u;
 }
 
 }
@@ -508,4 +508,149 @@ int h3_cuda_attention_reference_bf16(void* opaque_query, void* opaque_key, void*
     return 0;
 }
 
+
+
+
+int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
+    if (!args) { last_error = "transformer block argument struct is null"; return -1; }
+    const int tokens = args->tokens;
+    const int hidden = args->hidden_size;
+    const int heads = args->heads;
+    const int ffn = args->ffn_size;
+    if (tokens <= 0 || tokens > 4096 || hidden <= 0 || hidden > 8192 || heads <= 0 || heads > 56 ||
+        ffn <= 0 || ffn > 14336 || !std::isfinite(args->epsilon) || args->epsilon <= 0.0f ||
+        !std::isfinite(args->rope_theta) || args->rope_theta <= 0.0f) {
+        last_error = "invalid H3 block dimensions or numeric parameters";
+        return -1;
+    }
+
+    auto* hidden_buffer = static_cast<DeviceBuffer*>(args->hidden);
+    if (!hidden_buffer) { last_error = "H3 block hidden-state buffer is null"; return -1; }
+    const int ordinal = hidden_buffer->ordinal;
+    const size_t token_hidden_bytes = static_cast<size_t>(tokens) * hidden * sizeof(uint16_t);
+    const size_t inner = static_cast<size_t>(heads) * 128;
+    const size_t token_inner_bytes = static_cast<size_t>(tokens) * inner * sizeof(uint16_t);
+    const size_t norm_bytes = static_cast<size_t>(hidden) * sizeof(uint16_t);
+    const size_t qk_norm_bytes = 128 * sizeof(uint16_t);
+    const size_t position_bytes = static_cast<size_t>(tokens) * 3 * sizeof(int32_t);
+    const size_t ffn_packed_bytes = static_cast<size_t>(tokens) * 2 * static_cast<size_t>(ffn) * sizeof(uint16_t);
+    const size_t ffn_activation_bytes = static_cast<size_t>(tokens) * static_cast<size_t>(ffn) * sizeof(uint16_t);
+    const size_t qkv_weight_bytes = static_cast<size_t>(hidden) * inner * sizeof(uint16_t);
+    const size_t output_weight_bytes = inner * static_cast<size_t>(hidden) * sizeof(uint16_t);
+    const size_t ffn_in_weight_bytes = 2 * static_cast<size_t>(ffn) * hidden * sizeof(uint16_t);
+    const size_t ffn_out_weight_bytes = static_cast<size_t>(hidden) * ffn * sizeof(uint16_t);
+
+    const void* external_ptrs[] = {
+        args->hidden, args->norm1_weight, args->shift_msa, args->scale_msa, args->gate_msa,
+        args->q_weight, args->k_weight, args->v_weight, args->q_norm_weight, args->k_norm_weight,
+        args->positions, args->out_weight, args->norm2_weight, args->shift_mlp, args->scale_mlp,
+        args->gate_mlp, args->ffn_in_weight, args->ffn_out_weight, args->output
+    };
+    const size_t external_sizes[] = {
+        token_hidden_bytes, norm_bytes, token_hidden_bytes, token_hidden_bytes, token_hidden_bytes,
+        qkv_weight_bytes, qkv_weight_bytes, qkv_weight_bytes, qk_norm_bytes, qk_norm_bytes,
+        position_bytes, output_weight_bytes, norm_bytes, token_hidden_bytes, token_hidden_bytes,
+        token_hidden_bytes, ffn_in_weight_bytes, ffn_out_weight_bytes, token_hidden_bytes
+    };
+    for (size_t i = 0; i < sizeof(external_ptrs) / sizeof(external_ptrs[0]); ++i) {
+        auto* buffer = static_cast<DeviceBuffer*>(const_cast<void*>(external_ptrs[i]));
+        if (!buffer || buffer->ordinal != ordinal || buffer->bytes < external_sizes[i]) {
+            last_error = "H3 transformer block has a null, wrong-device, or undersized input/weight/output buffer";
+            return -1;
+        }
+    }
+
+    std::vector<void*> scratch;
+    auto allocate = [&](size_t bytes) -> void* {
+        void* buffer = h3_cuda_buffer_create(ordinal, bytes);
+        if (buffer) scratch.push_back(buffer);
+        return buffer;
+    };
+    auto cleanup = [&]() {
+        for (void* buffer : scratch) h3_cuda_buffer_destroy(buffer);
+        scratch.clear();
+    };
+    auto fail = [&](int status) {
+        const std::string diagnostic = last_error;
+        cleanup();
+        last_error = diagnostic;
+        return status;
+    };
+
+    void* norm_work = allocate(token_hidden_bytes);
+    void* q = allocate(token_inner_bytes);
+    void* k = allocate(token_inner_bytes);
+    void* v = allocate(token_inner_bytes);
+    void* q_rot = allocate(token_inner_bytes);
+    void* k_rot = allocate(token_inner_bytes);
+    void* attention_projection = allocate(token_hidden_bytes);
+    void* ffn_packed = allocate(ffn_packed_bytes);
+    void* ffn_projection = allocate(token_hidden_bytes);
+    if (!norm_work || !q || !k || !v || !q_rot || !k_rot || !attention_projection || !ffn_packed || !ffn_projection) {
+        last_error = "allocating H3 transformer block scratch buffers failed";
+        return fail(-1);
+    }
+
+    const int norm1_status = h3_cuda_rmsnorm_bf16(args->hidden, args->norm1_weight, norm_work, tokens, hidden, args->epsilon);
+    if (norm1_status) return fail(norm1_status);
+    const size_t hidden_elements = static_cast<size_t>(tokens) * hidden;
+    constexpr int threads = 256;
+    const int hidden_blocks = static_cast<int>((hidden_elements + threads - 1) / threads);
+    adaln_bf16_kernel<<<hidden_blocks, threads>>>(static_cast<const __nv_bfloat16*>(norm_work),
+        static_cast<const __nv_bfloat16*>(args->scale_msa), static_cast<const __nv_bfloat16*>(args->shift_msa),
+        static_cast<__nv_bfloat16*>(norm_work), hidden_elements, hidden);
+    if (const int error = fail_cuda(cudaGetLastError(), "H3 attention AdaLN launch")) return fail(error);
+    if (const int error = fail_cuda(cudaDeviceSynchronize(), "H3 attention AdaLN synchronize")) return fail(error);
+
+    int status = h3_cuda_linear_bf16(norm_work, args->q_weight, q, tokens, hidden, static_cast<int>(inner));
+    if (status) return fail(status);
+    status = h3_cuda_linear_bf16(norm_work, args->k_weight, k, tokens, hidden, static_cast<int>(inner));
+    if (status) return fail(status);
+    status = h3_cuda_linear_bf16(norm_work, args->v_weight, v, tokens, hidden, static_cast<int>(inner));
+    if (status) return fail(status);
+
+    status = h3_cuda_rmsnorm_bf16(q, args->q_norm_weight, q, tokens * heads, 128, args->epsilon);
+    if (status) return fail(status);
+    status = h3_cuda_rmsnorm_bf16(k, args->k_norm_weight, k, tokens * heads, 128, args->epsilon);
+    if (status) return fail(status);
+    status = h3_cuda_rope_3axis_bf16(q, args->positions, q_rot, tokens, heads, args->rope_theta);
+    if (status) return fail(status);
+    status = h3_cuda_rope_3axis_bf16(k, args->positions, k_rot, tokens, heads, args->rope_theta);
+    if (status) return fail(status);
+    status = h3_cuda_attention_reference_bf16(q_rot, k_rot, v, nullptr, q, tokens, heads, 1.0f / sqrtf(128.0f));
+    if (status) return fail(status);
+    status = h3_cuda_linear_bf16(q, args->out_weight, attention_projection, tokens, static_cast<int>(inner), hidden);
+    if (status) return fail(status);
+
+    gated_residual_bf16_kernel<<<hidden_blocks, threads>>>(
+        static_cast<const __nv_bfloat16*>(args->hidden), static_cast<const __nv_bfloat16*>(attention_projection),
+        static_cast<const __nv_bfloat16*>(args->gate_msa), static_cast<__nv_bfloat16*>(args->output), hidden_elements);
+    if (const int error = fail_cuda(cudaGetLastError(), "H3 attention residual launch")) return fail(error);
+    if (const int error = fail_cuda(cudaDeviceSynchronize(), "H3 attention residual synchronize")) return fail(error);
+
+    status = h3_cuda_rmsnorm_bf16(args->output, args->norm2_weight, norm_work, tokens, hidden, args->epsilon);
+    if (status) return fail(status);
+    adaln_bf16_kernel<<<hidden_blocks, threads>>>(static_cast<const __nv_bfloat16*>(norm_work),
+        static_cast<const __nv_bfloat16*>(args->scale_mlp), static_cast<const __nv_bfloat16*>(args->shift_mlp),
+        static_cast<__nv_bfloat16*>(norm_work), hidden_elements, hidden);
+    if (const int error = fail_cuda(cudaGetLastError(), "H3 FFN AdaLN launch")) return fail(error);
+    if (const int error = fail_cuda(cudaDeviceSynchronize(), "H3 FFN AdaLN synchronize")) return fail(error);
+
+    status = h3_cuda_linear_bf16(norm_work, args->ffn_in_weight, ffn_packed, tokens, hidden, 2 * ffn);
+    if (status) return fail(status);
+    status = h3_cuda_swiglu_bf16(ffn_packed, ffn_packed, tokens, ffn);
+    if (status) return fail(status);
+    status = h3_cuda_linear_bf16(ffn_packed, args->ffn_out_weight, ffn_projection, tokens, ffn, hidden);
+    if (status) return fail(status);
+
+    gated_residual_bf16_kernel<<<hidden_blocks, threads>>>(
+        static_cast<const __nv_bfloat16*>(args->output), static_cast<const __nv_bfloat16*>(ffn_projection),
+        static_cast<const __nv_bfloat16*>(args->gate_mlp), static_cast<__nv_bfloat16*>(args->output), hidden_elements);
+    if (const int error = fail_cuda(cudaGetLastError(), "H3 FFN residual launch")) return fail(error);
+    if (const int error = fail_cuda(cudaDeviceSynchronize(), "H3 FFN residual synchronize")) return fail(error);
+
+    cleanup();
+    last_error.clear();
+    return 0;
+}
 
