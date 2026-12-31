@@ -21,6 +21,7 @@ struct H3Studio {
     audio_vae_path: Option<PathBuf>,
     text_encoder_path: Option<PathBuf>,
     vdn_module_path: Option<PathBuf>,
+    transformer_candidates: Vec<PathBuf>,
     component_report: String,
     mapped_visual_vae: Option<safetensors::MappedSafetensorsSet>,
     mapped_audio_vae: Option<safetensors::MappedSafetensorsSet>,
@@ -80,6 +81,7 @@ impl Default for H3Studio {
             audio_vae_path: None,
             text_encoder_path: None,
             vdn_module_path: None,
+            transformer_candidates: Vec::new(),
             component_report: "No model components discovered or selected.".to_owned(),
             mapped_visual_vae: None,
             mapped_audio_vae: None,
@@ -427,8 +429,11 @@ impl eframe::App for H3Studio {
                             self.audio_vae_path = found.audio_vae.clone();
                             self.text_encoder_path = found.text_encoder.clone();
                             self.vdn_module_path = found.vdn_module.clone();
+                            self.transformer_candidates = found.transformer_candidates.clone();
                             self.component_report = found.report;
-                            if let Some(transformer) = found.transformer { self.open_checkpoint(transformer); }
+                            let preferred = self.transformer_candidates.iter().find(|path| { let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase(); match self.architecture { Architecture::Fl2va => name.contains("fl2va"), Architecture::Ref2va => name.contains("ref2va") } }).cloned();
+                            if let Some(transformer) = preferred.or(found.transformer) { self.open_checkpoint(transformer); }
+                            self.load_components();
                         }
                     }
                     if ui.button("Open transformer").clicked() {
@@ -437,6 +442,17 @@ impl eframe::App for H3Studio {
                         }
                     }
                 });
+                if !self.transformer_candidates.is_empty() {
+                    let current = self.checkpoint.clone();
+                    egui::ComboBox::from_id_salt("transformer_candidate")
+                        .selected_text(current.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_else(|| "Choose transformer checkpoint".to_owned()))
+                        .show_ui(ui, |ui| {
+                            for candidate in &self.transformer_candidates {
+                                let label = candidate.file_name().unwrap_or_default().to_string_lossy();
+                                if ui.selectable_label(current.as_ref() == Some(candidate), label.as_ref()).clicked() { self.open_checkpoint(candidate.clone()); }
+                            }
+                        });
+                }
                 ui.horizontal(|ui| {
                     if ui.button("Select visual VAE").clicked() {
                         self.visual_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
