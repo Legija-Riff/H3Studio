@@ -45,7 +45,7 @@ jobs:
           script: |
             const { owner, repo } = context.repo;
             const runs = await github.paginate(github.rest.actions.listWorkflowRunsForRepo, { owner, repo, per_page: 100 });
-            const completed = runs.filter(run => run.name === "Windows build" && run.status === "completed").sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+            const completed = runs.filter(run => run.status === "completed").sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
             const keepSuccessful = new Set(completed.filter(run => run.conclusion === "success").slice(0, 3).map(run => run.id));
             for (const run of completed) {
               if (!keepSuccessful.has(run.id)) {
