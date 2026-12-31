@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use memmap2::{Mmap, MmapOptions};
 use serde_json::Value;
-use std::{collections::{BTreeMap, HashMap}, fs::File, io::{Read, Write}, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, fs::File, io::{Read, Write}, path::{Path, PathBuf}};
 
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
@@ -154,22 +154,64 @@ pub struct MappedSafetensorsSet {
 }
 
 impl MappedSafetensorsSet {
+    fn indexed_shards(directory: &Path) -> Result<Option<Vec<PathBuf>>> {
+        let mut indexes = std::fs::read_dir(directory)
+            .with_context(|| format!("listing checkpoint directory {}", directory.display()))?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|candidate| candidate.is_file() && candidate.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.to_ascii_lowercase().ends_with(".safetensors.index.json")))
+            .collect::<Vec<_>>();
+        indexes.sort_by_key(|path| {
+            if path.file_name().and_then(|name| name.to_str()) == Some("model.safetensors.index.json") { 0 } else { 1 }
+        });
+        let Some(index_path) = indexes.first() else { return Ok(None); };
+        let index: Value = serde_json::from_slice(
+            &std::fs::read(index_path).with_context(|| format!("reading shard index {}", index_path.display()))?
+        ).with_context(|| format!("parsing shard index {}", index_path.display()))?;
+        let weight_map = index.get("weight_map").and_then(Value::as_object)
+            .with_context(|| format!("{} has no object-valued weight_map", index_path.display()))?;
+        let mut names = BTreeSet::new();
+        for (tensor, value) in weight_map {
+            let name = value.as_str().with_context(|| format!("shard index entry '{tensor}' is not a filename"))?;
+            let relative = Path::new(name);
+            if relative.components().count() != 1 || relative.file_name().and_then(|part| part.to_str()) != Some(name) {
+                bail!("shard index entry '{tensor}' contains an unsafe or nested filename: {name}");
+            }
+            names.insert(name.to_owned());
+        }
+        if names.is_empty() { bail!("shard index {} contains no tensor entries", index_path.display()); }
+        let mut paths = Vec::with_capacity(names.len());
+        for name in names {
+            let shard = directory.join(&name);
+            if !shard.is_file() { bail!("shard index {} references missing file {}", index_path.display(), shard.display()); }
+            paths.push(shard);
+        }
+        Ok(Some(paths))
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let mut paths: Vec<PathBuf> = if path.is_file() {
-            vec![path.to_path_buf()]
+            if let Some(parent) = path.parent() {
+                if let Some(indexed) = Self::indexed_shards(parent)? { indexed } else { vec![path.to_path_buf()] }
+            } else { vec![path.to_path_buf()] }
         } else if path.is_dir() {
-            let mut files = std::fs::read_dir(path)
-                .with_context(|| format!("listing checkpoint directory {}", path.display()))?
-                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-                .filter(|candidate| {
-                    candidate.is_file() && candidate.extension()
-                        .and_then(|extension| extension.to_str())
-                        .map(|extension| extension.eq_ignore_ascii_case("safetensors") || extension.eq_ignore_ascii_case("sft"))
-                        .unwrap_or(false)
-                })
-                .collect::<Vec<_>>();
-            files.sort();
-            files
+            if let Some(indexed) = Self::indexed_shards(path)? {
+                indexed
+            } else {
+                let mut files = std::fs::read_dir(path)
+                    .with_context(|| format!("listing checkpoint directory {}", path.display()))?
+                    .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                    .filter(|candidate| {
+                        candidate.is_file() && candidate.extension()
+                            .and_then(|extension| extension.to_str())
+                            .map(|extension| extension.eq_ignore_ascii_case("safetensors") || extension.eq_ignore_ascii_case("sft"))
+                            .unwrap_or(false)
+                    })
+                    .collect::<Vec<_>>();
+                files.sort();
+                files
+            }
         } else {
             bail!("checkpoint path is neither a file nor a directory: {}", path.display());
         };
