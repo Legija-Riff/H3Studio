@@ -24,6 +24,7 @@ struct H3Studio {
     rmsnorm_test_report: String,
     swiglu_test_report: String,
     rope_test_report: String,
+    attention_test_report: String,
     tensor_name: String,
     uploaded_tensor: Option<native_cuda::DeviceTensor>,
     upload_report: String,
@@ -59,6 +60,7 @@ impl Default for H3Studio {
             rmsnorm_test_report: "BF16 RMSNorm test has not been run.".to_owned(),
             swiglu_test_report: "BF16 SwiGLU test has not been run.".to_owned(),
             rope_test_report: "H3 three-axis RoPE test has not been run.".to_owned(),
+            attention_test_report: "Packed BF16 attention test has not been run.".to_owned(),
             tensor_name: String::new(),
             uploaded_tensor: None,
             upload_report: "No checkpoint tensor uploaded.".to_owned(),
@@ -200,6 +202,13 @@ impl eframe::App for H3Studio {
                     .unwrap_or_else(|error| format!("FAIL — {error:#}"));
             }
             ui.add(egui::TextEdit::singleline(&mut self.rope_test_report).interactive(false));
+            if ui.add_enabled(self.native_cuda.is_some(), egui::Button::new("Run packed BF16 self-attention test")).clicked() {
+                self.attention_test_report = self.native_cuda.as_ref()
+                    .expect("button is enabled only when native CUDA is loaded")
+                    .attention_reference_test()
+                    .unwrap_or_else(|error| format!("FAIL — {error:#}"));
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.attention_test_report).interactive(false));
             ui.separator();
             ui.colored_label(egui::Color32::YELLOW,
                 "CUDA runtime integration is in progress. This test validates GPU execution and cuBLAS only; H3 model inference and video generation are not implemented yet.");
