@@ -525,9 +525,20 @@ mod tests {
             "clip_length":17, "token_drop":3,
             "latents_mean":vec![0.0;24], "latents_std":vec![1.0;24]
         }).to_string();
-        let config = H3VisualVaeConfig::from_json(&source).unwrap();
+        let mut config = H3VisualVaeConfig::from_json(&source).unwrap();
         assert_eq!(config.latents_mean.len(), 24);
         assert_eq!(config.latents_std, vec![1.0;24]);
+        config.latents_mean[0] = 1.0;
+        config.latents_std[0] = 2.0;
+        let mut latent = vec![0.0f32; 48];
+        latent[0] = 5.0;
+        latent[1] = 7.0;
+        latent[2] = 10.0;
+        let normalized = config.normalize_latents(&latent, 1).unwrap();
+        assert_eq!(&normalized[..3], &[2.0, 3.0, 10.0]);
+        let restored = config.denormalize_latents(&normalized, 1).unwrap();
+        assert_eq!(restored, latent);
+        assert!(config.normalize_latents(&latent, 0).is_err());
     }
 
     #[test]
