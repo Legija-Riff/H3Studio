@@ -110,6 +110,15 @@ pub struct TransformerBlockTensorNames {
 }
 
 /// BF16 weights for one resident H3 transformer block.
+pub struct AdalnModulation {
+    pub shift_msa: DeviceTensor,
+    pub scale_msa: DeviceTensor,
+    pub gate_msa: DeviceTensor,
+    pub shift_mlp: DeviceTensor,
+    pub scale_mlp: DeviceTensor,
+    pub gate_mlp: DeviceTensor,
+}
+
 pub struct TransformerBlockWeights {
     pub(crate) norm1_weight: DeviceTensor,
     pub(crate) q_weight: DeviceTensor,
@@ -336,6 +345,31 @@ impl NativeCuda {
             std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
         };
         self.upload_bf16_payload(bytes, shape, ordinal, label)
+    }
+
+    fn upload_f32_payload(&self, bytes: &[u8], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
+        self.upload_bf16_payload(bytes, shape, ordinal, label)
+    }
+
+    pub fn upload_f32_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32) -> Result<DeviceTensor> {
+        let info = checkpoint.tensor_info(name).with_context(|| format!("tensor {name} does not exist in the selected checkpoint"))?;
+        if info.dtype != "F32" {
+            return Err(anyhow!("tensor {name} must be F32, found {}", info.dtype));
+        }
+        self.upload_f32_payload(checkpoint.tensor_bytes(name)?, info.shape.clone(), ordinal, name)
+    }
+
+    pub fn upload_f32_values(&self, values: &[f32], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
+        let expected_elements = shape.iter().try_fold(1usize, |count, &dimension| {
+            count.checked_mul(usize::try_from(dimension).ok()?)
+        }).ok_or_else(|| anyhow!("tensor {label} shape overflows address space"))?;
+        if values.len() != expected_elements {
+            return Err(anyhow!("tensor {label} has {} values; shape {:?} requires {expected_elements}", values.len(), shape));
+        }
+        let bytes = unsafe {
+            std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+        };
+        self.upload_f32_payload(bytes, shape, ordinal, label)
     }
 
     /// Uploads an in-memory int32 tensor, used for H3 (t,h,w) position IDs.
