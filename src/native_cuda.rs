@@ -88,6 +88,7 @@ pub struct UploadedH3Sequence {
     pub positions: DeviceTensor,
     pub timesteps: Vec<f32>,
     pub modality_tags: Vec<i32>,
+    pub scheduler_update_mask: Vec<bool>,
     pub tokens: usize,
     pub hidden_size: usize,
 }
@@ -616,7 +617,8 @@ impl NativeCuda {
         if packed.hidden_bf16.len() != hidden_elements ||
             packed.timesteps.len() != packed.tokens ||
             packed.modality_tags.len() != packed.tokens ||
-            packed.positions.len() != position_elements {
+            packed.positions.len() != position_elements ||
+            packed.scheduler_update_mask.len() != packed.tokens {
             return Err(anyhow!("packed H3 sequence metadata and payload lengths are inconsistent"));
         }
         if packed.timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) ||
@@ -642,6 +644,7 @@ impl NativeCuda {
             positions,
             timesteps: packed.timesteps.clone(),
             modality_tags: packed.modality_tags.clone(),
+            scheduler_update_mask: packed.scheduler_update_mask.clone(),
             tokens: packed.tokens,
             hidden_size: packed.hidden_size,
         })
