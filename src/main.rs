@@ -174,6 +174,14 @@ impl H3Studio {
                 }
             }
         }
+        if selected.is_file() && model::WanGpModelDefinition::from_checkpoint_path(selected).is_some() {
+            if let Some(checkpoint_dir) = selected.parent() {
+                // WanGP stores model weights in a flat ckpts directory and keeps
+                // architecture definitions in its source registry, not beside
+                // each .safetensors file. Cache the official component JSON here.
+                return (selected.to_path_buf(), Some(checkpoint_dir.join(".h3studio-config")));
+            }
+        }
         (selected.to_path_buf(), None)
     }
 
@@ -207,6 +215,12 @@ impl H3Studio {
             self.model_config_report = "No official H3 model root detected; transformer/VAE configs were not loaded.".to_owned();
             return;
         };
+        if let Err(error) = model::ensure_official_configs(repository_root, self.architecture) {
+            self.model_configs = None;
+            self.model_config_architecture = Some(self.architecture);
+            self.model_config_report = format!("WAN-GP MODEL IDENTIFIED, BUT OFFICIAL CONFIG DOWNLOAD FAILED — {error:#}");
+            return;
+        }
         let config_path = self.architecture.transformer_config_candidates().iter()
             .map(|relative| repository_root.join(relative))
             .find(|candidate| candidate.is_file());
@@ -295,6 +309,9 @@ impl H3Studio {
 
     fn open_checkpoint(&mut self, selected: PathBuf) {
         let basename = selected.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default().to_ascii_lowercase();
+        if let Some(definition) = model::WanGpModelDefinition::from_checkpoint_path(&selected) {
+            self.architecture = definition.architecture;
+        }
         if basename.contains("vdn_module") {
             self.vdn_module_path = Some(selected.clone());
             self.checkpoint_report = format!("OPTIONAL VDN MODULE DETECTED — {}\nThis is an auxiliary VideoDeltaNet module, not the base H3 transformer. It must be paired with a compatible transformer and explicitly enabled by model configuration. It has not been integrated into the native inference path.", selected.display());
@@ -315,11 +332,20 @@ impl H3Studio {
                 } else {
                     "Component preflight not applicable to this checkpoint layout.".to_owned()
                 };
+                let registry_report = model::WanGpModelDefinition::from_checkpoint_path(&selected)
+                    .map(|definition| format!(
+                        "WAN-GP MODEL REGISTRY\n{}\nArchitecture ID: {}\nVariant: {}\nQKV splitting: {}\nQKV layout: {}\nVDN enabled: {}\nAudio output: {}\nFrame rate: {} fps\nText encoder: {} ({})",
+                        definition.display_name, definition.model_id, definition.variant.label(),
+                        definition.qkv_splitting, definition.qkv_layout, definition.vdn,
+                        definition.returns_audio, definition.fps, definition.text_encoder_folder,
+                        definition.text_encoder_variant
+                    ))
+                    .unwrap_or_else(|| "No matching WanGP model registry entry.".to_owned());
                 self.checkpoint_report = format!(
-                    "VALIDATED + MEMORY-MAPPED\nSource: {}\nMapped component: {}\n{} tensors across {} shard(s)\n{}\n{}\n{}\nPayload pages are loaded by Windows on demand; no full-checkpoint RAM copy.",
+                    "VALIDATED + MEMORY-MAPPED\nSource: {}\nMapped component: {}\n{} tensors across {} shard(s)\n{}\n{}\n{}\n{}\nPayload pages are loaded by Windows on demand; no full-checkpoint RAM copy.",
                     selected.display(), checkpoint_path.display(),
                     mapped.tensor_count(), mapped.shard_count(), mapped.summary(),
-                    compatibility, component_report
+                    registry_report, compatibility, component_report
                 );
                 self.mapped_checkpoint = Some(mapped);
                 self.uploaded_tensor = None;
@@ -417,7 +443,14 @@ impl eframe::App for H3Studio {
 
                 });
                 if self.model_root.is_some() && self.model_config_architecture != Some(self.architecture) {
-                    if let Some(root) = self.model_root.clone() { self.open_checkpoint(root); }
+                    let selected = self.transformer_candidates.iter().find(|path| {
+                        let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+                        match self.architecture {
+                            Architecture::Fl2va => name.contains("fl2va"),
+                            Architecture::Ref2va => name.contains("ref2va"),
+                        }
+                    }).cloned().or_else(|| self.checkpoint.clone());
+                    if let Some(path) = selected { self.open_checkpoint(path); }
                 }
 
                 ui.add_space(8.0);
