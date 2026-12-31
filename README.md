@@ -31,7 +31,7 @@ The native backend is initially pinned to CUDA 12.8.1 and targets common NVIDIA 
 
 ## Build and CI
 
-The Rust UI is built by the Windows workflow. The native CUDA backend is built separately by [native-cuda.yml](.github/workflows/native-cuda.yml), which installs the pinned CUDA SDK in GitHub Actions and uploads the staged native DLL/runtime package.
+The Rust UI is built by the Windows workflow. The native CUDA backend is built by the `native-cuda` job in [windows.yml](.github/workflows/windows.yml), which installs the pinned CUDA SDK in GitHub Actions and uploads the staged native DLL/runtime package.
 
 GitHub-hosted Windows runners generally have no NVIDIA GPU. CI can prove compilation and linking, but GPU execution of the cuBLAS self-test must be validated on a real CUDA machine before a release is declared GPU-tested.
 
