@@ -115,7 +115,7 @@ mod tests {
 
     #[test]
     fn uses_h3_data_ward_velocity_sign_and_euler_update() {
-        let mut scheduler = H3Scheduler::new(3, 1.0).unwrap();
+        let mut scheduler = H3Scheduler::new(2, 1.0).unwrap();
         let next = scheduler.step(&[2.0], &[3.0]).unwrap();
         // sigma 1 -> 0.5; x0 = 2 + 1*3 = 5; next = 0.5*2 + 0.5*5 = 3.5.
         close(next[0], 3.5);
