@@ -40,7 +40,7 @@ The upstream transformer/config.json and transformer_ref/config.json currently d
 
 FL2VA and Ref2VA share these published transformer dimensions, but use task-specific transformer weights and conditioning behavior. Do not infer that their weight files are interchangeable.
 
-The native implementation must reproduce the actual upstream block ordering, modality-specific normalization/AdaLN, projections, shared attention/FFN, rotary embeddings, masking and latent packing. The current source implements pruned timestep-table interpolation, modality routing and per-block FP32 low-rank AdaLN projection, plus a block ABI accepting the resulting per-row shift/scale/gate tensors. A checkpoint-backed layerwise stack API now loops over 1..50 blocks and releases each layer's static weights after execution. This orchestration has compile-time CI coverage but still needs real-GPU numerical parity and end-to-end checkpoint validation.
+The native implementation must reproduce the actual upstream block ordering, modality-specific normalization/AdaLN, projections, shared attention/FFN, rotary embeddings, masking and latent packing. The current source implements pruned timestep-table interpolation, modality routing and per-block FP32 low-rank AdaLN projection, plus a block ABI accepting the resulting per-row shift/scale/gate tensors. A checkpoint-backed layerwise stack API now loops over 1..50 blocks and releases each layer's static weights after execution. Earlier revisions of the orchestration compiled in CI, but the current source changes have not been built since artifact storage was paused; real-GPU numerical parity and end-to-end checkpoint validation remain outstanding.
 
 ## Text encoder configuration
 
@@ -108,14 +108,14 @@ Do not advertise RTX 3060 inference as supported until the complete model can ex
 
 ## Checkpoint tensor layouts and conversion requirements
 
-The native checkpoint loader now supports the original pruned H3 fused block naming scheme, discovers a unique common prefix for each layer (including prefixed keys such as `model.diffusion_model.blocks.*`), and loads BF16 block tensors plus FP32 pruned AdaLN projection tensors. It explicitly selects the source QKV layout and converts the FFN gate/value row order. A separate tensor-name-map loader remains available for already-normalized layouts. It does not silently guess the source checkpoint layout.
+The native checkpoint loader now supports the WanGP-style pruned H3 fused block naming scheme, discovers a unique common prefix for each layer (including prefixed keys such as `model.diffusion_model.blocks.*`), and loads BF16 block tensors plus FP32 pruned AdaLN projection tensors. It explicitly selects the source QKV layout and converts the FFN gate/value row order. A separate tensor-name-map loader remains available for already-normalized layouts. It does not silently guess the source checkpoint layout.
 
-The official MiniMaxAI transformer shards and the published single-file exports are not identical at the fused projection level:
+The supported WanGP-style pruned checkpoint keeps fused block keys under `blocks.*`, including `attn.qkv_proj.weight`, and the loader requires an explicit fused QKV source layout:
 
-- Official MiniMaxAI shards store the fused attention projection in per-head interleaved order: `[head0: Q, K, V; head1: Q, K, V; ...]`. A loader must split this by head and projection before passing separate Q, K and V matrices to the native block.
-- The published single-file exports use stacked `[Q; K; V]` rows. The conversion code must be told which source layout is being read; the two layouts cannot be distinguished from shape alone.
-- The original fused FFN projection stores `[gate; value]`, while the native SwiGLU kernel consumes `[value; gate]`. A conversion step must swap the two row halves before upload.
-- Diffusers remaps `blocks.*` to `transformer_blocks.*` and normalizes the attention, norm, FFN and input/output projection key names. It also discards `rope.inv_freq`, which is recomputed from configuration.
+- `InterleavedPerHead` means `[head0: Q, K, V; head1: Q, K, V; ...]`.
+- `Stacked` means `[Q; K; V]` row blocks. The two layouts cannot be distinguished from shape alone, so the caller must select the source layout.
+- The fused FFN projection stores `[gate; value]`, while the native SwiGLU kernel consumes `[value; gate]`; the loader swaps the two row halves before upload.
+- The official Hugging Face Diffusers component uses `transformer_blocks.*` keys and separate `attn.to_q`, `attn.to_k` and `attn.to_v` matrices. Diffusers also remaps norm, FFN and input/output projection names. That full Diffusers layout is currently detected by the UI but is not accepted by the WanGP pruned block loader.
 
 The original fused-checkpoint loader performs these QKV splitting and FFN row-reordering transformations during layer upload. The generic `TransformerBlockTensorNames` loader continues to accept separate Q/K/V matrices and a pre-reordered `[value; gate]` FFN input matrix. The QKV source layout must still be selected explicitly because shape alone cannot distinguish the two formats.
 
