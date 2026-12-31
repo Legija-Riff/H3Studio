@@ -100,8 +100,10 @@ jobs:
           # CMake install() already stages the app-local MSVC runtime DLLs with the CUDA runtime dependencies.
           Copy-Item "README.md" $app
           Compress-Archive -Path "$app/*" -DestinationPath "dist/H3Studio-win-x64.zip" -Force
-      - uses: actions/upload-artifact@v4
-        continue-on-error: true
+      # Artifact upload is paused until the repository storage quota is available again.
+      - name: Upload standalone package (temporarily disabled)
+        if: false
+        uses: actions/upload-artifact@v4
         with:
           name: H3Studio-win-x64
           path: dist/H3Studio-win-x64.zip
