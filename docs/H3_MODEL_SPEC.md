@@ -112,7 +112,7 @@ Do not advertise RTX 3060 inference as supported until the complete model can ex
 2. CUDA device buffers, pinned host buffers, streams and events.
 3. Numerically tested BF16/FP16/FP8/INT8 GEMM and H3-specific fused operations.
 4. Qwen3-VL tokenizer/processor parity and text/vision encoder.
-5. One H3 transformer block with reference tensor comparisons.
+5. One H3 transformer block with reference tensor comparisons, using the reference attention kernel only as a correctness baseline; replace it with a tiled/FlashAttention kernel before long-sequence production use.
 6. Full FL2VA transformer and its video/audio scheduler path.
 7. Visual and audio VAE encode/decode parity.
 8. FL2VA end-to-end video+audio.
