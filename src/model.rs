@@ -97,9 +97,9 @@ pub fn ensure_official_configs(cache_root: &Path, architecture: Architecture) ->
     let files = [
         (format!("{task}/transformer/config.json"),
          format!("https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/{task}/transformer/config.json")),
-        ("vae/config.json".to_owned(),
+        (format!("{task}/vae/config.json"),
          "https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/vae/config.json".to_owned()),
-        ("audio_vae/config.json".to_owned(),
+        (format!("{task}/audio_vae/config.json"),
          "https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/audio_vae/config.json".to_owned()),
     ];
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(45)).build();
