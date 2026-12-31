@@ -60,8 +60,8 @@ __global__ void rope_3axis_bf16_kernel(const __nv_bfloat16* input, const int32_t
     const size_t partner = channel < 48 ? index + 48 : index - 48;
     const float current = __bfloat162float(input[index]);
     const float other = __bfloat162float(input[partner]);
-    const float cosine_product = channel < 48 ? current * __bfloat162float(cosine) : current * __bfloat162float(cosine);
-    const float sine_product = channel < 48 ? -other * __bfloat162float(sine) : other * __bfloat162float(sine);
+    const float cosine_product = current * __bfloat162float(cosine);
+    const float sine_product = (channel < 48 ? -other : other) * __bfloat162float(sine);
     const __nv_bfloat16 rounded_cosine_product = __float2bfloat16_rn(cosine_product);
     const __nv_bfloat16 rounded_sine_product = __float2bfloat16_rn(sine_product);
     const float result = __bfloat162float(rounded_cosine_product) + __bfloat162float(rounded_sine_product);
@@ -75,8 +75,8 @@ __global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* ou
     const int column = static_cast<int>(index % columns);
     const float value = __bfloat162float(input[row * static_cast<size_t>(columns) * 2 + column]);
     const float gate = __bfloat162float(input[row * static_cast<size_t>(columns) * 2 + columns + column]);
-    const float silu = gate / (1.0f + expf(-gate));
-    output[index] = __float2bfloat16_rn(value * silu);
+    const __nv_bfloat16 silu = __float2bfloat16_rn(gate / (1.0f + expf(-gate)));
+    output[index] = __float2bfloat16_rn(value * __bfloat162float(silu));
 }
 
 int fail_cuda(cudaError_t status, const char* operation) {
