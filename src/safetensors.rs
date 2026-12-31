@@ -355,7 +355,8 @@ mod shard_set_tests {
         let header = json!({"same.weight":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}});
         write_safetensors(&first, header.clone(), &[1,2]);
         write_safetensors(&second, header, &[3,4]);
-        assert!(MappedSafetensorsSet::open(&directory).unwrap_err().to_string().contains("duplicate tensor name"));
+        let error = MappedSafetensorsSet::open(&directory).err().unwrap();
+        assert!(error.to_string().contains("duplicate tensor name"));
         std::fs::remove_dir_all(directory).unwrap();
     }
 }
