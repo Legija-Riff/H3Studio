@@ -14,7 +14,7 @@ An NVIDIA display driver remains mandatory. CUDA applications communicate with t
 - Never bundle `nvcuda.dll`; it belongs to the NVIDIA driver.
 - Never search arbitrary CUDA Toolkit installations at runtime. Resolve the app-local runtime directory first and load the backend from the application directory.
 
-CUDA 12.8.1 is the initial pinned build baseline. Do not silently mix DLLs from different CUDA toolkit releases. Revisit the baseline only as a deliberate release/driver compatibility change.
+CUDA 12.8.1 is the initial pinned build baseline. The BF16 execution path targets compute capability 8.0 and newer (Ampere+); the initial native binaries are compiled for SM 80, 86, 89 and 90. Do not silently mix DLLs from different CUDA toolkit releases. Revisit the baseline only as a deliberate release/driver compatibility change.
 
 ## Runtime layers
 
@@ -37,7 +37,7 @@ It does **not** load H3 weights or perform H3 inference. That claim is reserved 
 
 ## RTX 3060 12 GB target
 
-The 12 GB card cannot hold the full H3 pipeline in BF16. The runtime must be designed around quantized transformer weights, CPU/RAM residency, asynchronous layer/block transfers, pinned host buffers, activation-aware memory budgeting, and selective GPU residency. Do not assume that quantizing the transformer alone makes the entire pipeline fit: text encoder, visual VAE, audio VAE, attention workspaces and output latents all consume memory.
+The RTX 3060 (SM 86) supports the BF16 execution path, but its 12 GB VRAM cannot hold the full H3 pipeline in BF16. The runtime must be designed around quantized transformer weights, CPU/RAM residency, asynchronous layer/block transfers, pinned host buffers, activation-aware memory budgeting, and selective GPU residency. Do not assume that quantizing the transformer alone makes the entire pipeline fit: text encoder, visual VAE, audio VAE, attention workspaces and output latents all consume memory.
 
 Initial kernel support should prioritize the actual released H3 checkpoint dtypes and operations. Avoid inventing a generic quantization format; inspect tensor metadata and the reference implementation's exact packing/scales/zero-points before implementing an INT8 or low-bit loader.
 
