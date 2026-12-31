@@ -59,14 +59,33 @@ impl H3TransformerConfig {
     pub fn from_json(source: &str) -> Result<Self> {
         let root: serde_json::Value = serde_json::from_str(source)
             .context("parsing MiniMax-H3 transformer config JSON")?;
-        if root.get("_class_name").and_then(serde_json::Value::as_str) != Some("MiniMaxH3Transformer3DModel") {
-            return Err(anyhow!("unsupported H3 transformer config class; expected MiniMaxH3Transformer3DModel"));
+        let class_name = root.get("_class_name").and_then(serde_json::Value::as_str).unwrap_or("");
+        if class_name != "MiniMaxH3Transformer3DModel" && class_name != "MiniMaxH3DiTModel" {
+            return Err(anyhow!("unsupported H3 transformer config class '{class_name}'; expected MiniMaxH3Transformer3DModel or MiniMaxH3DiTModel"));
         }
 
         fn integer(root: &serde_json::Value, key: &str) -> Result<usize> {
             let value = root.get(key).and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| anyhow!("H3 transformer config is missing a nonnegative integer '{key}'"))?;
             usize::try_from(value).map_err(|_| anyhow!("H3 config value '{key}' exceeds addressable range"))
+        }
+        fn integer_any(root: &serde_json::Value, keys: &[&str]) -> Result<usize> {
+            for key in keys {
+                if let Some(value) = root.get(*key).and_then(serde_json::Value::as_u64) {
+                    return usize::try_from(value).map_err(|_| anyhow!("H3 config value '{key}' exceeds addressable range"));
+                }
+            }
+            Err(anyhow!("H3 transformer config is missing required field (accepted names: {})", keys.join(", ")))
+        }
+        fn float_any(root: &serde_json::Value, keys: &[&str], default: Option<f32>) -> Result<f32> {
+            for key in keys {
+                if let Some(value) = root.get(*key).and_then(serde_json::Value::as_f64) {
+                    let value = value as f32;
+                    if !value.is_finite() || value <= 0.0 { return Err(anyhow!("H3 config value '{key}' must be finite and positive")); }
+                    return Ok(value);
+                }
+            }
+            default.ok_or_else(|| anyhow!("H3 transformer config is missing required field (accepted names: {})", keys.join(", ")))
         }
         fn positive_float(root: &serde_json::Value, key: &str) -> Result<f32> {
             let value = root.get(key).and_then(serde_json::Value::as_f64)
@@ -93,17 +112,17 @@ impl H3TransformerConfig {
             num_layers: integer(&root, "num_layers")?,
             num_attention_heads: integer(&root, "num_attention_heads")?,
             attention_head_dim: integer(&root, "attention_head_dim")?,
-            ffn_dim: integer(&root, "ffn_dim")?,
-            num_refiner_layers: integer(&root, "num_refiner_layers")?,
-            in_channels: integer(&root, "in_channels")?,
-            audio_in_channels: integer(&root, "audio_in_channels")?,
+            ffn_dim: integer_any(&root, &["ffn_dim", "ffn_hidden_size"])?,
+            num_refiner_layers: integer_any(&root, &["num_refiner_layers", "token_refiner_num_layers"])?,
+            in_channels: integer_any(&root, &["in_channels", "latents_dim"])?,
+            audio_in_channels: integer_any(&root, &["audio_in_channels", "audio_latents_dim"])?,
             patch_size,
             text_dim: integer(&root, "text_dim")?,
-            freq_dim: integer(&root, "freq_dim")?,
-            time_embed_hidden_dim: integer(&root, "time_embed_hidden_dim")?,
+            freq_dim: integer_any(&root, &["freq_dim", "timestep_input_dim"])?,
+            time_embed_hidden_dim: integer_any(&root, &["time_embed_hidden_dim", "time_embed_hidden_size"])?,
             time_embed_dim: integer(&root, "time_embed_dim")?,
-            rope_freq_dim: integer(&root, "rope_freq_dim")?,
-            rope_theta: positive_float(&root, "rope_theta")?,
+            rope_freq_dim: integer_any(&root, &["rope_freq_dim", "rope_inv_freq_len"])?,
+            rope_theta: float_any(&root, &["rope_theta"], Some(10000.0))?,
             norm_eps: positive_float(&root, "norm_eps")?,
             qk_norm_eps: positive_float(&root, "qk_norm_eps")?,
             final_norm_eps: positive_float(&root, "final_norm_eps")?,
