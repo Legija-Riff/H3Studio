@@ -75,11 +75,7 @@ impl eframe::App for H3Studio {
                 if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
                     match safetensors::MappedSafetensors::open(&path) {
                         Ok(mapped) => {
-                            let report = safetensors::inspect(&path);
-                            self.checkpoint_report = match report {
-                                Ok(report) => format!("VALIDATED + MEMORY-MAPPED\n{} tensors\n{}\nPayload pages are loaded by Windows on demand; no full-file RAM copy.", report.tensor_count, report.summary),
-                                Err(error) => format!("INTERNAL METADATA ERROR\n{error:#}"),
-                            };
+                            self.checkpoint_report = format!("VALIDATED + MEMORY-MAPPED\n{} tensors\n{}\nPayload pages are loaded by Windows on demand; no full-file RAM copy.", mapped.tensor_count(), mapped.summary());
                             self.mapped_checkpoint = Some(mapped);
                             self.checkpoint = Some(path);
                         }
