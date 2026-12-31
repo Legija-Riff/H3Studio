@@ -1,6 +1,7 @@
 use anyhow::{anyhow, Context, Result};
 use libloading::Library;
 use std::ffi::{c_char, c_void, CStr};
+use std::sync::Arc;
 
 #[repr(C)]
 struct DeviceInfo {
@@ -28,8 +29,25 @@ type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 
+pub struct DeviceTensor {
+    _library: Arc<Library>,
+    handle: *mut c_void,
+    destroy: BufferDestroy,
+    pub bytes: usize,
+    pub shape: Vec<u64>,
+}
+
+impl Drop for DeviceTensor {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { (self.destroy)(self.handle); }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 pub struct NativeCuda {
-    _library: Library,
+    _library: Arc<Library>,
     self_test: SelfTest,
     last_error: LastError,
     buffer_create: BufferCreate,
@@ -59,7 +77,7 @@ impl NativeCuda {
         })?;
 
         unsafe {
-            let library = Library::new(&path).with_context(|| format!("loading {}", path.display()))?;
+            let library = Arc::new(Library::new(&path).with_context(|| format!("loading {}", path.display()))?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
             if version != 0x0001_0004 {
@@ -118,6 +136,32 @@ impl NativeCuda {
                 device_report: report,
             })
         }
+    }
+
+    pub fn upload_bf16_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensors, name: &str, ordinal: i32) -> Result<DeviceTensor> {
+        let info = checkpoint.tensor_info(name).with_context(|| format!("tensor {name} does not exist in the selected checkpoint"))?;
+        if info.dtype != "BF16" {
+            return Err(anyhow!("tensor {name} has dtype {}; this upload path currently accepts BF16 tensors only", info.dtype));
+        }
+        let bytes = checkpoint.tensor_bytes(name)?;
+        if bytes.is_empty() { return Err(anyhow!("tensor {name} has an empty payload")); }
+        let handle = unsafe { (self.buffer_create)(ordinal, bytes.len()) };
+        if handle.is_null() {
+            return Err(anyhow!("GPU allocation for tensor {name} ({} bytes) failed: {}", bytes.len(), unsafe { read_error(self.last_error) }));
+        }
+        let status = unsafe { (self.buffer_upload)(handle, bytes.as_ptr().cast(), bytes.len()) };
+        if status != 0 {
+            let error = unsafe { read_error(self.last_error) };
+            unsafe { (self.buffer_destroy)(handle); }
+            return Err(anyhow!("uploading tensor {name} to GPU failed ({status}): {error}"));
+        }
+        Ok(DeviceTensor {
+            _library: Arc::clone(&self._library),
+            handle,
+            destroy: self.buffer_destroy,
+            bytes: bytes.len(),
+            shape: info.shape.clone(),
+        })
     }
 
     pub fn report(&self) -> &str {
