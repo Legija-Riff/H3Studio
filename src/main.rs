@@ -9,12 +9,11 @@ pub mod packing;
 pub mod scheduler;
 
 use eframe::egui;
-use model::{Architecture, ModelVariant};
+use model::Architecture;
 use std::path::PathBuf;
 
 struct H3Studio {
     architecture: Architecture,
-    variant: ModelVariant,
     logo_texture: Option<egui::TextureHandle>,
     checkpoint: Option<PathBuf>,
     checkpoint_report: String,
@@ -58,7 +57,6 @@ impl Default for H3Studio {
         } else { "CUDA memory unavailable.".to_owned() };
         Self {
             architecture: Architecture::Fl2va,
-            variant: ModelVariant::Pruned20B,
             logo_texture: None,
             checkpoint: None,
             checkpoint_report: "No checkpoint inspected.".to_owned(),
@@ -293,14 +291,7 @@ impl eframe::App for H3Studio {
                             ui.selectable_value(&mut self.architecture, Architecture::Fl2va, "FL2VA");
                             ui.selectable_value(&mut self.architecture, Architecture::Ref2va, "Ref2VA");
                         });
-                    ui.add_space(16.0);
-                    ui.label("Checkpoint");
-                    egui::ComboBox::from_id_salt("variant")
-                        .selected_text(self.variant.label())
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.variant, ModelVariant::Pruned20B, "Pruned 20B");
-                            ui.selectable_value(&mut self.variant, ModelVariant::Original33B, "Original 33B");
-                        });
+
                 });
                 if self.model_root.is_some() && self.model_config_architecture != Some(self.architecture) {
                     if let Some(root) = self.model_root.clone() { self.open_checkpoint(root); }
