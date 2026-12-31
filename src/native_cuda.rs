@@ -26,6 +26,7 @@ type BufferDownload = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i
 type BufferDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
+type LinearF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
@@ -272,6 +273,7 @@ pub struct NativeCuda {
     buffer_destroy: BufferDestroy,
     sgemm_f32: SgemmF32,
     gemm_bf16: GemmBf16,
+    linear_f32: LinearF32,
     linear_bf16: LinearBf16,
     rmsnorm_bf16: RmsNormBf16,
     swiglu_bf16: SwiGluBf16,
@@ -300,7 +302,7 @@ impl NativeCuda {
             let library = Arc::new(Library::new(&path).with_context(|| format!("loading {}", path.display()))?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0009 {
+            if version != 0x0001_000a {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -314,6 +316,7 @@ impl NativeCuda {
             let buffer_destroy: BufferDestroy = *library.get(b"h3_cuda_buffer_destroy\0")?;
             let sgemm_f32: SgemmF32 = *library.get(b"h3_cuda_sgemm_f32\0")?;
             let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
+            let linear_f32: LinearF32 = *library.get(b"h3_cuda_linear_f32\0")?;
             let linear_bf16: LinearBf16 = *library.get(b"h3_cuda_linear_bf16\0")?;
             let rmsnorm_bf16: RmsNormBf16 = *library.get(b"h3_cuda_rmsnorm_bf16\0")?;
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
@@ -327,7 +330,7 @@ impl NativeCuda {
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.9\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.10\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -355,6 +358,7 @@ impl NativeCuda {
                 buffer_destroy,
                 sgemm_f32,
                 gemm_bf16,
+                linear_f32,
                 linear_bf16,
                 rmsnorm_bf16,
                 swiglu_bf16,
@@ -524,6 +528,47 @@ impl NativeCuda {
 
     /// Executes row-major BF16 linear projection: output = input @ weight.T.
     /// Shapes are input [rows,in], weight [out,in], output [rows,out].
+    /// Executes row-major FP32 Linear: output = input @ weight.T + bias.
+    /// Input is [rows,in], checkpoint weight is [out,in], bias is [out].
+    pub fn run_linear_f32(
+        &self, input: &DeviceTensor, weight: &DeviceTensor, bias: &DeviceTensor,
+        output: &DeviceTensor, rows: usize, in_features: usize, out_features: usize,
+    ) -> Result<()> {
+        if rows == 0 || in_features == 0 || out_features == 0 ||
+            rows > i32::MAX as usize || in_features > i32::MAX as usize || out_features > i32::MAX as usize {
+            return Err(anyhow!("invalid FP32 linear dimensions"));
+        }
+        let input_shape = vec![rows as u64, in_features as u64];
+        let weight_shape = vec![out_features as u64, in_features as u64];
+        let bias_shape = vec![out_features as u64];
+        let output_shape = vec![rows as u64, out_features as u64];
+        let required_input = rows.checked_mul(in_features).and_then(|v| v.checked_mul(4)).ok_or_else(|| anyhow!("FP32 linear input size overflow"))?;
+        let required_weight = out_features.checked_mul(in_features).and_then(|v| v.checked_mul(4)).ok_or_else(|| anyhow!("FP32 linear weight size overflow"))?;
+        let required_bias = out_features.checked_mul(4).ok_or_else(|| anyhow!("FP32 linear bias size overflow"))?;
+        let required_output = rows.checked_mul(out_features).and_then(|v| v.checked_mul(4)).ok_or_else(|| anyhow!("FP32 linear output size overflow"))?;
+        for (label, tensor, shape, bytes) in [
+            ("input", input, input_shape, required_input),
+            ("weight", weight, weight_shape, required_weight),
+            ("bias", bias, bias_shape, required_bias),
+            ("output", output, output_shape, required_output),
+        ] {
+            if tensor.element_type != DeviceElementType::F32 || tensor.ordinal != input.ordinal ||
+                tensor.shape != shape || tensor.bytes < bytes || tensor.handle.is_null() {
+                return Err(anyhow!("FP32 linear {label} has an invalid device, dtype, shape, or capacity"));
+            }
+        }
+        if input.handle == output.handle || weight.handle == output.handle || bias.handle == output.handle ||
+            input.handle == weight.handle || input.handle == bias.handle || weight.handle == bias.handle {
+            return Err(anyhow!("FP32 linear input, weight, bias, and output buffers must not alias"));
+        }
+        let status = unsafe { (self.linear_f32)(input.handle, weight.handle, bias.handle, output.handle,
+            rows as i32, in_features as i32, out_features as i32) };
+        if status != 0 {
+            return Err(anyhow!("FP32 linear projection failed ({status}): {}", unsafe { read_error(self.last_error) }));
+        }
+        Ok(())
+    }
+
     pub fn run_linear_bf16(
         &self,
         input: &DeviceTensor,
