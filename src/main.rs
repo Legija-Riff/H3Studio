@@ -447,9 +447,16 @@ impl eframe::App for H3Studio {
                     egui::ComboBox::from_id_salt("transformer_candidate")
                         .selected_text(current.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_else(|| "Choose transformer checkpoint".to_owned()))
                         .show_ui(ui, |ui| {
-                            for candidate in &self.transformer_candidates {
+                            let candidates = self.transformer_candidates.clone();
+                            let mut selected_candidate = None;
+                            for candidate in &candidates {
                                 let label = candidate.file_name().unwrap_or_default().to_string_lossy();
-                                if ui.selectable_label(current.as_ref() == Some(candidate), label.as_ref()).clicked() { self.open_checkpoint(candidate.clone()); }
+                                if ui.selectable_label(current.as_ref() == Some(candidate), label.as_ref()).clicked() {
+                                    selected_candidate = Some(candidate.clone());
+                                }
+                            }
+                            if let Some(candidate) = selected_candidate {
+                                self.open_checkpoint(candidate);
                             }
                         });
                 }
