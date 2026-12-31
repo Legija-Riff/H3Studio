@@ -19,8 +19,8 @@ impl H3Scheduler {
     }
 
     pub fn new(num_inference_steps: usize, shift: f32) -> Result<Self> {
-        if num_inference_steps < 2 {
-            bail!("H3 scheduler requires at least two sigma grid points");
+        if !(2..=100_000).contains(&num_inference_steps) {
+            bail!("H3 scheduler requires 2..=100000 sigma grid points");
         }
         if !shift.is_finite() || shift <= 0.0 {
             bail!("H3 scheduler shift must be finite and greater than zero");
@@ -30,14 +30,24 @@ impl H3Scheduler {
         // terminal zero. Consequently the grid drives num_inference_steps - 1
         // model evaluations; preserve this convention for reference parity.
         let last = (num_inference_steps - 1) as f32;
-        let mut sigmas = (0..num_inference_steps)
-            .map(|index| {
-                let sigma = 1.0 - index as f32 / last;
-                shift * sigma / (1.0 + (shift - 1.0) * sigma)
-            })
-            .collect::<Vec<_>>();
-        sigmas.dedup_by(|a, b| *a == *b);
-        let timesteps = sigmas[..sigmas.len() - 1]
+        let mut sigmas = Vec::with_capacity(num_inference_steps);
+        for index in 0..num_inference_steps {
+            let sigma = 1.0 - index as f32 / last;
+            let shifted = shift * sigma / (1.0 + (shift - 1.0) * sigma);
+            if !shifted.is_finite() || (index + 1 < num_inference_steps && shifted <= 0.0) {
+                bail!("H3 scheduler produced an invalid sigma at grid point {index}");
+            }
+            if let Some(previous) = sigmas.last() {
+                if shifted >= *previous {
+                    bail!("H3 scheduler sigma grid is not strictly decreasing at grid point {index}");
+                }
+            }
+            sigmas.push(shifted);
+        }
+        if sigmas.first().copied() != Some(1.0) || sigmas.last().copied() != Some(0.0) {
+            bail!("H3 scheduler sigma grid must begin at one and end at zero");
+        }
+        let timesteps = sigmas[..num_inference_steps - 1]
             .iter()
             .map(|sigma| 1.0 - sigma)
             .collect();
@@ -137,7 +147,9 @@ mod tests {
     #[test]
     fn rejects_invalid_parameters_and_shape_mismatch() {
         assert!(H3Scheduler::new(1, 12.0).is_err());
+        assert!(H3Scheduler::new(100_001, 12.0).is_err());
         assert!(H3Scheduler::new(4, 0.0).is_err());
+        assert!(H3Scheduler::new(4, f32::MIN_POSITIVE).is_err());
         let mut scheduler = H3Scheduler::video(4).unwrap();
         assert!(scheduler.step(&[1.0], &[1.0, 2.0]).is_err());
         assert!(scheduler.step(&[f32::NAN], &[1.0]).is_err());
