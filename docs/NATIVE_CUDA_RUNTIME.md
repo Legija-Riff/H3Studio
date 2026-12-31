@@ -48,3 +48,47 @@ GitHub Actions can compile the DLL against a pinned CUDA Toolkit. Standard hoste
 ## Licensing and redistribution
 
 The build must retain NVIDIA notices and comply with the CUDA Toolkit/cuBLAS redistribution terms for the exact libraries shipped. Model weights and model-specific dependencies have separate licenses; the application must not imply that model weights are included in the program binary.
+
+
+## Concrete H3 port plan
+
+The H3 implementation is a model-specific multimodal pipeline, not a generic UNet wrapper. The native pipeline must preserve the model's released component boundaries and exact tensor semantics:
+
+1. Parse task config and inputs for FL2VA or Ref2VA.
+2. Tokenize text and run the Qwen3-VL text encoder; process image/video/audio references through the corresponding input processors and encoders.
+3. Encode visual/audio conditions into their model-specific latent representations.
+4. Pack text, visual and audio tokens/latents into the H3 multimodal sequence with the correct modality masks and temporal/spatial position encoding.
+5. Execute the H3 Omni Transformer and its exact attention/MLP/norm/residual blocks.
+6. Apply the released distilled sampling schedule and update all modality latents.
+7. Decode video latents with the H3 visual VAE and audio latents with the H3 audio VAE.
+8. Synchronize timestamps, encode streams and mux the final video/audio output.
+
+Tensor dimensions, RoPE variants, attention masks, packed quantization scales, layer ordering and sampler coefficients must be transcribed from the released model configs/checkpoint metadata and cross-checked against known reference tensors. Do not substitute a conventional Diffusers UNet or assume ordinary SD/Flux tensor layouts.
+
+### Native library responsibilities
+
+| Library | Role |
+|---|---|
+| CUDA Runtime | Device/context management, allocations, streams, events and async copies |
+| cuBLAS / cuBLASLt | Dense GEMM, mixed precision and supported quantized matrix products |
+| CUTLASS | Custom Tensor Core GEMM and fused kernels for H3-specific layouts/dtypes |
+| CUB / CCCL | Reductions, scans and device-side utility primitives |
+| cuDNN (optional) | Optimized 2D/3D convolutions and normalization where benchmarks justify it |
+| cuFFT (optional) | Only if the audio path requires FFT-based transforms |
+| Custom CUDA kernels | H3 RoPE, multimodal packing, attention masks, quantized dequantization and operations not covered efficiently by vendor libraries |
+
+Compile the CUDA kernels into the DLL. Avoid runtime NVRTC compilation in the first release; it complicates deployment and adds another runtime dependency. CUDA Graph capture can be introduced later for stable repeated denoising shapes.
+
+TensorRT is not the primary execution engine. It may accelerate isolated, well-supported subgraphs after correctness is established, but H3's multimodal sequence packing, dynamic reference inputs and custom attention behavior must not be forced into a TensorRT graph prematurely.
+
+### Execution milestones
+
+- **M0 — CUDA smoke test:** enumerate devices and pass cuBLAS SGEMM. This is the current backend target.
+- **M1 — Tensor foundation:** map safetensors payloads, validate tensor shapes/dtypes/offsets, implement device buffers and host-pinned staging.
+- **M2 — Numeric primitives:** compare CUDA implementations of RMSNorm, RoPE, SiLU/SwiGLU, reductions, BF16/FP16/FP8/INT8 conversions and GEMM against CPU reference vectors.
+- **M3 — Text encoder:** load and execute the Qwen3-VL component block-by-block, including attention and tokenizer parity.
+- **M4 — H3 transformer:** reproduce one Omni Transformer block, then the full stack, with deterministic latent/tensor comparisons.
+- **M5 — VAEs and sampler:** validate visual/audio encode/decode and the exact distilled sampling loop.
+- **M6 — End-to-end tasks:** FL2VA first, then Ref2VA, followed by output synchronization and packaging.
+
+Each milestone must have numerical tests and a clear pass/fail criterion. UI controls must remain disabled until the corresponding backend capability exists.
