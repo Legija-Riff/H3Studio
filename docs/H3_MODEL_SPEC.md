@@ -119,3 +119,36 @@ Do not advertise RTX 3060 inference as supported until the complete model can ex
 9. Ref2VA reference conditioning and end-to-end output.
 
 No UI control should claim model loading or generation until the corresponding native milestone passes.
+
+## Transformer execution semantics verified against the reference implementation
+
+The upstream Diffusers transformer implementation at https://github.com/huggingface/diffusers/blob/main/src/diffusers/models/transformers/transformer_minimax_h3.py establishes additional details that are essential for a correct port:
+
+- It runs one packed 1-D sequence containing text, conditioning image/video rows, audio rows and generated video rows.
+- It uses full self-attention over that packed sequence; there is no cross-attention.
+- Each row carries a modality tag: 0 = video, 1 = text, 2 = audio.
+- AdaLN modulation is selected by the pair (timestep, modality). Each transformer block has six modulation values: shift/scale/gate for attention and shift/scale/gate for the FFN.
+- The block order is pre-RMSNorm, AdaLN-modulated self-attention plus gated residual, then pre-RMSNorm, AdaLN-modulated SwiGLU FFN plus gated residual.
+- Q and K have per-head RMSNorm before rotary embedding.
+- Rotary position encoding uses three axes (time, height, width) over the packed positions. The configured 16 frequency values per axis are concatenated and duplicated; 96 channels of each 128-channel attention head are rotary-encoded.
+- The attention inner width is 56 × 128 = 7,168, which is larger than the 5,376-channel residual stream. Do not assume inner width equals hidden size.
+- Text tokens pass through a two-layer token refiner before the multimodal sequence is assembled.
+- Video and audio have distinct input projections and output heads; conditioning rows must be masked out of the scheduler update by the caller.
+
+These semantics are the implementation contract. A generic transformer block with ordinary cross-attention is not equivalent.
+
+## Scheduler semantics verified against the reference implementation
+
+The upstream scheduler implementation is at https://github.com/huggingface/diffusers/blob/main/src/diffusers/schedulers/scheduling_minimax_h3.py.
+
+It is a dedicated rectified-flow Euler scheduler, not a drop-in FlowMatchEulerDiscreteScheduler:
+
+- The transformer predicts a data-ward velocity. The clean estimate is x0 = xt + sigma × velocity (plus sign).
+- H3 timesteps are t = 1 - sigma, with t = 1 representing clean data.
+- The base sigma grid is linspace(1, 0, num_inference_steps), including terminal zero.
+- The exponential shift is sigma' = shift × sigma / (1 + (shift - 1) × sigma).
+- The video schedule uses shift 12.0; the audio schedule uses shift 3.0.
+- Video and audio use separate scheduler instances and schedules.
+- The Euler update is evaluated in float32 for half-precision latents to preserve numerical parity.
+
+A scheduler port must be compared against reference vectors at every step. Reversing the velocity sign or using a conventional flow-matching timestep convention will produce incorrect output even if the transformer weights and tensor shapes are correct.
