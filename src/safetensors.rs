@@ -41,6 +41,10 @@ fn dtype_bytes(dtype: &str) -> Option<u64> {
 /// Tensor payload bytes are never deserialized, executed, or copied into memory.
 pub fn inspect(path: &Path) -> Result<Inspection> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    inspect_file(&mut file)
+}
+
+fn inspect_file(file: &mut File) -> Result<Inspection> {
     let file_len = file.metadata()?.len();
     if file_len < 8 { bail!("file is shorter than the 8-byte safetensors header prefix"); }
 
@@ -143,8 +147,8 @@ pub fn inspect(path: &Path) -> Result<Inspection> {
 impl MappedSafetensors {
     /// Maps a validated checkpoint into virtual memory. Payload pages are faulted in by the OS only when accessed.
     pub fn open(path: &Path) -> Result<Self> {
-        let inspection = inspect(path)?;
-        let file = File::open(path).with_context(|| format!("mapping {}", path.display()))?;
+        let mut file = File::open(path).with_context(|| format!("opening for memory mapping {}", path.display()))?;
+        let inspection = inspect_file(&mut file)?;
         let map = unsafe { MmapOptions::new().map(&file) }
             .with_context(|| format!("memory-mapping {}", path.display()))?;
         if map.len() as u64 != file.metadata()?.len() {
