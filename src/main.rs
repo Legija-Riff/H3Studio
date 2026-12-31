@@ -241,19 +241,12 @@ mod model_root_selection_tests {
     use super::*;
 
     #[test]
-    fn transformer_component_selection_matches_pipeline() {
-        assert!(H3Studio::is_expected_transformer_component(
-            std::path::Path::new("transformer"), Architecture::Fl2va,
-        ));
-        assert!(!H3Studio::is_expected_transformer_component(
-            std::path::Path::new("transformer_ref"), Architecture::Fl2va,
-        ));
-        assert!(H3Studio::is_expected_transformer_component(
-            std::path::Path::new("transformer_ref"), Architecture::Ref2va,
-        ));
-        assert!(!H3Studio::is_expected_transformer_component(
-            std::path::Path::new("transformer"), Architecture::Ref2va,
-        ));
+    fn transformer_component_candidates_cover_official_and_wangp_layouts() {
+        assert!(Architecture::Fl2va.transformer_config_candidates().contains(&"FL2VA/transformer/config.json"));
+        assert!(Architecture::Fl2va.transformer_config_candidates().contains(&"transformer/config.json"));
+        assert!(Architecture::Ref2va.transformer_config_candidates().contains(&"Ref2VA/transformer/config.json"));
+        assert!(Architecture::Ref2va.transformer_config_candidates().contains(&"transformer/config.json"));
+        assert!(Architecture::Ref2va.transformer_config_candidates().contains(&"transformer_ref/config.json"));
     }
 }
 
