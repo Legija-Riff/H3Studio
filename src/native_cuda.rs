@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use libloading::Library;
-use std::{ffi::{c_char, CStr}, path::PathBuf};
+use std::ffi::{c_char, CStr};
 
 #[repr(C)]
 struct DeviceInfo {
@@ -21,7 +21,6 @@ type AbiVersion = unsafe extern "C" fn() -> u32;
 
 pub struct NativeCuda {
     _library: Library,
-    get_device_info: GetDeviceInfo,
     self_test: SelfTest,
     last_error: LastError,
     device_count: i32,
@@ -77,7 +76,6 @@ impl NativeCuda {
 
             Ok(Self {
                 _library: library,
-                get_device_info,
                 self_test,
                 last_error,
                 device_count: count,
