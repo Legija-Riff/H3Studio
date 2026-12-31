@@ -406,6 +406,47 @@ mod tests {
     }
 
     #[test]
+    fn parses_and_validates_h3_visual_vae_latent_statistics() {
+        let source = serde_json::json!({
+            "_class_name":"AutoencoderKLMiniMaxH3",
+            "in_channels":3, "out_channels":3, "latent_channels":24,
+            "block_out_channels":[128,256,256,512,512,1024],
+            "layers_per_block":2,
+            "spatial_downsample_factors":[2,2,2,2,1,1],
+            "temporal_downsample_factors":[1,2,2,1,1,1],
+            "norm_num_groups":32, "norm_eps":0.000001,
+            "spatial_padding_mode":"reflect",
+            "decoder_num_layers":36, "decoder_num_attention_heads":32,
+            "decoder_attention_head_dim":64, "decoder_num_register_tokens":4,
+            "decoder_ffn_mult":4, "decoder_rope_theta":100.0,
+            "decoder_rope_dim_ratio":0.75, "decoder_norm_eps":0.00001,
+            "clip_length":17, "token_drop":3,
+            "latents_mean":vec![0.0;24], "latents_std":vec![1.0;24]
+        }).to_string();
+        let config = H3VisualVaeConfig::from_json(&source).unwrap();
+        assert_eq!(config.latents_mean.len(), 24);
+        assert_eq!(config.latents_std, vec![1.0;24]);
+    }
+
+    #[test]
+    fn parses_and_validates_h3_audio_vae_latent_statistics() {
+        let source = serde_json::json!({
+            "_class_name":"AutoencoderKLMiniMaxH3Audio",
+            "encoder_dim":64, "encoder_rates":[2,4,4,5,5],
+            "latent_dim":2048, "latent_channels":32, "decoder_dim":1024,
+            "decoder_rates":[5,5,2,2,2,2,2],
+            "decoder_kernel_sizes":[9,9,4,4,4,4,4],
+            "num_attention_heads":8, "resblock_kernel_sizes":[3,7,11],
+            "resblock_dilation_sizes":[[1,3,5],[1,3,5],[1,3,5]],
+            "sampling_rate":32000,
+            "latents_mean":vec![0.0;32], "latents_std":vec![1.0;32]
+        }).to_string();
+        let config = H3AudioVaeConfig::from_json(&source).unwrap();
+        assert_eq!(config.latents_mean.len(), 32);
+        assert_eq!(config.latents_std, vec![1.0;32]);
+    }
+
+    #[test]
     fn rejects_wrong_class_and_unsupported_patch_layout() {
         assert!(H3TransformerConfig::from_json(r#"{"_class_name":"Other"}"#).is_err());
         let unsupported = OFFICIAL_CONFIG.replace("[1,2,2]", "[1,1,1]");
