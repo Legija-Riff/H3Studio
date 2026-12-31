@@ -1012,17 +1012,31 @@ impl NativeCuda {
             }
         }
 
+        // These conditioning tensors are identical for every block. Upload once
+        // rather than repeating two host-to-device transfers per transformer layer.
+        let timestep_tensor = self.upload_f32_values(
+            timesteps, vec![timesteps.len() as u64], ordinal, "H3 stack timesteps",
+        )?;
+        let modality_tensor = self.upload_i32_values(
+            modality_tags, vec![modality_tags.len() as u64], ordinal, "H3 stack modality tags",
+        )?;
+
         let mut current = hidden_a;
         for layer_index in 0..layer_count {
             let next = if current.handle == hidden_a.handle { hidden_b } else { hidden_a };
-            // The weight set is intentionally scoped to this iteration. Its DeviceTensor
-            // fields are dropped before the next layer is uploaded.
+            // The weight set and generated modulation are intentionally scoped to this
+            // iteration. They are dropped before the next layer is uploaded.
             let weights = self.load_original_transformer_block_weights(
                 checkpoint, layer_index, ordinal, hidden_size, heads, ffn_size, qkv_layout,
             )?;
-            self.run_pruned_transformer_block(
-                &weights, table, current, positions, next, timesteps, modality_tags,
-                epsilon, rope_theta,
+            let modulation = self.generate_pruned_adaln_from_device(
+                &weights, table, &timestep_tensor, &modality_tensor, timesteps.len(),
+            )?;
+            self.run_transformer_block(
+                &weights, current,
+                &modulation.shift_msa, &modulation.scale_msa, &modulation.gate_msa,
+                &modulation.shift_mlp, &modulation.scale_mlp, &modulation.gate_mlp,
+                positions, next, timesteps.len(), epsilon, rope_theta,
             )?;
             current = next;
         }
