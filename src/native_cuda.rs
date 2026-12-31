@@ -25,6 +25,7 @@ type BufferDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 
 pub struct NativeCuda {
     _library: Library,
@@ -37,6 +38,7 @@ pub struct NativeCuda {
     sgemm_f32: SgemmF32,
     gemm_bf16: GemmBf16,
     rmsnorm_bf16: RmsNormBf16,
+    swiglu_bf16: SwiGluBf16,
     device_count: i32,
     device_report: String,
 }
@@ -58,7 +60,7 @@ impl NativeCuda {
             let library = Library::new(&path).with_context(|| format!("loading {}", path.display()))?;
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0002 {
+            if version != 0x0001_0003 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -72,13 +74,14 @@ impl NativeCuda {
             let sgemm_f32: SgemmF32 = *library.get(b"h3_cuda_sgemm_f32\0")?;
             let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
             let rmsnorm_bf16: RmsNormBf16 = *library.get(b"h3_cuda_rmsnorm_bf16\0")?;
+            let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
 
             let mut count = 0;
             let status = get_count(&mut count);
             if status != 0 {
                 return Err(anyhow!("CUDA device enumeration failed ({status}): {}", read_error(last_error)));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.2\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.3\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -106,6 +109,7 @@ impl NativeCuda {
                 sgemm_f32,
                 gemm_bf16,
                 rmsnorm_bf16,
+                swiglu_bf16,
                 device_count: count,
                 device_report: report,
             })
@@ -227,6 +231,38 @@ impl NativeCuda {
         let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
         if max_error > 0.01 { return Err(anyhow!("BF16 RMSNorm mismatch: expected {expected:?}, received {actual:?}")); }
         Ok(format!("PASS — native BF16 RMSNorm on GPU; output {actual:?}; max error {max_error:.6}"))
+    }
+
+    pub fn swiglu_test(&self) -> Result<String> {
+        if self.device_count == 0 { return Err(anyhow!("no CUDA-capable GPU was found")); }
+        fn bf16(value: f32) -> u16 { let bits = value.to_bits(); ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16 }
+        fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
+        let input_host = [bf16(1.0), bf16(2.0), bf16(3.0), bf16(4.0), bf16(0.0), bf16(1.0), bf16(2.0), bf16(-1.0)];
+        let mut output_host = [0u16; 4];
+        let input_bytes = std::mem::size_of_val(&input_host);
+        let output_bytes = std::mem::size_of_val(&output_host);
+        unsafe {
+            let input = (self.buffer_create)(0, input_bytes);
+            if input.is_null() { return Err(anyhow!("SwiGLU input allocation failed: {}", read_error(self.last_error))); }
+            let output = (self.buffer_create)(0, output_bytes);
+            if output.is_null() { let error = read_error(self.last_error); (self.buffer_destroy)(input); return Err(anyhow!("SwiGLU output allocation failed: {error}")); }
+            let result = (|| -> Result<()> {
+                let status = (self.buffer_upload)(input, input_host.as_ptr().cast(), input_bytes);
+                if status != 0 { return Err(anyhow!("SwiGLU input upload failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.swiglu_bf16)(input, output, 1, 4);
+                if status != 0 { return Err(anyhow!("BF16 SwiGLU kernel failed ({status}): {}", read_error(self.last_error))); }
+                let status = (self.buffer_download)(output, output_host.as_mut_ptr().cast(), output_bytes);
+                if status != 0 { return Err(anyhow!("SwiGLU output download failed ({status}): {}", read_error(self.last_error))); }
+                Ok(())
+            })();
+            (self.buffer_destroy)(output); (self.buffer_destroy)(input);
+            result?;
+        }
+        let actual = output_host.map(from_bf16);
+        let expected = [0.0, 2.0 / (1.0 + (-1.0f32).exp()), 6.0 / (1.0 + (-2.0f32).exp()), 4.0 / (1.0 + 1.0f32.exp())];
+        let max_error = actual.iter().zip(expected.iter()).map(|(got, want)| (got - want).abs()).fold(0.0f32, f32::max);
+        if max_error > 0.02 { return Err(anyhow!("BF16 SwiGLU mismatch: expected {expected:?}, received {actual:?}")); }
+        Ok(format!("PASS — native BF16 SwiGLU on GPU; output {actual:?}; max error {max_error:.6}"))
     }
 
     pub fn self_test(&self) -> Result<String> {
