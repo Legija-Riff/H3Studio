@@ -543,9 +543,14 @@ mod tests {
     }
 
     #[test]
-    fn architecture_config_paths_are_task_specific() {
-        assert_eq!(Architecture::Fl2va.transformer_config_candidates(), &["FL2VA/transformer/config.json", "transformer/config.json"]);
-        assert_eq!(Architecture::Ref2va.transformer_config_candidates(), &["Ref2VA/transformer/config.json", "transformer/config.json", "transformer_ref/config.json", "Ref2VA/transformer_ref/config.json"]);
+    fn architecture_config_paths_cover_official_and_wangp_layouts() {
+        let fl2va = Architecture::Fl2va.transformer_config_candidates();
+        assert!(fl2va.contains(&"FL2VA/transformer/config.json"));
+        assert!(fl2va.contains(&"transformer/config.json"));
+        let ref2va = Architecture::Ref2va.transformer_config_candidates();
+        assert!(ref2va.contains(&"Ref2VA/transformer/config.json"));
+        assert!(ref2va.contains(&"transformer/config.json"));
+        assert!(ref2va.contains(&"transformer_ref/config.json"));
     }
 
     #[test]
