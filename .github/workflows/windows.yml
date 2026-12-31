@@ -90,6 +90,16 @@ jobs:
           Get-Item $dll | Select-Object FullName, Length
       - name: Stage portable CUDA runtime
         run: cmake --install build/native --config Release --prefix dist/native
+      - name: Verify CUDA runtime dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $required = @("h3_cuda.dll", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")
+          foreach ($name in $required) {
+            $file = Get-ChildItem "dist/native" -Recurse -File -Filter $name | Select-Object -First 1
+            if (!$file) { throw "Portable CUDA package is missing required dependency: $name" }
+            Write-Host "$($file.FullName) ($($file.Length) bytes)"
+          }
       - name: Assemble standalone Windows package
         shell: pwsh
         run: |
@@ -98,6 +108,14 @@ jobs:
           New-Item -ItemType Directory -Force -Path $app | Out-Null
           Copy-Item "target/release/h3-studio.exe" $app
           Copy-Item "dist/native/*" $app -Recurse -Force
+          $vswhere = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products "*" -property installationPath
+            if ($vs) {
+              $crt = Get-ChildItem (Join-Path $vs "VC\Redist\MSVC") -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "x64\Microsoft.VC143.CRT" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+              if ($crt) { Copy-Item (Join-Path $crt "*.dll") $app -Force }
+            }
+          }
           Copy-Item "README.md" $app
           Compress-Archive -Path "$app/*" -DestinationPath "dist/H3Studio-win-x64.zip" -Force
       - name: Upload standalone package
