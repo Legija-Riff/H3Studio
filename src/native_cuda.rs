@@ -869,6 +869,9 @@ impl NativeCuda {
         if hidden_size == 0 || hidden_size > 8192 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
             return Err(anyhow!("invalid H3 transformer dimensions: hidden={hidden_size}, heads={heads}, ffn={ffn_size}"));
         }
+        if !epsilon.is_finite() || epsilon <= 0.0 || !rope_theta.is_finite() || rope_theta <= 0.0 {
+            return Err(anyhow!("invalid H3 normalization epsilon or RoPE theta"));
+        }
         if timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
             return Err(anyhow!("pruned H3 stack timesteps must be finite values in [0,1]"));
         }
