@@ -97,7 +97,6 @@ int h3_cuda_cublas_self_test(int ordinal, float* max_absolute_error) {
         return -1;
     }
 
-    int result = 0;
     cublasHandle_t handle = nullptr;
     float *device_a = nullptr, *device_b = nullptr, *device_c = nullptr;
     const float a[4] = {1.f, 2.f, 3.f, 4.f};
@@ -264,7 +263,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010001u;
+    return 0x00010002u;
 }
 
 }
