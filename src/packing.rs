@@ -140,6 +140,15 @@ mod tests {
         let bad_shape = [H3TokenSegment { modality: H3Modality::Audio, hidden_bf16: &hidden, timesteps: &time, positions: &position, scheduler_update: &[false] }];
         assert!(PackedH3Sequence::pack(1, &bad_shape).is_err());
 
+        let bad_mask = [H3TokenSegment {
+            modality: H3Modality::Text,
+            hidden_bf16: &hidden[..1],
+            timesteps: &time,
+            positions: &position,
+            scheduler_update: &[],
+        }];
+        assert!(PackedH3Sequence::pack(1, &bad_mask).is_err());
+
         let nan_time = [f32::NAN];
         let bad_time = [H3TokenSegment { modality: H3Modality::Text, hidden_bf16: &hidden[..1], timesteps: &nan_time, positions: &position, scheduler_update: &[false] }];
         assert!(PackedH3Sequence::pack(1, &bad_time).is_err());
@@ -158,7 +167,8 @@ mod tests {
         let hidden = vec![0x3f80u16; 4097];
         let times = vec![0.5f32; 4097];
         let positions = vec![[0, 0, 0]; 4097];
-        let segment = [H3TokenSegment { modality: H3Modality::Video, hidden_bf16: &hidden, timesteps: &times, positions: &positions, scheduler_update: &vec![true; 4097] }];
+        let update = vec![true; 4097];
+        let segment = [H3TokenSegment { modality: H3Modality::Video, hidden_bf16: &hidden, timesteps: &times, positions: &positions, scheduler_update: &update }];
         assert!(PackedH3Sequence::pack(1, &segment).is_err());
     }
 }
