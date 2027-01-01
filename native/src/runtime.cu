@@ -184,6 +184,56 @@ __global__ void gated_residual_bf16_kernel(const __nv_bfloat16* residual, const 
     output[index] = __float2bfloat16_rn(__bfloat162float(residual[index]) + __bfloat162float(gated));
 }
 
+
+__global__ void convrot_rotate_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* rotated, int rows, int columns, int group_size) {
+    const int row = static_cast<int>(blockIdx.y), group = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
+    __shared__ float values[256];
+    if (tid < group_size) values[tid] = __bfloat162float(input[static_cast<size_t>(row) * columns + group * group_size + tid]);
+    __syncthreads();
+    for (int stride = 1; stride < group_size; stride *= 4) {
+        if (tid < group_size) {
+            const int base = (tid / (4 * stride)) * (4 * stride) + (tid % stride);
+            const int lane = (tid / stride) % 4;
+            const float sum = ((values[base] + values[base + stride]) + values[base + 2 * stride]) + values[base + 3 * stride];
+            const float next = sum - 2.0f * values[base + (3 - lane) * stride];
+            __syncthreads();
+            values[tid] = next;
+        }
+        __syncthreads();
+    }
+    if (tid < group_size) rotated[static_cast<size_t>(row) * columns + group * group_size + tid] =
+        __float2bfloat16_rn(values[tid] * rsqrtf(static_cast<float>(group_size)));
+}
+__global__ void convrot_quantize_bf16_kernel(const __nv_bfloat16* input, int8_t* quantized, float* scales, int rows, int columns) {
+    const int row = static_cast<int>(blockIdx.y), block = static_cast<int>(blockIdx.x), tid = static_cast<int>(threadIdx.x);
+    __shared__ float maximum;
+    const size_t index = static_cast<size_t>(row) * columns + block * 64 + tid;
+    const float value = __bfloat162float(input[index]);
+    if (tid == 0) maximum = 0.0f;
+    __syncthreads();
+    atomicMax(reinterpret_cast<int*>(&maximum), __float_as_int(fabsf(value)));
+    __syncthreads();
+    const float scale = maximum > 0.0f ? maximum / 127.0f : 1.0f;
+    if (tid == 0) scales[static_cast<size_t>(row) * (columns / 64) + block] = scale;
+    quantized[index] = static_cast<int8_t>(max(-127, min(127, __float2int_rn(value / scale))));
+}
+__global__ void convrot_int8_gemm_bf16_kernel(const int8_t* activations, const float* activation_scales,
+    const int8_t* weights, const float* weight_scales, __nv_bfloat16* output, int rows, int columns, int out_features) {
+    const int row = static_cast<int>(blockIdx.y), out = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (out >= out_features) return;
+    float sum = 0.0f;
+    const int blocks = columns / 64;
+    for (int block = 0; block < blocks; ++block) {
+        int partial = 0;
+        const int base = block * 64;
+        for (int k = 0; k < 64; ++k)
+            partial += static_cast<int>(activations[static_cast<size_t>(row) * columns + base + k]) *
+                       static_cast<int>(weights[static_cast<size_t>(out) * columns + base + k]);
+        sum += static_cast<float>(partial) * activation_scales[static_cast<size_t>(row) * blocks + block];
+    }
+    output[static_cast<size_t>(row) * out_features + out] = __float2bfloat16_rn(sum * weight_scales[out]);
+}
+
 int fail_cuda(cudaError_t status, const char* operation) {
     if (status == cudaSuccess) return 0;
     last_error = std::string(operation) + ": " + cudaGetErrorString(status);
@@ -796,5 +846,47 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     cleanup();
     last_error.clear();
     return 0;
+
+int h3_cuda_linear_convrot_bf16(void* opaque_input, void* opaque_weight, void* opaque_scale, void* opaque_output,
+    int rows, int in_features, int out_features, int group_size) {
+    auto* input = static_cast<DeviceBuffer*>(opaque_input); auto* weight = static_cast<DeviceBuffer*>(opaque_weight);
+    auto* scale = static_cast<DeviceBuffer*>(opaque_scale); auto* output = static_cast<DeviceBuffer*>(opaque_output);
+    if (!input || !weight || !scale || !output || rows <= 0 || in_features <= 0 || out_features <= 0 ||
+        (group_size != 16 && group_size != 64 && group_size != 256) || in_features % group_size || in_features % 64) {
+        last_error = "invalid ConvRot INT8 linear arguments or dimensions"; return -1;
+    }
+    const size_t input_bytes = static_cast<size_t>(rows) * in_features * sizeof(uint16_t);
+    const size_t weight_bytes = static_cast<size_t>(out_features) * in_features;
+    const size_t scale_bytes = static_cast<size_t>(out_features) * sizeof(float);
+    const size_t output_bytes = static_cast<size_t>(rows) * out_features * sizeof(uint16_t);
+    if (input->ordinal != weight->ordinal || input->ordinal != scale->ordinal || input->ordinal != output->ordinal ||
+        input->bytes < input_bytes || weight->bytes < weight_bytes || scale->bytes < scale_bytes || output->bytes < output_bytes) {
+        last_error = "ConvRot INT8 buffers have mismatched devices or insufficient capacity"; return -1;
+    }
+    const int ordinal = input->ordinal;
+    if (const int error = fail_cuda(cudaSetDevice(ordinal), "cudaSetDevice")) return error;
+    DeviceBuffer rotated{}, quantized{}, activation_scales{};
+    const size_t activation_bytes = static_cast<size_t>(rows) * in_features;
+    const size_t block_scales_bytes = static_cast<size_t>(rows) * (in_features / 64) * sizeof(float);
+    auto cleanup = [&]() { if (rotated.data) cudaFree(rotated.data); if (quantized.data) cudaFree(quantized.data); if (activation_scales.data) cudaFree(activation_scales.data); };
+    if (const int error = fail_cuda(cudaMalloc(&rotated.data, input_bytes), "ConvRot rotated activation allocation")) { cleanup(); return error; }
+    if (const int error = fail_cuda(cudaMalloc(&quantized.data, activation_bytes), "ConvRot quantized activation allocation")) { cleanup(); return error; }
+    if (const int error = fail_cuda(cudaMalloc(&activation_scales.data, block_scales_bytes), "ConvRot activation scale allocation")) { cleanup(); return error; }
+    convrot_rotate_bf16_kernel<<<dim3(in_features / group_size, rows), group_size>>>(
+        static_cast<const __nv_bfloat16*>(input->data), static_cast<__nv_bfloat16*>(rotated.data), rows, in_features, group_size);
+    if (const int error = fail_cuda(cudaGetLastError(), "ConvRot rotation launch")) { cleanup(); return error; }
+    convrot_quantize_bf16_kernel<<<dim3(in_features / 64, rows), 64>>>(
+        static_cast<const __nv_bfloat16*>(rotated.data), static_cast<int8_t*>(quantized.data),
+        static_cast<float*>(activation_scales.data), rows, in_features);
+    if (const int error = fail_cuda(cudaGetLastError(), "ConvRot activation quantization launch")) { cleanup(); return error; }
+    convrot_int8_gemm_bf16_kernel<<<dim3((out_features + 127) / 128, rows), 128>>>(
+        static_cast<const int8_t*>(quantized.data), static_cast<const float*>(activation_scales.data),
+        static_cast<const int8_t*>(weight->data), static_cast<const float*>(scale->data),
+        static_cast<__nv_bfloat16*>(output->data), rows, in_features, out_features);
+    if (const int error = fail_cuda(cudaGetLastError(), "ConvRot INT8 GEMM launch")) { cleanup(); return error; }
+    const int sync_error = fail_cuda(cudaDeviceSynchronize(), "ConvRot INT8 GEMM synchronize");
+    cleanup(); if (sync_error) return sync_error; last_error.clear(); return 0;
+}
+
 }
 

@@ -38,6 +38,7 @@ type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32,
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
+type LinearConvRotBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32, i32) -> i32;
 type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
@@ -77,6 +78,7 @@ struct TransformerBlockArgs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceElementType {
     Bf16,
+    I8,
     F32,
     I32,
 }
@@ -306,6 +308,7 @@ pub struct NativeCuda {
     gemm_bf16: GemmBf16,
     linear_f32: LinearF32,
     linear_bf16: LinearBf16,
+    linear_convrot_bf16: LinearConvRotBf16,
     rmsnorm_bf16: RmsNormBf16,
     swiglu_bf16: SwiGluBf16,
     rope_3axis_bf16: Rope3AxisBf16,
@@ -370,6 +373,7 @@ impl NativeCuda {
             let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
             let linear_f32: LinearF32 = *library.get(b"h3_cuda_linear_f32\0")?;
             let linear_bf16: LinearBf16 = *library.get(b"h3_cuda_linear_bf16\0")?;
+            let linear_convrot_bf16: LinearConvRotBf16 = *library.get(b"h3_cuda_linear_convrot_bf16\0")?;
             let rmsnorm_bf16: RmsNormBf16 = *library.get(b"h3_cuda_rmsnorm_bf16\0")?;
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
@@ -415,6 +419,7 @@ impl NativeCuda {
                 gemm_bf16,
                 linear_f32,
                 linear_bf16,
+                linear_convrot_bf16,
                 rmsnorm_bf16,
                 swiglu_bf16,
                 rope_3axis_bf16,
@@ -439,6 +444,7 @@ impl NativeCuda {
         if bytes.is_empty() { return Err(anyhow!("tensor {label} has an empty payload")); }
         let element_bytes = match element_type {
             DeviceElementType::Bf16 => 2usize,
+            DeviceElementType::I8 => 1usize,
             DeviceElementType::F32 | DeviceElementType::I32 => 4usize,
         };
         let expected_bytes = shape.iter().try_fold(element_bytes, |size, &dimension| {
@@ -512,6 +518,32 @@ impl NativeCuda {
 
     fn upload_f32_payload(&self, bytes: &[u8], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
         self.upload_payload(bytes, shape, ordinal, label, DeviceElementType::F32)
+    }
+
+
+    pub fn upload_int8_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32) -> Result<DeviceTensor> {
+        let info = checkpoint.tensor_info(name).with_context(|| format!("tensor {name} does not exist in the selected checkpoint"))?;
+        if info.dtype != "I8" { return Err(anyhow!("tensor {name} must be I8, found {}", info.dtype)); }
+        self.upload_payload(checkpoint.tensor_bytes(name)?, info.shape.clone(), ordinal, name, DeviceElementType::I8)
+    }
+
+    pub fn upload_convrot_scale(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32, rows: usize) -> Result<DeviceTensor> {
+        let info = checkpoint.tensor_info(name).with_context(|| format!("tensor {name} does not exist in the selected checkpoint"))?;
+        let count = info.shape.iter().try_fold(1usize, |n,d| n.checked_mul(*d as usize)).ok_or_else(|| anyhow!("scale shape overflow"))?;
+        if info.dtype != "F32" || count != rows { return Err(anyhow!("ConvRot scale {name} must contain exactly {rows} FP32 row scales")); }
+        self.upload_f32_payload(checkpoint.tensor_bytes(name)?, vec![rows as u64], ordinal, name)
+    }
+
+    pub fn linear_convrot_bf16(&self, input: &DeviceTensor, weight: &DeviceTensor, scale: &DeviceTensor, output: &DeviceTensor, rows: usize, in_features: usize, out_features: usize, group_size: usize) -> Result<()> {
+        if input.element_type != DeviceElementType::Bf16 || weight.element_type != DeviceElementType::I8 ||
+            scale.element_type != DeviceElementType::F32 || output.element_type != DeviceElementType::Bf16 {
+            return Err(anyhow!("ConvRot linear requires BF16 input/output, INT8 weights and FP32 scales"));
+        }
+        let cv = |v: usize, label: &str| i32::try_from(v).map_err(|_| anyhow!("{label} exceeds native CUDA integer range"));
+        let status = unsafe { (self.linear_convrot_bf16)(input.handle, weight.handle, scale.handle, output.handle,
+            cv(rows,"rows")?, cv(in_features,"in_features")?, cv(out_features,"out_features")?, cv(group_size,"group_size")?) };
+        if status != 0 { return Err(anyhow!("native ConvRot INT8 linear failed ({status}): {}", unsafe { read_error(self.last_error) })); }
+        Ok(())
     }
 
     pub fn upload_f32_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32) -> Result<DeviceTensor> {
