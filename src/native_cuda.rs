@@ -2070,7 +2070,10 @@ impl NativeCuda {
                 handles.push(output);
                 let args = TransformerBlockArgs {
                     hidden, norm1_weight: norm1, shift_msa, scale_msa, gate_msa,
-                    q_weight, k_weight, v_weight, q_norm_weight: q_norm, k_norm_weight: k_norm,
+                    q_weight, k_weight, v_weight,
+                    q_weight_scale: std::ptr::null_mut(), k_weight_scale: std::ptr::null_mut(), v_weight_scale: std::ptr::null_mut(),
+                    out_weight_scale: std::ptr::null_mut(), ffn_in_weight_scale: std::ptr::null_mut(), ffn_out_weight_scale: std::ptr::null_mut(), convrot_mask: 0,
+                    q_norm_weight: q_norm, k_norm_weight: k_norm,
                     positions: position_buffer, out_weight, norm2_weight: norm2,
                     shift_mlp, scale_mlp, gate_mlp, ffn_in_weight: ffn_in, ffn_out_weight: ffn_out,
                     output, tokens: TOKENS as i32, hidden_size: HIDDEN as i32, heads: HEADS as i32,
