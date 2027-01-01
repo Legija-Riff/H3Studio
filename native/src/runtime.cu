@@ -846,6 +846,7 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     cleanup();
     last_error.clear();
     return 0;
+}
 
 int h3_cuda_linear_convrot_bf16(void* opaque_input, void* opaque_weight, void* opaque_scale, void* opaque_output,
     int rows, int in_features, int out_features, int group_size) {
