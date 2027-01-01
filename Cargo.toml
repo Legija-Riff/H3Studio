@@ -11,6 +11,7 @@ memmap2 = "0.9"
 libloading = "0.8"
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
 
 [build-dependencies]
 winres = "0.1"

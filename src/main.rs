@@ -83,6 +83,7 @@ struct H3Studio {
     preview_texture_path: Option<PathBuf>,
     reference_thumbnails: HashMap<PathBuf, egui::TextureHandle>,
     preparation_report: String,
+    text_conditioning_report: String,
     model_root: Option<PathBuf>,
     model_config_architecture: Option<Architecture>,
     model_config_report: String,
@@ -151,6 +152,7 @@ impl Default for H3Studio {
             preview_texture_path: None,
             reference_thumbnails: HashMap::new(),
             preparation_report: "Model not loaded. Select components, then run Load components.".to_owned(),
+            text_conditioning_report: "Qwen3-VL text conditioning has not been executed.".to_owned(),
             model_root: None,
             model_config_architecture: None,
             model_config_report: "No official H3 model configuration loaded.".to_owned(),
@@ -349,6 +351,29 @@ impl H3Studio {
         self.mapped_vdn_module = load("Optional VDN module", &self.vdn_module_path);
         self.component_report = lines.join("\n");
         self.preparation_report = "Components indexed using memory-mapped safetensors. Tensor payloads remain file-backed; no VAE/text-encoder weights have been materialized on CPU or uploaded to CUDA. GGUF loading is not implemented.".to_owned();
+    }
+
+
+    fn run_text_conditioning(&mut self) {
+        let result=(||->anyhow::Result<String>{
+            let cuda=self.native_cuda.as_ref().ok_or_else(||anyhow::anyhow!("Native CUDA runtime is unavailable"))?;
+            let qwen_checkpoint=self.mapped_text_encoder.as_ref().ok_or_else(||anyhow::anyhow!("Qwen3-VL text encoder checkpoint is not memory-mapped"))?;
+            let h3_checkpoint=self.mapped_checkpoint.as_ref().ok_or_else(||anyhow::anyhow!("MiniMax H3 transformer checkpoint is not memory-mapped"))?;
+            let h3_config=&self.model_configs.as_ref().ok_or_else(||anyhow::anyhow!("Official H3 transformer config is not loaded"))?.transformer;
+            if self.prompt.trim().is_empty(){return Err(anyhow::anyhow!("Enter a prompt before running text conditioning"));}
+            let folder=self.text_encoder_path.as_ref().and_then(|p|p.parent()).ok_or_else(||anyhow::anyhow!("Text encoder checkpoint has no parent directory"))?;
+            let config_path=folder.join("config.json");
+            let tokenizer_path=folder.join("tokenizer.json");
+            let config_source=std::fs::read_to_string(&config_path).map_err(|e|anyhow::anyhow!("Reading {} failed: {e}",config_path.display()))?;
+            let qwen_config=qwen3_vl::Qwen3VlTextConfig::from_json(&config_source)?;
+            let tokenizer_path_string=tokenizer_path.to_string_lossy();
+            let tokenizer=tokenizers::Tokenizer::from_file(tokenizer_path_string.as_ref()).map_err(|e|anyhow::anyhow!("Loading Qwen tokenizer {} failed: {e}",tokenizer_path.display()))?;
+            let encoded=tokenizer.encode(self.prompt.as_str(),false).map_err(|e|anyhow::anyhow!("Qwen tokenization failed: {e}"))?;
+            let token_ids=encoded.get_ids();
+            let output=qwen3_vl::run_h3_text_prompt(cuda,qwen_checkpoint,&qwen_config,h3_checkpoint,h3_config,token_ids,0)?;
+            Ok(format!("QWEN3-VL + H3 TEXT CONDITIONING\nSUCCESS\nTokens: {}\nQwen architecture: {} hidden / {} layers / {} attention heads / {} KV heads\nH3 context: {:?} BF16\nGPU: 0\nThis validates the text-conditioning execution path only; video denoising and VAE decoding remain separate stages.",token_ids.len(),qwen_config.hidden_size,50,qwen_config.num_attention_heads,qwen_config.num_key_value_heads,output.shape))
+        })();
+        self.text_conditioning_report=match result{Ok(report)=>report,Err(error)=>format!("TEXT CONDITIONING FAILED\n{error:#}")};
     }
 
     fn prepare_inference_dry_run(&mut self) {
@@ -804,10 +829,12 @@ impl eframe::App for H3Studio {
                             ui.horizontal(|ui| {
                                 if ui.button("Load components").clicked() { self.load_components(); }
                                 if ui.button("Prepare inference").clicked() { self.prepare_inference_dry_run(); }
+                                if ui.button("Run Qwen3-VL + H3 text conditioning").clicked() { self.run_text_conditioning(); }
                                 ui.add_enabled(false, egui::Button::new("Generate video"));
                             });
                             ui.add_space(5.0);
                             ui.add(egui::TextEdit::multiline(&mut self.preparation_report).desired_rows(7).desired_width(ui.available_width()).interactive(true));
+                            ui.add(egui::TextEdit::multiline(&mut self.text_conditioning_report).desired_rows(5).desired_width(ui.available_width()).interactive(true));
                         });
                     });
                 });
