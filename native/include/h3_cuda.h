@@ -55,6 +55,10 @@ H3_CUDA_API int h3_cuda_linear_convrot_bf16(void* input, void* weight_i8, void* 
 H3_CUDA_API int h3_cuda_conv1d_f32(void* input, void* weight, void* bias, void* output, int batch, int in_channels, int out_channels, int input_length, int kernel_size, int stride, int padding, int dilation);
 H3_CUDA_API int h3_cuda_conv_transpose1d_f32(void* input, void* weight, void* bias, void* output, int batch, int in_channels, int out_channels, int input_length, int kernel_size, int stride, int padding, int dilation, int output_padding);
 
+H3_CUDA_API int h3_cuda_add_scaled_f32(void* a, void* b, void* output, size_t elements, float scale);
+H3_CUDA_API int h3_cuda_scale_f32(void* output, size_t elements, float scale);
+H3_CUDA_API int h3_cuda_clamp_f32(void* output, size_t elements, float minimum, float maximum);
+
 /* BigVGAN alias-free SnakeBeta: FP32 NCL tensors, alpha/beta [channels], filter [12]. */
 H3_CUDA_API int h3_cuda_aliasfree_snake_beta_f32(void* input, void* alpha, void* beta, void* filter, void* output, int batch, int channels, int length);
 

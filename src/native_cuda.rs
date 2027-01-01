@@ -38,6 +38,9 @@ type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32,
 type Conv1dF32 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32,i32,i32,i32,i32,i32)->i32;
 type ConvTranspose1dF32 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32,i32,i32,i32,i32,i32,i32)->i32;
 type AliasfreeSnakeBetaF32 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32)->i32;
+type AddScaledF32 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,usize,f32)->i32;
+type ScaleF32 = unsafe extern "C" fn(*mut c_void,usize,f32)->i32;
+type ClampF32 = unsafe extern "C" fn(*mut c_void,usize,f32,f32)->i32;
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
@@ -336,6 +339,9 @@ pub struct NativeCuda {
     conv1d_f32: Conv1dF32,
     conv_transpose1d_f32: ConvTranspose1dF32,
     aliasfree_snake_beta_f32: AliasfreeSnakeBetaF32,
+    add_scaled_f32: AddScaledF32,
+    scale_f32: ScaleF32,
+    clamp_f32: ClampF32,
     gemm_bf16: GemmBf16,
     linear_f32: LinearF32,
     linear_bf16: LinearBf16,
@@ -397,7 +403,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0012 {
+            if version != 0x0001_0013 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -413,6 +419,9 @@ impl NativeCuda {
             let conv1d_f32: Conv1dF32 = *library.get(b"h3_cuda_conv1d_f32\0")?;
             let conv_transpose1d_f32: ConvTranspose1dF32 = *library.get(b"h3_cuda_conv_transpose1d_f32\0")?;
             let aliasfree_snake_beta_f32: AliasfreeSnakeBetaF32 = *library.get(b"h3_cuda_aliasfree_snake_beta_f32\0")?;
+            let add_scaled_f32: AddScaledF32 = *library.get(b"h3_cuda_add_scaled_f32\0")?;
+            let scale_f32: ScaleF32 = *library.get(b"h3_cuda_scale_f32\0")?;
+            let clamp_f32: ClampF32 = *library.get(b"h3_cuda_clamp_f32\0")?;
             let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
             let linear_f32: LinearF32 = *library.get(b"h3_cuda_linear_f32\0")?;
             let linear_bf16: LinearBf16 = *library.get(b"h3_cuda_linear_bf16\0")?;
@@ -441,7 +450,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.18\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.19\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -471,6 +480,9 @@ impl NativeCuda {
                 conv1d_f32,
                 conv_transpose1d_f32,
                 aliasfree_snake_beta_f32,
+                add_scaled_f32,
+                scale_f32,
+                clamp_f32,
                 gemm_bf16,
                 linear_f32,
                 linear_bf16,
@@ -882,6 +894,24 @@ impl NativeCuda {
         if input.shape!=vec![batch as u64,channels as u64,length as u64]||output.shape!=input.shape||alpha.shape!=vec![channels as u64]||beta.shape!=vec![channels as u64]||filter.shape!=vec![12]{return Err(anyhow!("alias-free SnakeBeta tensor shapes do not match [batch,channels,length], per-channel alpha/beta and 12-tap filter"));}
         let status=unsafe{(self.aliasfree_snake_beta_f32)(input.handle,alpha.handle,beta.handle,filter.handle,output.handle,i32::try_from(batch)?,i32::try_from(channels)?,i32::try_from(length)?)};
         if status!=0{return Err(anyhow!("CUDA alias-free SnakeBeta failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+
+
+
+    pub fn run_add_scaled_f32(&self,a:&DeviceTensor,b:&DeviceTensor,output:&DeviceTensor,elements:usize,scale:f32)->Result<()> {
+        if elements==0||!scale.is_finite()||[a,b,output].iter().any(|t|t.element_type!=DeviceElementType::F32||t.ordinal!=a.ordinal||t.bytes<elements*4){return Err(anyhow!("invalid FP32 scaled-add tensors or dimensions"));}
+        let status=unsafe{(self.add_scaled_f32)(a.handle,b.handle,output.handle,elements,scale)};
+        if status!=0{return Err(anyhow!("CUDA FP32 scaled add failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    pub fn run_scale_f32(&self,output:&DeviceTensor,elements:usize,scale:f32)->Result<()> {
+        if output.element_type!=DeviceElementType::F32||elements==0||output.bytes<elements*4||!scale.is_finite(){return Err(anyhow!("invalid FP32 scale tensor or dimensions"));}
+        let status=unsafe{(self.scale_f32)(output.handle,elements,scale)};
+        if status!=0{return Err(anyhow!("CUDA FP32 scale failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    pub fn run_clamp_f32(&self,output:&DeviceTensor,elements:usize,minimum:f32,maximum:f32)->Result<()> {
+        if output.element_type!=DeviceElementType::F32||elements==0||output.bytes<elements*4||!minimum.is_finite()||!maximum.is_finite()||minimum>maximum{return Err(anyhow!("invalid FP32 clamp tensor or bounds"));}
+        let status=unsafe{(self.clamp_f32)(output.handle,elements,minimum,maximum)};
+        if status!=0{return Err(anyhow!("CUDA FP32 clamp failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
 
 

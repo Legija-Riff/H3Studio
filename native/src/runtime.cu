@@ -370,6 +370,11 @@ __global__ void h3_aa_downsample_f32(const float* input,const float* filter,floa
  output[i]=sum;
 }
 
+
+__global__ void h3_add_scaled_f32_kernel(const float* a,const float* b,float* output,size_t elements,float scale){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements)output[i]=a[i]+scale*b[i];}
+__global__ void h3_scale_f32_kernel(float* values,size_t elements,float scale){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements)values[i]*=scale;}
+__global__ void h3_clamp_f32_kernel(float* values,size_t elements,float minimum,float maximum){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements)values[i]=fminf(maximum,fmaxf(minimum,values[i]));}
+
 }
 
 extern "C" {
@@ -686,7 +691,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010012u;
+    return 0x00010013u;
 }
 
 }
@@ -1156,6 +1161,11 @@ int h3_cuda_aliasfree_snake_beta_f32(void* oi,void* oa,void* ob,void* of,void* o
  if(up){const int e=fail_cuda(cudaFree(up),"cudaFree(alias-free SnakeBeta)");if(result==0)result=e;}
  if(result==0)last_error.clear();return result;
 }
+
+
+int h3_cuda_add_scaled_f32(void* oa,void* ob,void* oo,size_t elements,float scale){auto*a=static_cast<DeviceBuffer*>(oa);auto*b=static_cast<DeviceBuffer*>(ob);auto*out=static_cast<DeviceBuffer*>(oo);if(!a||!b||!out||elements==0||!std::isfinite(scale)){last_error="invalid FP32 scaled-add arguments";return -1;}const size_t bytes=elements*sizeof(float);if(a->ordinal!=b->ordinal||a->ordinal!=out->ordinal||a->bytes<bytes||b->bytes<bytes||out->bytes<bytes){last_error="FP32 scaled-add buffers have mismatched devices or insufficient capacity";return -1;}if(const int e=fail_cuda(cudaSetDevice(a->ordinal),"cudaSetDevice(FP32 scaled add)"))return e;constexpr int t=256;h3_add_scaled_f32_kernel<<<static_cast<unsigned int>((elements+t-1)/t),t>>>(static_cast<const float*>(a->data),static_cast<const float*>(b->data),static_cast<float*>(out->data),elements,scale);if(const int e=fail_cuda(cudaGetLastError(),"FP32 scaled-add launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"FP32 scaled-add synchronize"))return e;last_error.clear();return 0;}
+int h3_cuda_scale_f32(void* oo,size_t elements,float scale){auto*out=static_cast<DeviceBuffer*>(oo);if(!out||elements==0||!std::isfinite(scale)||out->bytes<elements*sizeof(float)){last_error="invalid FP32 scale arguments";return -1;}if(const int e=fail_cuda(cudaSetDevice(out->ordinal),"cudaSetDevice(FP32 scale)"))return e;constexpr int t=256;h3_scale_f32_kernel<<<static_cast<unsigned int>((elements+t-1)/t),t>>>(static_cast<float*>(out->data),elements,scale);if(const int e=fail_cuda(cudaGetLastError(),"FP32 scale launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"FP32 scale synchronize"))return e;last_error.clear();return 0;}
+int h3_cuda_clamp_f32(void* oo,size_t elements,float minimum,float maximum){auto*out=static_cast<DeviceBuffer*>(oo);if(!out||elements==0||!std::isfinite(minimum)||!std::isfinite(maximum)||minimum>maximum||out->bytes<elements*sizeof(float)){last_error="invalid FP32 clamp arguments";return -1;}if(const int e=fail_cuda(cudaSetDevice(out->ordinal),"cudaSetDevice(FP32 clamp)"))return e;constexpr int t=256;h3_clamp_f32_kernel<<<static_cast<unsigned int>((elements+t-1)/t),t>>>(static_cast<float*>(out->data),elements,minimum,maximum);if(const int e=fail_cuda(cudaGetLastError(),"FP32 clamp launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"FP32 clamp synchronize"))return e;last_error.clear();return 0;}
 
 }
 
