@@ -247,7 +247,7 @@ mod tests {
     fn enforces_native_stack_token_limit() {
         let count=32769;
         let hidden=vec![0x3f80u16;count];let times=vec![0.5f32;count];
-        let positions=vec![[0,0,0];count];let update=vec![true;count];
+        let positions=vec![[0.0f32,0.0,0.0];count];let update=vec![true;count];
         let segment=[H3TokenSegment{modality:H3Modality::Video,hidden_bf16:&hidden,timesteps:&times,positions:&positions,scheduler_update:&update}];
         assert!(PackedH3Sequence::pack(1,&segment).is_err());
     }

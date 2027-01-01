@@ -2,7 +2,7 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::{
     model::H3TransformerConfig,
-    native_cuda::{DeviceTensor, NativeCuda},
+    native_cuda::NativeCuda,
     safetensors::MappedSafetensorsSet,
 };
 
