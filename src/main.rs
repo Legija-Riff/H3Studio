@@ -487,188 +487,186 @@ impl eframe::App for H3Studio {
                 });
                 ui.separator();
 
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.heading("MODEL");
-                    ui.add_space(4.0);
-                    egui::Grid::new("model_selection_grid").num_columns(2).spacing([20.0, 10.0]).show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.strong("Pipeline");
-                            egui::ComboBox::from_id_salt("architecture")
-                                .selected_text(self.architecture.label())
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.architecture, Architecture::Fl2va, "FL2VA");
-                                    ui.selectable_value(&mut self.architecture, Architecture::Ref2va, "Ref2VA");
-                                });
-                        });
-                        ui.vertical(|ui| {
-                            ui.strong("Model directory");
-                            if ui.button("Browse model directory…").clicked() {
-                                if let Some(root) = rfd::FileDialog::new().pick_folder() {
-                                    let found = checkpoint::discover_model_components(&root);
-                                    self.visual_vae_path = found.visual_vae.clone();
-                                    self.audio_vae_path = found.audio_vae.clone();
-                                    self.text_encoder_path = found.text_encoder.clone();
-                                    self.vdn_module_path = found.vdn_module.clone();
-                                    self.transformer_candidates = found.transformer_candidates.clone();
-                                    self.component_report = found.report;
-                                    let preferred = self.transformer_candidates.iter().find(|path| {
-                                        let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-                                        match self.architecture { Architecture::Fl2va => name.contains("fl2va"), Architecture::Ref2va => name.contains("ref2va") }
-                                    }).cloned();
-                                    if let Some(transformer) = preferred.or(found.transformer) { self.open_checkpoint(transformer); }
-                                    self.load_components();
-                                }
-                            }
-                        });
-                        ui.end_row();
-                    });
-                    if !self.transformer_candidates.is_empty() {
-                        ui.add_space(4.0);
-                        ui.strong("Transformer variant");
-                        let current = self.checkpoint.clone();
-                        egui::ComboBox::from_id_salt("transformer_candidate")
-                            .width(ui.available_width())
-                            .selected_text(current.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_else(|| "Choose transformer checkpoint".to_owned()))
-                            .show_ui(ui, |ui| {
-                                let candidates = self.transformer_candidates.clone();
-                                let mut selected_candidate = None;
-                                for candidate in &candidates {
-                                    let label = candidate.file_name().unwrap_or_default().to_string_lossy();
-                                    if ui.selectable_label(current.as_ref() == Some(candidate), label.as_ref()).clicked() {
-                                        selected_candidate = Some(candidate.clone());
-                                    }
-                                }
-                                if let Some(candidate) = selected_candidate { self.open_checkpoint(candidate); }
-                            });
-                    } else {
-                        ui.add_space(4.0);
-                        if ui.button("Open transformer checkpoint…").clicked() {
-                            if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
-                                self.open_checkpoint(path);
-                            }
-                        }
-                    }
-                });
-                if self.model_root.is_some() && self.model_config_architecture != Some(self.architecture) {
-                    let selected = self.transformer_candidates.iter().find(|path| {
-                        let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-                        match self.architecture { Architecture::Fl2va => name.contains("fl2va"), Architecture::Ref2va => name.contains("ref2va") }
-                    }).cloned().or_else(|| self.checkpoint.clone());
-                    if let Some(path) = selected { self.open_checkpoint(path); }
-                }
-                ui.add_space(8.0);
-                egui::Grid::new("model_component_grid")
-                    .num_columns(2)
-                    .spacing([18.0, 8.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.strong("Visual VAE");
-                            if ui.button("Choose visual VAE…").clicked() {
-                                self.visual_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
-                            }
-                            ui.label(self.visual_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                        });
-                        ui.vertical(|ui| {
-                            ui.strong("Audio VAE");
-                            if ui.button("Choose audio VAE…").clicked() {
-                                self.audio_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
-                            }
-                            ui.label(self.audio_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                        });
-                        ui.end_row();
-                        ui.vertical(|ui| {
-                            ui.strong("Text encoder");
-                            if ui.button("Choose text encoder…").clicked() {
-                                self.text_encoder_path = rfd::FileDialog::new().add_filter("Weights", &["safetensors", "sft", "gguf"]).pick_file();
-                            }
-                            ui.label(self.text_encoder_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                        });
-                        ui.vertical(|ui| {
-                            ui.strong("VDN module");
-                            if ui.button("Choose VDN module…").clicked() {
-                                self.vdn_module_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
-                            }
-                            ui.label(self.vdn_module_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                        });
-                        ui.end_row();
-                    });
-                egui::CollapsingHeader::new("Model component paths").default_open(true).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut self.component_report).desired_rows(6).desired_width(ui.available_width()).interactive(true));
-                    if ui.button("Copy component paths").clicked() { ctx.copy_text(self.component_report.clone()); }
-                });
-                if let Some(path) = &self.checkpoint {
-                    ui.label(format!("Selected: {}", path.display()));
-                }
-                if let Some(mapped) = &self.mapped_checkpoint {
-                    ui.label(format!("{} tensors mapped across {} shard(s)", mapped.tensor_count(), mapped.shard_count()));
-                }
-
-                ui.add_space(6.0);
-                egui::CollapsingHeader::new("Checkpoint report").default_open(false).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report)
-                        .desired_rows(8).desired_width(ui.available_width()).interactive(true));
-                    if ui.button("Copy checkpoint report").clicked() { ctx.copy_text(self.checkpoint_report.clone()); }
-                });
-                egui::CollapsingHeader::new("Model configuration").default_open(false).show(ui, |ui| {
-                    ui.add(egui::TextEdit::multiline(&mut self.model_config_report)
-                        .desired_rows(5).desired_width(ui.available_width()).interactive(true));
-                    if ui.button("Copy model configuration").clicked() { ctx.copy_text(self.model_config_report.clone()); }
-                });
-
-                ui.separator();
+                // Wide-screen production workspace: model setup left, generation workflow right.
                 ui.columns(2, |columns| {
                     columns[0].vertical(|ui| {
-                        ui.heading("01  ·  Prompt");
-                        ui.label("Prompt");
-                        ui.add(egui::TextEdit::multiline(&mut self.prompt).hint_text("Describe the video to generate…").desired_rows(4).desired_width(ui.available_width()));
-                        ui.add_space(6.0);
-                        ui.label("Negative prompt");
-                        ui.add(egui::TextEdit::multiline(&mut self.negative_prompt).hint_text("Optional exclusions…").desired_rows(2).desired_width(ui.available_width()));
-        
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.heading("01  ·  MODEL");
+                            ui.add_space(5.0);
+                            egui::Grid::new("model_selection_grid").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.strong("Pipeline");
+                                    egui::ComboBox::from_id_salt("architecture")
+                                        .width(ui.available_width())
+                                        .selected_text(self.architecture.label())
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.architecture, Architecture::Fl2va, "FL2VA");
+                                            ui.selectable_value(&mut self.architecture, Architecture::Ref2va, "Ref2VA");
+                                        });
+                                });
+                                ui.vertical(|ui| {
+                                    ui.strong("Model directory");
+                                    if ui.button("Browse model directory…").clicked() {
+                                        if let Some(root) = rfd::FileDialog::new().pick_folder() {
+                                            let found = checkpoint::discover_model_components(&root);
+                                            self.visual_vae_path = found.visual_vae.clone();
+                                            self.audio_vae_path = found.audio_vae.clone();
+                                            self.text_encoder_path = found.text_encoder.clone();
+                                            self.vdn_module_path = found.vdn_module.clone();
+                                            self.transformer_candidates = found.transformer_candidates.clone();
+                                            self.component_report = found.report;
+                                            let preferred = self.transformer_candidates.iter().find(|path| {
+                                                let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+                                                match self.architecture { Architecture::Fl2va => name.contains("fl2va"), Architecture::Ref2va => name.contains("ref2va") }
+                                            }).cloned();
+                                            if let Some(transformer) = preferred.or(found.transformer) { self.open_checkpoint(transformer); }
+                                            self.load_components();
+                                        }
+                                    }
+                                });
+                                ui.end_row();
+                            });
+                            ui.add_space(6.0);
+                            ui.strong("Transformer checkpoint");
+                            if !self.transformer_candidates.is_empty() {
+                                let current = self.checkpoint.clone();
+                                egui::ComboBox::from_id_salt("transformer_candidate")
+                                    .width(ui.available_width())
+                                    .selected_text(current.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_else(|| "Choose transformer checkpoint".to_owned()))
+                                    .show_ui(ui, |ui| {
+                                        let candidates = self.transformer_candidates.clone();
+                                        let mut selected_candidate = None;
+                                        for candidate in &candidates {
+                                            let label = candidate.file_name().unwrap_or_default().to_string_lossy();
+                                            if ui.selectable_label(current.as_ref() == Some(candidate), label.as_ref()).clicked() {
+                                                selected_candidate = Some(candidate.clone());
+                                            }
+                                        }
+                                        if let Some(candidate) = selected_candidate { self.open_checkpoint(candidate); }
+                                    });
+                            } else if ui.button("Open transformer checkpoint…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
+                                    self.open_checkpoint(path);
+                                }
+                            }
+                            if let Some(path) = &self.checkpoint {
+                                ui.small(format!("Selected: {}", path.display()));
+                            }
+                            if let Some(mapped) = &self.mapped_checkpoint {
+                                ui.small(format!("{} tensors · {} shard(s) mapped", mapped.tensor_count(), mapped.shard_count()));
+                            }
+                        });
+
+                        if self.model_root.is_some() && self.model_config_architecture != Some(self.architecture) {
+                            let selected = self.transformer_candidates.iter().find(|path| {
+                                let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
+                                match self.architecture { Architecture::Fl2va => name.contains("fl2va"), Architecture::Ref2va => name.contains("ref2va") }
+                            }).cloned().or_else(|| self.checkpoint.clone());
+                            if let Some(path) = selected { self.open_checkpoint(path); }
+                        }
+
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.heading("02  ·  MODEL COMPONENTS");
+                            egui::Grid::new("model_component_grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.strong("Visual VAE");
+                                    if ui.button("Select visual VAE…").clicked() {
+                                        self.visual_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
+                                    }
+                                    ui.small(self.visual_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                                });
+                                ui.vertical(|ui| {
+                                    ui.strong("Audio VAE");
+                                    if ui.button("Select audio VAE…").clicked() {
+                                        self.audio_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
+                                    }
+                                    ui.small(self.audio_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                                });
+                                ui.end_row();
+                                ui.vertical(|ui| {
+                                    ui.strong("Text encoder");
+                                    if ui.button("Select text encoder…").clicked() {
+                                        self.text_encoder_path = rfd::FileDialog::new().add_filter("Weights", &["safetensors", "sft", "gguf"]).pick_file();
+                                    }
+                                    ui.small(self.text_encoder_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                                });
+                                ui.vertical(|ui| {
+                                    ui.strong("VDN module");
+                                    if ui.button("Select VDN module…").clicked() {
+                                        self.vdn_module_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
+                                    }
+                                    ui.small(self.vdn_module_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
+                                });
+                                ui.end_row();
+                            });
+                            egui::CollapsingHeader::new("Component paths and validation").default_open(false).show(ui, |ui| {
+                                ui.add(egui::TextEdit::multiline(&mut self.component_report).desired_rows(5).desired_width(ui.available_width()).interactive(true));
+                                if ui.button("Copy component paths").clicked() { ctx.copy_text(self.component_report.clone()); }
+                            });
+                        });
+
+                        egui::CollapsingHeader::new("Checkpoint report").default_open(false).show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut self.checkpoint_report).desired_rows(7).desired_width(ui.available_width()).interactive(true));
+                            if ui.button("Copy checkpoint report").clicked() { ctx.copy_text(self.checkpoint_report.clone()); }
+                        });
+                        egui::CollapsingHeader::new("Model configuration").default_open(false).show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut self.model_config_report).desired_rows(5).desired_width(ui.available_width()).interactive(true));
+                            if ui.button("Copy model configuration").clicked() { ctx.copy_text(self.model_config_report.clone()); }
+                        });
                     });
+
                     columns[1].vertical(|ui| {
-                        ui.heading("02  ·  Output");
-                        egui::CollapsingHeader::new("Generation settings").default_open(true).show(ui, |ui| {
-                            egui::Grid::new("generation_primary_grid").num_columns(4).spacing([12.0, 9.0]).striped(true).show(ui, |ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.heading("03  ·  PROMPT");
+                            ui.label("Describe the video");
+                            ui.add(egui::TextEdit::multiline(&mut self.prompt)
+                                .hint_text("Describe the scene, subjects, camera movement and action…")
+                                .desired_rows(6).desired_width(ui.available_width()));
+                            ui.add_space(5.0);
+                            ui.label("Negative prompt");
+                            ui.add(egui::TextEdit::multiline(&mut self.negative_prompt)
+                                .hint_text("Optional exclusions…")
+                                .desired_rows(2).desired_width(ui.available_width()));
+                        });
+
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.heading("04  ·  GENERATION");
+                            egui::Grid::new("generation_primary_grid").num_columns(4).spacing([10.0, 10.0]).striped(true).show(ui, |ui| {
                                 ui.label("Duration");
                                 ui.add(egui::DragValue::new(&mut self.generation.duration_seconds).speed(0.1).clamp_range(4.0..=120.0).suffix(" s"));
                                 ui.label("Frames");
-                                ui.label(self.generation.frame_count().to_string());
+                                ui.strong(self.generation.frame_count().to_string());
                                 ui.end_row();
-                                ui.label("Resolution");
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::DragValue::new(&mut self.generation.width).clamp_range(256..=4096).speed(8).suffix(" px"));
-                                    ui.label("×");
-                                    ui.add(egui::DragValue::new(&mut self.generation.height).clamp_range(256..=4096).speed(8).suffix(" px"));
-                                });
+                                ui.label("Width");
+                                ui.add(egui::DragValue::new(&mut self.generation.width).clamp_range(256..=4096).speed(8).suffix(" px"));
+                                ui.label("Height");
+                                ui.add(egui::DragValue::new(&mut self.generation.height).clamp_range(256..=4096).speed(8).suffix(" px"));
+                                ui.end_row();
                                 ui.label("Frame rate");
                                 ui.add(egui::DragValue::new(&mut self.generation.frame_rate).clamp_range(12..=60).suffix(" fps"));
-                                ui.end_row();
                                 ui.label("Steps");
                                 ui.add(egui::DragValue::new(&mut self.generation.inference_steps).clamp_range(1..=100));
+                                ui.end_row();
                                 ui.label("Guidance");
                                 ui.add(egui::DragValue::new(&mut self.generation.guidance_scale).speed(0.05).clamp_range(0.0..=20.0));
-                                ui.end_row();
                                 ui.label("Flow shift");
                                 ui.add(egui::DragValue::new(&mut self.generation.flow_shift).speed(0.1).clamp_range(0.1..=50.0));
+                                ui.end_row();
                                 ui.label("Sampler");
                                 egui::ComboBox::from_id_salt("h3_sample_solver")
+                                    .width(150.0)
                                     .selected_text(match self.generation.sample_solver.as_str() { "res_multistep" => "RES Multistep", "ralston_2s" => "Ralston 2S", _ => "Euler" })
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut self.generation.sample_solver, "euler".to_owned(), "Euler");
                                         ui.selectable_value(&mut self.generation.sample_solver, "res_multistep".to_owned(), "RES Multistep");
                                         ui.selectable_value(&mut self.generation.sample_solver, "ralston_2s".to_owned(), "Ralston 2S (slower)");
                                     });
-                                ui.end_row();
                                 ui.label("Seed");
                                 ui.add(egui::DragValue::new(&mut self.generation.seed).speed(1.0).clamp_range(-1..=i64::MAX));
-                                ui.label("Random seed");
-                                ui.label("Use -1 to randomize");
                                 ui.end_row();
                             });
                             egui::CollapsingHeader::new("Long-video windowing").default_open(false).show(ui, |ui| {
-                                egui::Grid::new("generation_window_grid").num_columns(4).spacing([14.0, 8.0]).striped(true).show(ui, |ui| {
+                                egui::Grid::new("generation_window_grid").num_columns(4).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
                                     ui.label("Window size");
                                     ui.add(egui::DragValue::new(&mut self.generation.sliding_window_size).clamp_range(17..=362).suffix(" frames"));
                                     ui.label("Overlap");
@@ -676,58 +674,63 @@ impl eframe::App for H3Studio {
                                     ui.end_row();
                                     ui.label("Discard tail");
                                     ui.add(egui::DragValue::new(&mut self.generation.discard_last_frames).clamp_range(0..=30).suffix(" frames"));
-                                    ui.label(" ");
-                                    ui.label(" ");
+                                    ui.label("");
+                                    ui.label("");
                                     ui.end_row();
                                 });
-                                ui.small("WanGP rounds overlap values to H3-compatible increments; common values are 1, 18, 35 and 52 frames.");
+                                ui.small("WanGP-compatible overlap values are rounded to supported increments (1, 18, 35 or 52 frames).");
                             });
                         });
-        
                     });
                 });
-                ui.add_space(10.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.heading("03  ·  Reference images");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Clear all").clicked() { self.reference_images.clear(); }
-                            if ui.button("Add images…").clicked() {
-                                self.reference_images.extend(rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_files().unwrap_or_default());
-                                self.reference_images.sort();
-                                self.reference_images.dedup();
-                            }
-                        });
-                    });
-                    if self.reference_images.is_empty() {
-                        ui.label("No reference images selected.");
-                    } else {
-                        let mut remove = Vec::new();
-                        egui::Grid::new("reference_image_grid").num_columns(3).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
-                            for (index, path) in self.reference_images.iter().enumerate() {
-                                ui.vertical(|ui| {
-                                    ui.label(path.file_name().unwrap_or_default().to_string_lossy());
-                                    ui.small(path.parent().map(|p| p.display().to_string()).unwrap_or_default());
-                                    if ui.small_button("Remove").clicked() { remove.push(index); }
+
+                ui.add_space(8.0);
+                ui.columns(2, |columns| {
+                    columns[0].vertical(|ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.heading("05  ·  REFERENCE IMAGES");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("Clear all").clicked() { self.reference_images.clear(); }
+                                    if ui.button("Add images…").clicked() {
+                                        self.reference_images.extend(rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_files().unwrap_or_default());
+                                        self.reference_images.sort();
+                                        self.reference_images.dedup();
+                                    }
                                 });
-                                if (index + 1) % 3 == 0 { ui.end_row(); }
+                            });
+                            if self.reference_images.is_empty() {
+                                ui.weak("No reference images selected.");
+                            } else {
+                                let mut remove = Vec::new();
+                                egui::Grid::new("reference_image_grid").num_columns(2).spacing([10.0, 7.0]).striped(true).show(ui, |ui| {
+                                    for (index, path) in self.reference_images.iter().enumerate() {
+                                        ui.vertical(|ui| {
+                                            ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                                            ui.small(path.parent().map(|p| p.display().to_string()).unwrap_or_default());
+                                        });
+                                        if ui.small_button("Remove").clicked() { remove.push(index); }
+                                        ui.end_row();
+                                    }
+                                });
+                                for index in remove.into_iter().rev() { self.reference_images.remove(index); }
                             }
                         });
-                        for index in remove.into_iter().rev() { self.reference_images.remove(index); }
-                    }
-                });
-                ui.add_space(10.0);
-                egui::Frame::group(ui.style()).show(ui, |ui| {
-                    ui.heading("04  ·  Run preparation");
-                    ui.add_space(5.0);
-                    ui.columns(3, |columns| {
-                        if columns[0].button("Load components").clicked() { self.load_components(); }
-                        if columns[1].button("Prepare inference").clicked() { self.prepare_inference_dry_run(); }
-                        columns[2].add_enabled(false, egui::Button::new("Generate video"));
                     });
-                    ui.add_space(5.0);
-                    ui.add(egui::TextEdit::multiline(&mut self.preparation_report).desired_rows(6).desired_width(ui.available_width()).interactive(true));
+                    columns[1].vertical(|ui| {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.heading("06  ·  RUN");
+                            ui.horizontal(|ui| {
+                                if ui.button("Load components").clicked() { self.load_components(); }
+                                if ui.button("Prepare inference").clicked() { self.prepare_inference_dry_run(); }
+                                ui.add_enabled(false, egui::Button::new("Generate video"));
+                            });
+                            ui.add_space(5.0);
+                            ui.add(egui::TextEdit::multiline(&mut self.preparation_report).desired_rows(7).desired_width(ui.available_width()).interactive(true));
+                        });
+                    });
                 });
+
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.heading("CUDA");
@@ -827,8 +830,8 @@ fn main() -> eframe::Result<()> {
         egui::IconData { rgba: rgba.into_raw(), width, height }
     });
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1240.0, 860.0])
-        .with_min_inner_size([900.0, 640.0]);
+        .with_inner_size([1600.0, 900.0])
+        .with_min_inner_size([1280.0, 720.0]);
     if let Some(icon) = icon { viewport = viewport.with_icon(icon); }
     let options = eframe::NativeOptions { viewport, ..Default::default() };
     eframe::run_native("H3 Studio", options, Box::new(|_cc| Ok(Box::<H3Studio>::default())))
