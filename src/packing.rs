@@ -115,6 +115,66 @@ impl PackedH3Sequence {
     }
 }
 
+
+/// Builds the no-reference FL2VA sequence positions in WanGP order:
+/// text prefix, audio rows, then video rows. Coordinates remain FP32 because
+/// H3's spatial axes are normalized and may legitimately be fractional or negative.
+pub fn build_h3_positions(
+    text_tokens: usize,
+    video_frames: usize,
+    latent_height: usize,
+    latent_width: usize,
+    patch_size: [usize; 3],
+    audio_latents: usize,
+) -> Result<Vec<[f32; 3]>> {
+    const INTERP: f32 = 32.0;
+    const FRAME_RESCALE: f32 = 5.0 / 3.0;
+    const FRAME_PER_TOKEN: [f32; 5] = [1.0, 4.0, 4.0, 4.0, 4.0];
+    if text_tokens == 0 || video_frames == 0 || latent_height == 0 || latent_width == 0 ||
+        patch_size.iter().any(|v| *v == 0) || audio_latents == 0 ||
+        video_frames % patch_size[0] != 0 || latent_height % patch_size[1] != 0 ||
+        latent_width % patch_size[2] != 0 {
+        return Err(anyhow!("H3 position geometry and text/audio/video lengths must be nonzero and patch-divisible"));
+    }
+    let grid_t = video_frames / patch_size[0];
+    let grid_h = latent_height / patch_size[1];
+    let grid_w = latent_width / patch_size[2];
+    let sqrt_area = ((latent_height * latent_width) as f32).sqrt();
+    let axis = |dimension: usize, patch: usize| -> Vec<f32> {
+        let count = dimension / patch;
+        let ratio = dimension as f32 / sqrt_area;
+        let left = (1.0 - ratio) * 0.5;
+        (0..count).map(|index| (left + ratio * index as f32 / count as f32) * INTERP).collect()
+    };
+    let height_axis = axis(latent_height, patch_size[1]);
+    let width_axis = axis(latent_width, patch_size[2]);
+    let mut positions = Vec::with_capacity(
+        text_tokens + audio_latents * 2 + grid_t * grid_h * grid_w,
+    );
+    for token in 0..text_tokens {
+        positions.push([token as f32, 0.0, 0.0]);
+    }
+    for stereo in 0..2 {
+        for audio in 0..audio_latents {
+            positions.push([
+                text_tokens as f32 + audio as f32,
+                0.0,
+                if stereo == 0 { width_axis[0] } else { *width_axis.last().unwrap() },
+            ]);
+        }
+    }
+    let mut frame_time = text_tokens as f32;
+    for frame in 0..grid_t {
+        for &height in &height_axis {
+            for &width in &width_axis {
+                positions.push([frame_time, height, width]);
+            }
+        }
+        frame_time += FRAME_RESCALE * FRAME_PER_TOKEN[frame % FRAME_PER_TOKEN.len()];
+    }
+    Ok(positions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,4 +251,17 @@ mod tests {
         let segment=[H3TokenSegment{modality:H3Modality::Video,hidden_bf16:&hidden,timesteps:&times,positions:&positions,scheduler_update:&update}];
         assert!(PackedH3Sequence::pack(1,&segment).is_err());
     }
+
+    #[test]
+    fn h3_positions_preserve_fractional_and_negative_spatial_axes() {
+        let positions = build_h3_positions(2, 2, 32, 64, [1, 2, 2], 2).unwrap();
+        assert_eq!(positions.len(), 2 + 4 + 2 * 16 * 32);
+        assert_eq!(positions[0], [0.0, 0.0, 0.0]);
+        assert_eq!(positions[1], [1.0, 0.0, 0.0]);
+        assert!(positions[2][2] < 0.0);
+        assert!(positions[2 + 4 + 1][1].fract() != 0.0);
+        assert!((positions[2 + 4][0] - 2.0).abs() < 1e-6);
+        assert!((positions[2 + 4 + 16 * 32][0] - (2.0 + 5.0 / 3.0)).abs() < 1e-5);
+    }
+
 }
