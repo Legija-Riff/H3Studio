@@ -250,9 +250,30 @@ fn validate_pruned_transformer_block_checkpoint(
     for (role, name, dtype, shape) in specs {
         let info = checkpoint.tensor_info(&name)
             .ok_or_else(|| anyhow!("checkpoint is missing layer {layer_index} {role} tensor '{name}'"))?;
-        if info.dtype != dtype || info.shape != shape {
-            return Err(anyhow!("layer {layer_index} {role} tensor '{name}' has {} {:?}; expected {dtype} {:?}", info.dtype, info.shape, shape));
+        if info.shape != shape {
+            return Err(anyhow!("layer {layer_index} {role} tensor '{name}' has shape {:?}; expected {:?}", info.shape, shape));
         }
+        let projection = matches!(role, "qkv" | "attention output" | "FFN input" | "FFN output");
+        if info.dtype == dtype && dtype == "BF16" { continue; }
+        if info.dtype != "I8" || !projection || !crate::convrot::is_wangp_int8_convrot(checkpoint.metadata()) {
+            return Err(anyhow!("layer {layer_index} {role} tensor '{name}' has unsupported dtype {} for this H3 checkpoint", info.dtype));
+        }
+        let rows = shape[0] as usize;
+        let scale_name = format!("{name}.weight_scale");
+        let scale = checkpoint.tensor_info(&scale_name)
+            .ok_or_else(|| anyhow!("INT8 layer {layer_index} {role} is missing scale '{scale_name}'"))?;
+        let scale_count = scale.shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d as usize))
+            .ok_or_else(|| anyhow!("scale shape overflow for '{scale_name}'"))?;
+        if scale.dtype != "F32" || (scale_count != 1 && scale_count != rows) {
+            return Err(anyhow!("INT8 scale '{scale_name}' must be F32 scalar or one value per output row"));
+        }
+        let quant_name = format!("{}.comfy_quant", name.strip_suffix(".weight").unwrap_or(&name));
+        let quant = checkpoint.tensor_info(&quant_name)
+            .ok_or_else(|| anyhow!("INT8 layer {layer_index} {role} is missing ConvRot descriptor '{quant_name}'"))?;
+        if quant.dtype != "U8" {
+            return Err(anyhow!("ConvRot descriptor '{quant_name}' must be U8"));
+        }
+        crate::convrot::group_size(shape[1] as usize)?;
     }
     let adaln_weight_name = format!("{prefix}.adaln_proj.linear.weight");
     let adaln_weight = checkpoint.tensor_info(&adaln_weight_name)
@@ -466,6 +487,9 @@ impl NativeCuda {
                 let rows=expected[0] as usize; let cols=expected[1] as usize;
                 let count=si.shape.iter().try_fold(1usize,|n,d|n.checked_mul(*d as usize)).ok_or_else(||anyhow!("scale shape overflow"))?;
                 if si.dtype!="F32" || (count!=1 && count!=rows) { return Err(anyhow!("scale '{sn}' must be F32 scalar or one value per output row")); }
+                let qn=format!("{}.comfy_quant",name.strip_suffix(".weight").unwrap_or(name));
+                let qi=checkpoint.tensor_info(&qn).ok_or_else(||anyhow!("INT8 weight '{name}' is missing ConvRot descriptor '{qn}'"))?;
+                if qi.dtype!="U8" { return Err(anyhow!("ConvRot descriptor '{qn}' must be U8")); }
                 crate::convrot::decode_to_bf16(checkpoint.tensor_bytes(name)?,checkpoint.tensor_bytes(&sn)?,rows,cols,crate::convrot::group_size(cols)?)
             },
             d=>Err(anyhow!("unsupported H3 weight dtype {d} for '{name}'"))
@@ -923,8 +947,31 @@ impl NativeCuda {
             if info.shape.as_slice() != expected_shape.as_slice() {
                 return Err(anyhow!("{role} tensor '{name}' has shape {:?}; expected {:?}", info.shape, expected_shape));
             }
-            let bytes = usize::try_from(info.end - info.start)
-                .map_err(|_| anyhow!("{role} tensor '{name}' exceeds addressable memory"))?;
+            let bytes = if info.dtype == "I8" {
+                if !matches!(*role, "qkv_weight" | "out_weight" | "ffn_in_weight" | "ffn_out_weight")
+                    || !crate::convrot::is_wangp_int8_convrot(checkpoint.metadata()) {
+                    return Err(anyhow!("{role} tensor '{name}' uses unsupported INT8 storage"));
+                }
+                let rows = expected_shape[0] as usize;
+                let scale_name = format!("{name}.weight_scale");
+                let scale = checkpoint.tensor_info(&scale_name)
+                    .ok_or_else(|| anyhow!("INT8 tensor '{name}' is missing '{scale_name}'"))?;
+                let scale_count = scale.shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d as usize))
+                    .ok_or_else(|| anyhow!("scale shape overflow for '{scale_name}'"))?;
+                if scale.dtype != "F32" || (scale_count != 1 && scale_count != rows) {
+                    return Err(anyhow!("INT8 scale '{scale_name}' must be F32 scalar or one per output row"));
+                }
+                let quant_name = format!("{}.comfy_quant", name.strip_suffix(".weight").unwrap_or(name));
+                let quant = checkpoint.tensor_info(&quant_name)
+                    .ok_or_else(|| anyhow!("INT8 tensor '{name}' is missing '{quant_name}'"))?;
+                if quant.dtype != "U8" { return Err(anyhow!("ConvRot descriptor '{quant_name}' must be U8")); }
+                expected_shape.iter().try_fold(2usize, |n, d| n.checked_mul(*d as usize))
+                    .ok_or_else(|| anyhow!("decoded BF16 size overflow for '{name}'"))?
+            } else {
+                if info.dtype != "BF16" { return Err(anyhow!("{role} tensor '{name}' must be BF16 or tagged INT8 ConvRot, found {}", info.dtype)); }
+                usize::try_from(info.end - info.start)
+                    .map_err(|_| anyhow!("{role} tensor '{name}' exceeds addressable memory"))?
+            };
             total_bytes = total_bytes.checked_add(bytes)
                 .ok_or_else(|| anyhow!("transformer block weight byte count overflow"))?;
         }
@@ -965,9 +1012,17 @@ impl NativeCuda {
         let norm2_weight = self.upload_payload(&norm2_data, names[5].2.clone(), ordinal, &names[5].1, DeviceElementType::Bf16)?;
 
         let qkv_bytes = self.checkpoint_h3_weight_bf16(checkpoint, &names[1].1, &names[1].2)?;
+        // WanGP's H3 ConvRot layout transform groups Q, K and V rows after
+        // quantization: [heads, Q/K/V, head_dim] -> [Q/K/V, heads, head_dim].
+        // The decoded checkpoint is therefore stacked even though the source
+        // model registry describes its pre-conversion rows as interleaved.
+        let effective_qkv_layout = if checkpoint.tensor_info(&names[1].1).map(|x| x.dtype.as_str()) == Some("I8")
+            && crate::convrot::is_wangp_int8_convrot(checkpoint.metadata()) {
+            OriginalQkvLayout::Stacked
+        } else { qkv_layout };
         let mut projections = Vec::with_capacity(3);
         for projection in 0..3 {
-            let converted = split_original_qkv_projection(&qkv_bytes, hidden_size, heads, projection, qkv_layout)?;
+            let converted = split_original_qkv_projection(&qkv_bytes, hidden_size, heads, projection, effective_qkv_layout)?;
             projections.push(self.upload_payload(
                 &converted,
                 vec![inner as u64, hidden_size as u64],
