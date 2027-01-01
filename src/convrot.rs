@@ -10,15 +10,26 @@ pub fn group_size(columns: usize) -> Result<usize> {
     [256usize, 64, 16].into_iter().find(|g| columns % g == 0)
         .ok_or_else(|| anyhow!("INT8 ConvRot input width {columns} is not divisible by a supported group size"))
 }
-fn fwht(v: &mut [f32]) {
-    let mut width=1;
-    while width<v.len() {
-        for base in (0..v.len()).step_by(width*2) {
-            for j in 0..width { let a=v[base+j]; let b=v[base+width+j]; v[base+j]=a+b; v[base+width+j]=a-b; }
+fn regular_hadamard(values: &mut [f32]) {
+    let mut stride = 1usize;
+    while stride < values.len() {
+        let span = stride * 4;
+        for base in (0..values.len()).step_by(span) {
+            for offset in 0..stride {
+                let a = values[base + offset];
+                let b = values[base + stride + offset];
+                let c = values[base + 2 * stride + offset];
+                let d = values[base + 3 * stride + offset];
+                values[base + offset] = a + b + c - d;
+                values[base + stride + offset] = a + b - c + d;
+                values[base + 2 * stride + offset] = a - b + c + d;
+                values[base + 3 * stride + offset] = -a + b + c + d;
+            }
         }
-        width*=2;
+        stride *= 4;
     }
 }
+
 /// Dequantizes row-scaled INT8 ConvRot and reverses its normalized Hadamard
 /// input-axis rotation. The output is row-major BF16, ready for native GEMM.
 pub fn decode_to_bf16(weight:&[u8], scales:&[u8], rows:usize, columns:usize, group:usize)->Result<Vec<u8>> {
@@ -37,7 +48,7 @@ pub fn decode_to_bf16(weight:&[u8], scales:&[u8], rows:usize, columns:usize, gro
         for chunk in 0..columns/group {
             let start=row*columns+chunk*group;
             for j in 0..group { v[j]=(weight[start+j] as i8 as f32)*scale; }
-            fwht(&mut v);
+            regular_hadamard(&mut v);
             for x in &v { out.extend_from_slice(&crate::dtype::f32_to_bf16(*x*norm).to_le_bytes()); }
         }
     }
@@ -46,6 +57,6 @@ pub fn decode_to_bf16(weight:&[u8], scales:&[u8], rows:usize, columns:usize, gro
 #[cfg(test)]
 mod tests {
  use super::*;
- #[test] fn reverses_four_wide_hadamard(){let w=[1i8,1,1,1].iter().map(|x|*x as u8).collect::<Vec<_>>();let b=decode_to_bf16(&w,&1f32.to_le_bytes(),1,4,4).unwrap();let v=b.chunks_exact(2).map(|x|crate::dtype::bf16_to_f32(u16::from_le_bytes([x[0],x[1]]))).collect::<Vec<_>>();assert_eq!(v,vec![2.0,0.0,0.0,0.0]);}
+ #[test] fn reverses_wangp_regular_h4_rotation(){let w=[1i8,2,3,4].iter().map(|x|*x as u8).collect::<Vec<_>>();let b=decode_to_bf16(&w,&1f32.to_le_bytes(),1,4,4).unwrap();let v=b.chunks_exact(2).map(|x|crate::dtype::bf16_to_f32(u16::from_le_bytes([x[0],x[1]]))).collect::<Vec<_>>();let root=2.0f32;assert_eq!(v,vec![0.0/root,0.0/root,0.0/root,10.0/root]);}
  #[test] fn checks_row_scales(){let mut s=Vec::new();s.extend_from_slice(&1f32.to_le_bytes());s.extend_from_slice(&2f32.to_le_bytes());assert_eq!(decode_to_bf16(&[1;8],&s,2,4,4).unwrap().len(),16);assert!(decode_to_bf16(&[1;8],&[0;8],2,4,4).is_err());}
 }
