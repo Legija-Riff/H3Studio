@@ -139,3 +139,63 @@ pub fn run_h3_transformer_step(
     let audio_velocity = unpack_audio_predictions(&audio_velocity_rows, config.audio_in_channels, audio_steps)?;
     Ok(H3StepPrediction { video_velocity, audio_velocity, packed_tokens: packed.tokens })
 }
+
+
+#[derive(Clone, Debug)]
+pub struct H3DenoisingResult {
+    pub video_latents: Vec<f32>,
+    pub audio_latents: Vec<f32>,
+    pub transformer_evaluations: usize,
+    pub final_video_sigma: f32,
+    pub final_audio_sigma: f32,
+}
+
+/// Runs the coupled video/audio rectified-flow Euler loop from caller-supplied
+/// initial noise latents. The two modality schedules retain their independent
+/// WanGP shifts (video 12, audio 3).
+pub fn run_h3_denoising_loop(
+    cuda: &NativeCuda,
+    checkpoint: &MappedSafetensorsSet,
+    config: &H3TransformerConfig,
+    text_hidden_bf16: &[u16],
+    initial_video_latents: &[f32],
+    initial_audio_latents: &[f32],
+    video_frames: usize,
+    latent_height: usize,
+    latent_width: usize,
+    audio_steps: usize,
+    sigma_grid_points: usize,
+    ordinal: i32,
+) -> Result<H3DenoisingResult> {
+    let mut video = initial_video_latents.to_vec();
+    let mut audio = initial_audio_latents.to_vec();
+    let mut video_scheduler = crate::scheduler::H3Scheduler::video(sigma_grid_points)?;
+    let mut audio_scheduler = crate::scheduler::H3Scheduler::audio(sigma_grid_points)?;
+    let mut evaluations = 0usize;
+    while !video_scheduler.is_complete() || !audio_scheduler.is_complete() {
+        if video_scheduler.is_complete() != audio_scheduler.is_complete() ||
+            video_scheduler.step_index() != audio_scheduler.step_index() {
+            return Err(anyhow!("H3 video and audio schedulers lost step alignment"));
+        }
+        let index = video_scheduler.step_index();
+        let video_sigma = *video_scheduler.sigmas().get(index)
+            .ok_or_else(|| anyhow!("video scheduler sigma index is out of range"))?;
+        let audio_sigma = *audio_scheduler.sigmas().get(index)
+            .ok_or_else(|| anyhow!("audio scheduler sigma index is out of range"))?;
+        let prediction = run_h3_transformer_step(
+            cuda, checkpoint, config, text_hidden_bf16, &video, &audio,
+            video_frames, latent_height, latent_width, audio_steps,
+            video_sigma, audio_sigma, ordinal,
+        )?;
+        video = video_scheduler.step(&video, &prediction.video_velocity)?;
+        audio = audio_scheduler.step(&audio, &prediction.audio_velocity)?;
+        evaluations += 1;
+    }
+    Ok(H3DenoisingResult {
+        video_latents: video,
+        audio_latents: audio,
+        transformer_evaluations: evaluations,
+        final_video_sigma: *video_scheduler.sigmas().last().unwrap_or(&f32::NAN),
+        final_audio_sigma: *audio_scheduler.sigmas().last().unwrap_or(&f32::NAN),
+    })
+}
