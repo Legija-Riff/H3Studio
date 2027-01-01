@@ -889,5 +889,3 @@ int h3_cuda_linear_convrot_bf16(void* opaque_input, void* opaque_weight, void* o
     cleanup(); if (sync_error) return sync_error; last_error.clear(); return 0;
 }
 
-}
-
