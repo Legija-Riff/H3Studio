@@ -23,7 +23,7 @@ impl Qwen3VlTextConfig{
   cfg.validate()?;Ok(cfg)
  }
  pub fn validate(&self)->Result<()>{
-  if self.hidden_size==0||self.intermediate_size==0||self.num_hidden_layers<50||self.num_attention_heads==0||self.num_key_value_heads==0||self.head_dim!=128||self.num_attention_heads%self.num_key_value_heads!=0||self.num_attention_heads.checked_mul(self.head_dim)!=Some(self.hidden_size)||self.num_hidden_layers<50{return Err(anyhow!("unsupported Qwen3-VL text architecture: expected >=50 layers, head_dim 128, hidden=heads*128 and integral GQA groups"));}
+  if self.hidden_size==0||self.intermediate_size==0||self.num_hidden_layers<50||self.num_attention_heads==0||self.num_key_value_heads==0||self.head_dim!=128||self.num_attention_heads%self.num_key_value_heads!=0||self.num_attention_heads.checked_mul(self.head_dim).is_none()||self.num_hidden_layers<50{return Err(anyhow!("unsupported Qwen3-VL text architecture: expected >=50 layers, head_dim 128, nonzero attention width and integral GQA groups"));}
   if self.attention_bias{return Err(anyhow!("Qwen3-VL attention_bias=true is not yet supported by the native layer loader"));}
   Ok(())
  }
@@ -147,9 +147,9 @@ mod tests{
  use super::*;
  #[test]
  fn parses_h3_qwen3_vl_32b_text_config(){
-  let json=r#"{"text_config":{"vocab_size":152064,"hidden_size":5120,"intermediate_size":17408,"num_hidden_layers":64,"num_attention_heads":64,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"attention_bias":false}}"#;
+  let json=r#"{"text_config":{"vocab_size":151936,"hidden_size":5120,"intermediate_size":25600,"num_hidden_layers":64,"num_attention_heads":64,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-6,"rope_theta":5000000.0,"attention_bias":false}}"#;
   let cfg=Qwen3VlTextConfig::from_json(json).unwrap();
-  assert_eq!(cfg.vocab_size,152064);assert_eq!(cfg.hidden_size,5120);assert_eq!(cfg.intermediate_size,17408);
+  assert_eq!(cfg.vocab_size,151936);assert_eq!(cfg.hidden_size,5120);assert_eq!(cfg.intermediate_size,25600);
   assert_eq!(cfg.num_attention_heads,64);assert_eq!(cfg.num_key_value_heads,8);
   assert_eq!(cfg.head_dim,128);assert_eq!(cfg.num_hidden_layers,64);
  }
