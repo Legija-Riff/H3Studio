@@ -249,6 +249,73 @@ pub fn run_final_output_head(
     Ok(output)
 }
 
+
+/// Inverse of patchify_video_latents, returning channel-first [C,T,H,W] FP32 latents.
+pub fn unpatchify_video_predictions(
+    rows: &[f32],
+    channels: usize,
+    frames: usize,
+    height: usize,
+    width: usize,
+    patch: [usize; 3],
+) -> Result<Vec<f32>> {
+    if channels == 0 || frames == 0 || height == 0 || width == 0 ||
+        patch.iter().any(|v| *v == 0) || frames % patch[0] != 0 ||
+        height % patch[1] != 0 || width % patch[2] != 0 {
+        return Err(anyhow!("video prediction dimensions must be nonzero and divisible by patch size"));
+    }
+    let (pt, ph, pw) = (patch[0], patch[1], patch[2]);
+    let (grid_t, grid_h, grid_w) = (frames / pt, height / ph, width / pw);
+    let patch_width = checked_product(&[channels, pt, ph, pw], "video prediction patch")?;
+    let row_count = checked_product(&[grid_t, grid_h, grid_w], "video prediction rows")?;
+    if rows.len() != checked_product(&[row_count, patch_width], "video prediction matrix")? ||
+        rows.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow!("video prediction matrix has an invalid shape or non-finite value"));
+    }
+    let mut latent = vec![0.0f32; checked_product(&[channels, frames, height, width], "video output latent")?];
+    let mut source_row = 0usize;
+    for t in 0..grid_t {
+        for h in 0..grid_h {
+            for w in 0..grid_w {
+                let mut feature = 0usize;
+                for c in 0..channels {
+                    for dt in 0..pt {
+                        for dh in 0..ph {
+                            for dw in 0..pw {
+                                let target = (((c * frames + t * pt + dt) * height + h * ph + dh) * width) + w * pw + dw;
+                                latent[target] = rows[source_row * patch_width + feature];
+                                feature += 1;
+                            }
+                        }
+                    }
+                }
+                source_row += 1;
+            }
+        }
+    }
+    Ok(latent)
+}
+
+/// Inverse of WanGP's [time, stereo-row, channel] audio packing.
+pub fn unpack_audio_predictions(rows: &[f32], channels: usize, audio_steps: usize) -> Result<Vec<f32>> {
+    if channels == 0 || audio_steps == 0 ||
+        rows.len() != checked_product(&[audio_steps, 2, channels], "audio prediction rows")? ||
+        rows.iter().any(|value| !value.is_finite()) {
+        return Err(anyhow!("audio prediction matrix has an invalid shape or non-finite value"));
+    }
+    let mut latent = vec![0.0f32; rows.len()];
+    for time in 0..audio_steps {
+        for stereo in 0..2 {
+            for channel in 0..channels {
+                let source = (time * 2 + stereo) * channels + channel;
+                let target = (channel * audio_steps + time) * 2 + stereo;
+                latent[target] = rows[source];
+            }
+        }
+    }
+    Ok(latent)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum H3OutputModality { Video, Audio }
 
@@ -274,4 +341,27 @@ mod tests {
     fn rejects_non_divisible_video_latents() {
         assert!(patchify_video_latents(&[0.0; 6], 1, 1, 2, 3, [1, 2, 2]).is_err());
     }
+
+    #[test]
+    fn video_patchify_and_unpatchify_round_trip() {
+        let source = (0..48).map(|v| v as f32 / 7.0).collect::<Vec<_>>();
+        let rows = patchify_video_latents(&source, 2, 2, 2, 3, [1, 2, 1]).unwrap();
+        let restored = unpatchify_video_predictions(&rows, 2, 2, 2, 3, [1, 2, 1]).unwrap();
+        assert_eq!(restored, source);
+    }
+
+    #[test]
+    fn audio_pack_and_unpack_round_trip() {
+        let source = (0..24).map(|v| v as f32).collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        for time in 0..4 {
+            for stereo in 0..2 {
+                for channel in 0..3 {
+                    rows.push(source[(channel * 4 + time) * 2 + stereo]);
+                }
+            }
+        }
+        assert_eq!(unpack_audio_predictions(&rows, 3, 4).unwrap(), source);
+    }
+
 }
