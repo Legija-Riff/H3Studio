@@ -123,6 +123,34 @@ __global__ void attention_reference_bf16_kernel(
     output[output_offset] = __float2bfloat16_rn(accumulated);
 }
 
+
+__global__ void attention_tiled_bf16_kernel(const __nv_bfloat16* query,const __nv_bfloat16* key,const __nv_bfloat16* value,const float* additive_mask,__nv_bfloat16* output,int tokens,int heads,float scale){
+ constexpr int TILE=128; __shared__ float scores[TILE]; __shared__ float running_max_shared,running_sum_shared,rescale_shared;
+ const int qt=static_cast<int>(blockIdx.x)/heads,head=static_cast<int>(blockIdx.x)%heads,tid=static_cast<int>(threadIdx.x);
+ const size_t ho=static_cast<size_t>(head)*128,qo=static_cast<size_t>(qt)*heads*128+ho; float accumulated=0.0f;
+ if(tid==0){running_max_shared=-FLT_MAX;running_sum_shared=0.0f;} __syncthreads();
+ for(int base=0;base<tokens;base+=TILE){
+  const int kt=base+tid;
+  if(kt<tokens){const size_t ko=static_cast<size_t>(kt)*heads*128+ho;float dot=0.0f;
+   #pragma unroll 4
+   for(int c=0;c<128;++c)dot=fmaf(__bfloat162float(query[qo+c]),__bfloat162float(key[ko+c]),dot);
+   float score=dot*scale;if(additive_mask)score+=additive_mask[static_cast<size_t>(qt)*tokens+kt];scores[tid]=score;
+  }else scores[tid]=-FLT_MAX;
+  __syncthreads();
+  if(tid==0){float tile_max=-FLT_MAX;for(int i=0;i<TILE;++i)tile_max=fmaxf(tile_max,scores[i]);
+   if(tile_max==-FLT_MAX)rescale_shared=1.0f;
+   else{const float next_max=fmaxf(running_max_shared,tile_max);const float old_scale=running_sum_shared>0.0f?expf(running_max_shared-next_max):0.0f;float tile_sum=0.0f;
+    for(int i=0;i<TILE;++i){scores[i]=scores[i]==-FLT_MAX?0.0f:expf(scores[i]-next_max);tile_sum+=scores[i];}
+    running_sum_shared=running_sum_shared*old_scale+tile_sum;running_max_shared=next_max;rescale_shared=old_scale;
+   }
+  }
+  __syncthreads();float tile_value=0.0f;
+  for(int i=0;i<TILE;++i){const int token=base+i;if(token<tokens&&scores[i]!=0.0f){const size_t vo=static_cast<size_t>(token)*heads*128+ho+tid;tile_value=fmaf(scores[i],__bfloat162float(value[vo]),tile_value);}}
+  accumulated=accumulated*rescale_shared+tile_value;__syncthreads();
+ }
+ const float denominator=running_sum_shared;output[qo+tid]=__float2bfloat16_rn(denominator>0.0f?accumulated/denominator:0.0f);
+}
+
 __global__ void split_qkv_interleaved_bf16_kernel(const __nv_bfloat16* fused,__nv_bfloat16* q,__nv_bfloat16* k,__nv_bfloat16* v,size_t n,int heads){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;const size_t token=i/(static_cast<size_t>(heads)*128),within=i%(static_cast<size_t>(heads)*128),head=within/128,channel=within%128;const size_t src=token*static_cast<size_t>(heads)*384+head*384+channel;q[i]=fused[src];k[i]=fused[src+128];v[i]=fused[src+256];}
 __global__ void residual_add_bf16_kernel(const __nv_bfloat16* a,const __nv_bfloat16* b,__nv_bfloat16* out,size_t n){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<n)out[i]=__float2bfloat16_rn(__bfloat162float(a[i])+__bfloat162float(b[i]));}
 __global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* output, size_t elements, int columns) {
@@ -579,7 +607,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x0001000cu;
+    return 0x0001000du
 }
 
 }
@@ -681,6 +709,18 @@ int h3_cuda_attention_reference_bf16(void* opaque_query, void* opaque_key, void*
 
 
 
+
+
+int h3_cuda_attention_tiled_bf16(void* oq,void* ok,void* ov,void* om,void* oo,int tokens,int heads,float scale){
+ auto*q=static_cast<DeviceBuffer*>(oq);auto*k=static_cast<DeviceBuffer*>(ok);auto*v=static_cast<DeviceBuffer*>(ov);auto*m=static_cast<DeviceBuffer*>(om);auto*out=static_cast<DeviceBuffer*>(oo);
+ if(!q||!k||!v||!out||tokens<=0||heads<=0||heads>256||static_cast<int64_t>(tokens)*heads>INT_MAX||!std::isfinite(scale)||scale<=0.0f){last_error="invalid BF16 tiled attention arguments";return -1;}
+ const size_t bytes=static_cast<size_t>(tokens)*static_cast<size_t>(heads)*128*sizeof(uint16_t);
+ if(q->ordinal!=k->ordinal||q->ordinal!=v->ordinal||q->ordinal!=out->ordinal||q->bytes<bytes||k->bytes<bytes||v->bytes<bytes||out->bytes<bytes||(m&&m->ordinal!=q->ordinal)){last_error="BF16 tiled attention buffers have mismatched devices or insufficient capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(q->ordinal),"cudaSetDevice"))return e;
+ attention_tiled_bf16_kernel<<<static_cast<unsigned int>(tokens*heads),128>>>(static_cast<const __nv_bfloat16*>(q->data),static_cast<const __nv_bfloat16*>(k->data),static_cast<const __nv_bfloat16*>(v->data),m?static_cast<const float*>(m->data):nullptr,static_cast<__nv_bfloat16*>(out->data),tokens,heads,scale);
+ if(const int e=fail_cuda(cudaGetLastError(),"tiled attention kernel launch"))return e;
+ if(const int e=fail_cuda(cudaDeviceSynchronize(),"tiled attention kernel synchronize"))return e;last_error.clear();return 0;
+}
 
 int h3_cuda_adaln_from_table_f32(void* opaque_table, void* opaque_timesteps, void* opaque_tags,
     void* opaque_weight, void* opaque_bias, void* opaque_shift_msa, void* opaque_scale_msa,

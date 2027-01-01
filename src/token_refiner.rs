@@ -205,7 +205,7 @@ mod tests {
 
 
 pub(crate) fn run_token_refiner(cuda:&NativeCuda,weights:&TokenRefinerWeights,input:&DeviceTensor,tokens:usize)->Result<DeviceTensor>{
- if tokens==0||tokens>4096{return Err(anyhow!("token-refiner reference attention supports 1..=4096 tokens"));}
+ if tokens==0||tokens>i32::MAX as usize{return Err(anyhow!("invalid token-refiner sequence length"));}
  if !weights.qkv_interleaved{return Err(anyhow!("token-refiner QKV layout must be per-head interleaved"));}
  let h=weights.hidden_size;let heads=weights.heads;let d=weights.head_dim;let inner=weights.inner_size;let ffn=weights.ffn_size;
  if d!=128||inner!=heads*d||input.element_type!=DeviceElementType::Bf16||input.shape!=vec![tokens as u64,h as u64]||input.ordinal!=weights.ordinal{return Err(anyhow!("token-refiner input shape, dtype or device mismatch"));}
@@ -219,7 +219,7 @@ pub(crate) fn run_token_refiner(cuda:&NativeCuda,weights:&TokenRefinerWeights,in
   cuda.split_qkv_interleaved_bf16(&fused,&q,&k,&v,tokens,heads)?;
   let qn=alloc(vec![tokens as u64,inner as u64],"refiner normalized Q")?;let kn=alloc(vec![tokens as u64,inner as u64],"refiner normalized K")?;
   cuda.run_rmsnorm_bf16(&q,&block.q_norm,&qn,tokens*heads,d,weights.qk_epsilon)?;cuda.run_rmsnorm_bf16(&k,&block.k_norm,&kn,tokens*heads,d,weights.qk_epsilon)?;
-  let attended=alloc(vec![tokens as u64,inner as u64],"refiner attention")?;cuda.run_attention_reference_bf16(&qn,&kn,&v,&attended,tokens,heads)?;
+  let attended=alloc(vec![tokens as u64,inner as u64],"refiner attention")?;cuda.run_attention_tiled_bf16(&qn,&kn,&v,&attended,tokens,heads)?;
   let projected=alloc(vec![tokens as u64,h as u64],"refiner attention projection")?;cuda.run_linear_bf16(&attended,&block.out_proj,&projected,tokens,inner,h)?;
   let after_attention=alloc(vec![tokens as u64,h as u64],"refiner attention residual")?;cuda.run_residual_add_bf16(hidden,&projected,&after_attention,tokens*h)?;
   let norm2=alloc(vec![tokens as u64,h as u64],"refiner norm2")?;cuda.run_rmsnorm_bf16(&after_attention,&block.norm2,&norm2,tokens,h,weights.epsilon)?;

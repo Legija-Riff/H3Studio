@@ -43,6 +43,7 @@ type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type AttentionTiledBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type SplitQkvInterleavedBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32) -> i32;
 type ResidualAddBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> i32;
 type TransformerBlockBf16 = unsafe extern "C" fn(*const TransformerBlockArgs) -> i32;
@@ -331,6 +332,7 @@ pub struct NativeCuda {
     swiglu_bf16: SwiGluBf16,
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
+    attention_tiled_bf16: AttentionTiledBf16,
     split_qkv_interleaved_bf16: SplitQkvInterleavedBf16,
     residual_add_bf16: ResidualAddBf16,
     transformer_block_bf16: TransformerBlockBf16,
@@ -377,7 +379,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_000c {
+            if version != 0x0001_000d {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -398,6 +400,7 @@ impl NativeCuda {
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
+            let attention_tiled_bf16: AttentionTiledBf16 = *library.get(b"h3_cuda_attention_tiled_bf16\0")?;
             let split_qkv_interleaved_bf16: SplitQkvInterleavedBf16 = *library.get(b"h3_cuda_split_qkv_interleaved_bf16\0")?;
             let residual_add_bf16: ResidualAddBf16 = *library.get(b"h3_cuda_residual_add_bf16\0")?;
             let transformer_block_bf16: TransformerBlockBf16 = *library.get(b"h3_cuda_transformer_block_bf16\0")?;
@@ -411,7 +414,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.12\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.13\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -446,6 +449,7 @@ impl NativeCuda {
                 swiglu_bf16,
                 rope_3axis_bf16,
                 attention_reference_bf16,
+                attention_tiled_bf16,
                 split_qkv_interleaved_bf16,
                 residual_add_bf16,
                 transformer_block_bf16,
@@ -882,12 +886,12 @@ impl NativeCuda {
         let status=unsafe{(self.split_qkv_interleaved_bf16)(fused.handle,q.handle,k.handle,v.handle,tokens as i32,heads as i32)};
         if status!=0{return Err(anyhow!("CUDA QKV split failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
-    pub fn run_attention_reference_bf16(&self,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,out:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
-        if tokens==0||tokens>4096||heads==0||tokens>i32::MAX as usize||heads>i32::MAX as usize{return Err(anyhow!("reference attention supports 1..=4096 tokens"));}
+    pub fn run_attention_tiled_bf16(&self,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,out:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
+        if tokens==0||heads==0||tokens>i32::MAX as usize||heads>i32::MAX as usize||tokens.checked_mul(heads).is_none_or(|n|n>i32::MAX as usize){return Err(anyhow!("invalid tiled attention dimensions"));}
         let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(256)).ok_or_else(||anyhow!("attention size overflow"))?;
         for (name,x) in [("Q",q),("K",k),("V",v),("output",out)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=q.ordinal||x.bytes<bytes||x.handle.is_null(){return Err(anyhow!("attention {name} has invalid dtype, device or capacity"));}}
-        let status=unsafe{(self.attention_reference_bf16)(q.handle,k.handle,v.handle,std::ptr::null_mut(),out.handle,tokens as i32,heads as i32,1.0f32/128.0f32.sqrt())};
-        if status!=0{return Err(anyhow!("CUDA attention failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+        let status=unsafe{(self.attention_tiled_bf16)(q.handle,k.handle,v.handle,std::ptr::null_mut(),out.handle,tokens as i32,heads as i32,1.0f32/128.0f32.sqrt())};
+        if status!=0{return Err(anyhow!("CUDA tiled attention failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
     pub fn run_swiglu_bf16(&self,input:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize)->Result<()>{
         if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize{return Err(anyhow!("invalid SwiGLU dimensions"));}
