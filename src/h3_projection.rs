@@ -344,7 +344,7 @@ mod tests {
 
     #[test]
     fn video_patchify_and_unpatchify_round_trip() {
-        let source = (0..48).map(|v| v as f32 / 7.0).collect::<Vec<_>>();
+        let source = (0..24).map(|v| v as f32 / 7.0).collect::<Vec<_>>();
         let rows = patchify_video_latents(&source, 2, 2, 2, 3, [1, 2, 1]).unwrap();
         let restored = unpatchify_video_predictions(&rows, 2, 2, 2, 3, [1, 2, 1]).unwrap();
         assert_eq!(restored, source);
