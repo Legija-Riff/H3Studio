@@ -35,8 +35,7 @@ impl TokenRefinerLayerWeights {
 }
 
 pub(crate) struct TokenRefinerWeights {
-    /// WanGP model-factory QKV storage mode. For the FL2VA/Ref2VA registry
-    /// entries this is interleaved per head: [head0 Q,K,V; head1 Q,K,V; ...].
+    /// TokenRefiner Attention uses its own class default: stacked [all Q; all K; all V].
     pub qkv_interleaved: bool,
     pub layers: Vec<TokenRefinerLayerWeights>,
     pub final_norm: DeviceTensor,
@@ -133,7 +132,7 @@ pub(crate) fn load_token_refiner_weights(
 
     Ok(TokenRefinerWeights {
         layers,
-        qkv_interleaved: true,
+        qkv_interleaved: false,
         final_norm,
         hidden_size: config.hidden_size,
         heads: config.num_attention_heads,
@@ -206,7 +205,7 @@ mod tests {
 
 pub(crate) fn run_token_refiner(cuda:&NativeCuda,weights:&TokenRefinerWeights,input:&DeviceTensor,tokens:usize)->Result<DeviceTensor>{
  if tokens==0||tokens>i32::MAX as usize{return Err(anyhow!("invalid token-refiner sequence length"));}
- if !weights.qkv_interleaved{return Err(anyhow!("token-refiner QKV layout must be per-head interleaved"));}
+ 
  let h=weights.hidden_size;let heads=weights.heads;let d=weights.head_dim;let inner=weights.inner_size;let ffn=weights.ffn_size;
  if d!=128||inner!=heads*d||input.element_type!=DeviceElementType::Bf16||input.shape!=vec![tokens as u64,h as u64]||input.ordinal!=weights.ordinal{return Err(anyhow!("token-refiner input shape, dtype or device mismatch"));}
  let alloc=|shape:Vec<u64>,label:&str|cuda.allocate_device_tensor(shape,2,weights.ordinal,label);
@@ -216,7 +215,7 @@ pub(crate) fn run_token_refiner(cuda:&NativeCuda,weights:&TokenRefinerWeights,in
   let norm=alloc(vec![tokens as u64,h as u64],"refiner norm1")?;cuda.run_rmsnorm_bf16(hidden,&block.norm1,&norm,tokens,h,weights.epsilon)?;
   let fused=alloc(vec![tokens as u64,(3*inner) as u64],"refiner fused QKV")?;cuda.run_linear_bf16(&norm,&block.qkv,&fused,tokens,h,3*inner)?;
   let q=alloc(vec![tokens as u64,inner as u64],"refiner Q")?;let k=alloc(vec![tokens as u64,inner as u64],"refiner K")?;let v=alloc(vec![tokens as u64,inner as u64],"refiner V")?;
-  cuda.split_qkv_interleaved_bf16(&fused,&q,&k,&v,tokens,heads)?;
+  cuda.split_qkv_stacked_bf16(&fused,&q,&k,&v,tokens,heads)?;
   let qn=alloc(vec![tokens as u64,inner as u64],"refiner normalized Q")?;let kn=alloc(vec![tokens as u64,inner as u64],"refiner normalized K")?;
   cuda.run_rmsnorm_bf16(&q,&block.q_norm,&qn,tokens*heads,d,weights.qk_epsilon)?;cuda.run_rmsnorm_bf16(&k,&block.k_norm,&kn,tokens*heads,d,weights.qk_epsilon)?;
   let attended=alloc(vec![tokens as u64,inner as u64],"refiner attention")?;cuda.run_attention_tiled_bf16(&qn,&kn,&v,&attended,tokens,heads)?;

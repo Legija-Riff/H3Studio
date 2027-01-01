@@ -45,6 +45,7 @@ type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void,
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionTiledBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type SplitQkvInterleavedBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32) -> i32;
+type SplitQkvStackedBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32) -> i32;
 type ResidualAddBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> i32;
 type TransformerBlockBf16 = unsafe extern "C" fn(*const TransformerBlockArgs) -> i32;
 type AdalnTableF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32, i32) -> i32;
@@ -334,6 +335,7 @@ pub struct NativeCuda {
     attention_reference_bf16: AttentionReferenceBf16,
     attention_tiled_bf16: AttentionTiledBf16,
     split_qkv_interleaved_bf16: SplitQkvInterleavedBf16,
+    split_qkv_stacked_bf16: SplitQkvStackedBf16,
     residual_add_bf16: ResidualAddBf16,
     transformer_block_bf16: TransformerBlockBf16,
     adaln_table_f32: AdalnTableF32,
@@ -402,6 +404,7 @@ impl NativeCuda {
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
             let attention_tiled_bf16: AttentionTiledBf16 = *library.get(b"h3_cuda_attention_tiled_bf16\0")?;
             let split_qkv_interleaved_bf16: SplitQkvInterleavedBf16 = *library.get(b"h3_cuda_split_qkv_interleaved_bf16\0")?;
+            let split_qkv_stacked_bf16: SplitQkvStackedBf16 = *library.get(b"h3_cuda_split_qkv_stacked_bf16\0")?;
             let residual_add_bf16: ResidualAddBf16 = *library.get(b"h3_cuda_residual_add_bf16\0")?;
             let transformer_block_bf16: TransformerBlockBf16 = *library.get(b"h3_cuda_transformer_block_bf16\0")?;
             let adaln_table_f32: AdalnTableF32 = *library.get(b"h3_cuda_adaln_from_table_f32\0")?;
@@ -451,6 +454,7 @@ impl NativeCuda {
                 attention_reference_bf16,
                 attention_tiled_bf16,
                 split_qkv_interleaved_bf16,
+                split_qkv_stacked_bf16,
                 residual_add_bf16,
                 transformer_block_bf16,
                 adaln_table_f32,
@@ -885,6 +889,13 @@ impl NativeCuda {
         for (name,x,need) in [("fused",fused,bytes*3),("Q",q,bytes),("K",k,bytes),("V",v,bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=fused.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("QKV {name} has invalid dtype, device or capacity"));}}
         let status=unsafe{(self.split_qkv_interleaved_bf16)(fused.handle,q.handle,k.handle,v.handle,tokens as i32,heads as i32)};
         if status!=0{return Err(anyhow!("CUDA QKV split failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    pub fn split_qkv_stacked_bf16(&self,fused:&DeviceTensor,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
+        if tokens==0||heads==0||tokens>i32::MAX as usize||heads>i32::MAX as usize{return Err(anyhow!("invalid stacked QKV dimensions"));}
+        let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(256)).ok_or_else(||anyhow!("QKV size overflow"))?;
+        for (name,x,need) in [("fused",fused,bytes.checked_mul(3).ok_or_else(||anyhow!("fused QKV size overflow"))?),("Q",q,bytes),("K",k,bytes),("V",v,bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=fused.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("stacked QKV {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.split_qkv_stacked_bf16)(fused.handle,q.handle,k.handle,v.handle,tokens as i32,heads as i32)};
+        if status!=0{return Err(anyhow!("CUDA stacked QKV split failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
     pub fn run_attention_tiled_bf16(&self,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,out:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
         if tokens==0||heads==0||tokens>i32::MAX as usize||heads>i32::MAX as usize||tokens.checked_mul(heads).is_none_or(|n|n>i32::MAX as usize){return Err(anyhow!("invalid tiled attention dimensions"));}

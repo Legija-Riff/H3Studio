@@ -58,6 +58,7 @@ H3_CUDA_API int h3_cuda_rope_3axis_bf16(void* input, void* positions, void* outp
 H3_CUDA_API int h3_cuda_attention_reference_bf16(void* query, void* key, void* value, void* additive_mask, void* output, int tokens, int heads, float scale);
 H3_CUDA_API int h3_cuda_attention_tiled_bf16(void* query, void* key, void* value, void* additive_mask, void* output, int tokens, int heads, float scale);
 H3_CUDA_API int h3_cuda_split_qkv_interleaved_bf16(void* fused, void* query, void* key, void* value, int tokens, int heads);
+H3_CUDA_API int h3_cuda_split_qkv_stacked_bf16(void* fused, void* query, void* key, void* value, int tokens, int heads);
 H3_CUDA_API int h3_cuda_residual_add_bf16(void* residual, void* update, void* output, int elements);
 
 typedef struct h3_cuda_transformer_block_args {

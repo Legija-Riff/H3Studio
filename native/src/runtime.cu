@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cfloat>
+#include <climits>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -152,6 +153,7 @@ __global__ void attention_tiled_bf16_kernel(const __nv_bfloat16* query,const __n
 }
 
 __global__ void split_qkv_interleaved_bf16_kernel(const __nv_bfloat16* fused,__nv_bfloat16* q,__nv_bfloat16* k,__nv_bfloat16* v,size_t n,int heads){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;const size_t token=i/(static_cast<size_t>(heads)*128),within=i%(static_cast<size_t>(heads)*128),head=within/128,channel=within%128;const size_t src=token*static_cast<size_t>(heads)*384+head*384+channel;q[i]=fused[src];k[i]=fused[src+128];v[i]=fused[src+256];}
+__global__ void split_qkv_stacked_bf16_kernel(const __nv_bfloat16* fused,__nv_bfloat16* q,__nv_bfloat16* k,__nv_bfloat16* v,size_t n,int heads){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;const size_t token=i/(static_cast<size_t>(heads)*128),within=i%(static_cast<size_t>(heads)*128),base=token*static_cast<size_t>(heads)*384+within;q[i]=fused[base];k[i]=fused[base+static_cast<size_t>(heads)*128];v[i]=fused[base+static_cast<size_t>(heads)*256];}
 __global__ void residual_add_bf16_kernel(const __nv_bfloat16* a,const __nv_bfloat16* b,__nv_bfloat16* out,size_t n){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<n)out[i]=__float2bfloat16_rn(__bfloat162float(a[i])+__bfloat162float(b[i]));}
 __global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* output, size_t elements, int columns) {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -607,7 +609,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x0001000du
+    return 0x0001000du;
 }
 
 }
@@ -968,6 +970,8 @@ int h3_cuda_split_qkv_interleaved_bf16(void* of,void* oq,void* ok,void* ov,int t
  split_qkv_interleaved_bf16_kernel<<<blocks,threads>>>(static_cast<const __nv_bfloat16*>(f->data),static_cast<__nv_bfloat16*>(q->data),static_cast<__nv_bfloat16*>(k->data),static_cast<__nv_bfloat16*>(v->data),n,heads);
  if(const int e=fail_cuda(cudaGetLastError(),"QKV split launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"QKV split synchronize"))return e;last_error.clear();return 0;
 }
+int h3_cuda_split_qkv_stacked_bf16(void* of,void* oq,void* ok,void* ov,int tokens,int heads){auto*f=static_cast<DeviceBuffer*>(of);auto*q=static_cast<DeviceBuffer*>(oq);auto*k=static_cast<DeviceBuffer*>(ok);auto*v=static_cast<DeviceBuffer*>(ov);if(!f||!q||!k||!v||tokens<=0||heads<=0||heads>256){last_error="invalid stacked QKV split arguments";return -1;}const size_t one=static_cast<size_t>(tokens)*heads*128*sizeof(uint16_t);if(f->ordinal!=q->ordinal||f->ordinal!=k->ordinal||f->ordinal!=v->ordinal||f->bytes<one*3||q->bytes<one||k->bytes<one||v->bytes<one){last_error="stacked QKV buffers have mismatched devices or insufficient capacity";return -1;}if(const int e=fail_cuda(cudaSetDevice(f->ordinal),"cudaSetDevice"))return e;constexpr int threads=256;split_qkv_stacked_bf16_kernel<<<static_cast<unsigned int>((static_cast<size_t>(tokens)*heads*128+threads-1)/threads),threads>>>(static_cast<const __nv_bfloat16*>(f->data),static_cast<__nv_bfloat16*>(q->data),static_cast<__nv_bfloat16*>(k->data),static_cast<__nv_bfloat16*>(v->data),static_cast<size_t>(tokens)*heads*128,heads);if(const int e=fail_cuda(cudaGetLastError(),"stacked QKV split launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"stacked QKV split synchronize"))return e;last_error.clear();return 0;}
+
 int h3_cuda_residual_add_bf16(void* oa,void* ob,void* oo,int elements){
  auto*a=static_cast<DeviceBuffer*>(oa);auto*b=static_cast<DeviceBuffer*>(ob);auto*o=static_cast<DeviceBuffer*>(oo);
  if(!a||!b||!o||elements<=0){last_error="invalid residual-add arguments";return -1;}const size_t bytes=static_cast<size_t>(elements)*sizeof(uint16_t);
