@@ -2,7 +2,11 @@
 
 Native Windows application foundation for MiniMax H3 FL2VA and Ref2VA.
 
-## Portable configuration\n\nH3 model configuration is embedded in the executable. On first launch, H3 Studio creates `conf/` beside the executable and writes the official FL2VA, Ref2VA, visual VAE, and audio VAE configuration files plus `conf/app.json`. Existing user-edited configuration files are preserved. No WanGP installation, Python runtime, Hugging Face configuration download, or network connection is required to initialize configuration. The portable application also creates `models/`, `outputs/`, `cache/`, and `logs/` beside the executable. Model weights are external: users can point H3 Studio at a local model directory; Hugging Face model download/catalog support is being built separately.\n\n## Current status
+## Portable configuration
+
+H3 model configuration is embedded in the executable. On first launch, H3 Studio creates `conf/` beside the executable and writes the official FL2VA, Ref2VA, visual VAE, and audio VAE configuration files plus `conf/app.json`. Existing user-edited configuration files are preserved. No WanGP installation, Python runtime, Hugging Face configuration download, or network connection is required to initialize configuration. The portable application also creates `models/`, `outputs/`, `cache/`, and `logs/` beside the executable. Model weights are external: users can point H3 Studio at a local model directory; Hugging Face model download/catalog support is being built separately.
+
+## Current status
 
 - Compact Rust/egui desktop UI for FL2VA and Ref2VA model inspection, with the shared Legija brand mark in the window and application header.
 - Safetensors validation and memory mapping, including Hugging Face shard-index discovery, so selecting one indexed shard opens the complete transformer checkpoint without mapping unrelated files.
