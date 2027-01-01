@@ -590,79 +590,66 @@ impl eframe::App for H3Studio {
                                 });
                                 ui.end_row();
                             });
-                            ui.add_space(6.0);
-                            ui.strong("Transformer checkpoint");
-                            if !self.transformer_candidates.is_empty() {
-                                let current = self.checkpoint.clone();
-                                egui::ComboBox::from_id_salt("transformer_candidate")
-                                    .width(ui.available_width())
-                                    .selected_text(current.as_ref().map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string()).unwrap_or_else(|| "Choose transformer checkpoint".to_owned()))
-                                    .show_ui(ui, |ui| {
-                                        let candidates = self.transformer_candidates.clone();
-                                        let mut selected_candidate = None;
-                                        for candidate in &candidates {
-                                            let label = candidate.file_name().unwrap_or_default().to_string_lossy();
-                                            if ui.selectable_label(current.as_ref() == Some(candidate), label.as_ref()).clicked() {
-                                                selected_candidate = Some(candidate.clone());
-                                            }
-                                        }
-                                        if let Some(candidate) = selected_candidate { self.open_checkpoint(candidate); }
-                                    });
-                            } else if ui.button("Open transformer checkpoint…").clicked() {
-                                if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
-                                    self.open_checkpoint(path);
+                            ui.add_space(8.0);
+                            ui.heading("Model files");
+                            ui.small("Each model component has its own full-width row. Browse opens only that component's file picker.");
+
+                            let row_width = ui.available_width();
+                            let label_width = 112.0;
+                            let button_width = 142.0;
+                            let name_width = (row_width - label_width - button_width - 20.0).max(120.0);
+
+                            ui.horizontal(|ui| {
+                                ui.add_sized([label_width, 28.0], egui::Label::new("Base model"));
+                                if ui.add_sized([button_width, 28.0], egui::Button::new("Open file…")).clicked() {
+                                    if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
+                                        self.open_checkpoint(path);
+                                    }
                                 }
-                            }
-                            if let Some(path) = &self.checkpoint {
-                                ui.small(format!("Selected: {}", path.display()));
-                            }
-                            if let Some(mapped) = &self.mapped_checkpoint {
-                                ui.small(format!("{} tensors · {} shard(s) mapped", mapped.tensor_count(), mapped.shard_count()));
-                            }
-                        });
-
-                        if self.model_root.is_some() && self.model_config_architecture != Some(self.architecture) {
-                            let selected = self.transformer_candidates.iter().find(|path| {
-                                let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("").to_ascii_lowercase();
-                                match self.architecture { Architecture::Fl2va => name.contains("fl2va"), Architecture::Ref2va => name.contains("ref2va") }
-                            }).cloned().or_else(|| self.checkpoint.clone());
-                            if let Some(path) = selected { self.open_checkpoint(path); }
-                        }
-
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.heading("02  ·  MODEL COMPONENTS");
-                            egui::Grid::new("model_component_grid").num_columns(2).spacing([12.0, 10.0]).show(ui, |ui| {
-                                ui.vertical(|ui| {
-                                    ui.strong("Visual VAE");
-                                    if ui.button("Select visual VAE…").clicked() {
-                                        self.visual_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
-                                    }
-                                    ui.small(self.visual_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                                });
-                                ui.vertical(|ui| {
-                                    ui.strong("Audio VAE");
-                                    if ui.button("Select audio VAE…").clicked() {
-                                        self.audio_vae_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
-                                    }
-                                    ui.small(self.audio_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                                });
-                                ui.end_row();
-                                ui.vertical(|ui| {
-                                    ui.strong("Text encoder");
-                                    if ui.button("Select text encoder…").clicked() {
-                                        self.text_encoder_path = rfd::FileDialog::new().add_filter("Weights", &["safetensors", "sft", "gguf"]).pick_file();
-                                    }
-                                    ui.small(self.text_encoder_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                                });
-                                ui.vertical(|ui| {
-                                    ui.strong("VDN module");
-                                    if ui.button("Select VDN module…").clicked() {
-                                        self.vdn_module_path = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file();
-                                    }
-                                    ui.small(self.vdn_module_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned()));
-                                });
-                                ui.end_row();
+                                let name = self.checkpoint.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "No base model selected".to_owned());
+                                ui.add_sized([name_width, 28.0], egui::Label::new(name).truncate());
                             });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([label_width, 28.0], egui::Label::new("VDN module"));
+                                if ui.add_sized([button_width, 28.0], egui::Button::new("Open file…")).clicked() {
+                                    if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
+                                        self.vdn_module_path = Some(path);
+                                    }
+                                }
+                                let name = self.vdn_module_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected (optional)".to_owned());
+                                ui.add_sized([name_width, 28.0], egui::Label::new(name).truncate());
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([label_width, 28.0], egui::Label::new("Audio VAE"));
+                                if ui.add_sized([button_width, 28.0], egui::Button::new("Open file…")).clicked() {
+                                    if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
+                                        self.audio_vae_path = Some(path);
+                                    }
+                                }
+                                let name = self.audio_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned());
+                                ui.add_sized([name_width, 28.0], egui::Label::new(name).truncate());
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([label_width, 28.0], egui::Label::new("Video VAE"));
+                                if ui.add_sized([button_width, 28.0], egui::Button::new("Open file…")).clicked() {
+                                    if let Some(path) = rfd::FileDialog::new().add_filter("Safetensors", &["safetensors", "sft"]).pick_file() {
+                                        self.visual_vae_path = Some(path);
+                                    }
+                                }
+                                let name = self.visual_vae_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned());
+                                ui.add_sized([name_width, 28.0], egui::Label::new(name).truncate());
+                            });
+                            ui.horizontal(|ui| {
+                                ui.add_sized([label_width, 28.0], egui::Label::new("Text encoder"));
+                                if ui.add_sized([button_width, 28.0], egui::Button::new("Open file…")).clicked() {
+                                    if let Some(path) = rfd::FileDialog::new().add_filter("Weights", &["safetensors", "sft", "gguf"]).pick_file() {
+                                        self.text_encoder_path = Some(path);
+                                    }
+                                }
+                                let name = self.text_encoder_path.as_ref().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "Not selected".to_owned());
+                                ui.add_sized([name_width, 28.0], egui::Label::new(name).truncate());
+                            });
+                            ui.add_space(4.0);
                             egui::CollapsingHeader::new("Component paths and validation").default_open(false).show(ui, |ui| {
                                 ui.add(egui::TextEdit::multiline(&mut self.component_report).desired_rows(5).desired_width(ui.available_width()).interactive(true));
                                 if ui.button("Copy component paths").clicked() { ctx.copy_text(self.component_report.clone()); }
