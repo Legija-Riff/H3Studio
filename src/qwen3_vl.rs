@@ -1,6 +1,6 @@
 //! Native CUDA execution of the 50-layer Qwen3-VL language stack used by MiniMax H3.
-//! Visual token construction and tokenizer integration are separate front-end stages;
-//! this module consumes the BF16 token embeddings produced by that front end.
+//! Tokenizer integration and memory-mapped token embedding lookup feed this module's
+//! text-only path. Qwen3-VL visual token construction and image conditioning remain separate.
 use anyhow::{anyhow,Context,Result};
 use serde_json::Value;
 use crate::{native_cuda::{DeviceElementType,DeviceTensor,NativeCuda},safetensors::MappedSafetensorsSet};
