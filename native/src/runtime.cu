@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <mma.h>
 
 #include <cmath>
 #include <cfloat>
@@ -207,21 +208,63 @@ __global__ void convrot_rotate_bf16_kernel(const __nv_bfloat16* input, __nv_bflo
 // WanGP Community License 2.0: ConvRot is weight-only INT8. Activations remain BF16;
 // apply the same normalized H4 rotation to activations, then accumulate against
 // the already-rotated INT8 weight rows and apply each output row's FP32 scale.
+// WanGP Community License 2.0: port of shared/kernels/native_int8/linear.cu.
+// Weight-only INT8 MMA: BF16 activations are preserved, INT8 weight values are
+// represented exactly as BF16 in a tile, accumulated in FP32, then row-scaled.
 __global__ void convrot_int8_gemm_bf16_kernel(const __nv_bfloat16* activations,
     const int8_t* weights, const float* weight_scales, __nv_bfloat16* output,
     int rows, int columns, int out_features) {
+#if __CUDA_ARCH__ >= 800
+    using namespace nvcuda;
+    constexpr int TILE = 16;
+    const int row0 = static_cast<int>(blockIdx.y) * TILE;
+    const int col0 = static_cast<int>(blockIdx.x) * TILE;
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ __align__(32) __nv_bfloat16 a[TILE * TILE];
+    __shared__ __align__(32) __nv_bfloat16 b[TILE * TILE];
+    __shared__ __align__(32) float accum[TILE * TILE];
+    wmma::fragment<wmma::matrix_a, TILE, TILE, TILE, __nv_bfloat16, wmma::row_major> fa;
+    wmma::fragment<wmma::matrix_b, TILE, TILE, TILE, __nv_bfloat16, wmma::col_major> fb;
+    wmma::fragment<wmma::accumulator, TILE, TILE, TILE, float> fc;
+    wmma::fill_fragment(fc, 0.0f);
+    for (int base = 0; base < columns; base += TILE) {
+        for (int i = tid; i < TILE * TILE; i += blockDim.x) {
+            const int r = row0 + i / TILE;
+            const int k = base + i % TILE;
+            a[i] = (r < rows && k < columns)
+                ? activations[static_cast<size_t>(r) * columns + k] : __float2bfloat16(0.0f);
+            const int n = col0 + i % TILE;
+            const int bk = base + i / TILE;
+            b[i] = (n < out_features && bk < columns)
+                ? __float2bfloat16(static_cast<float>(weights[static_cast<size_t>(n) * columns + bk]))
+                : __float2bfloat16(0.0f);
+        }
+        __syncthreads();
+        wmma::load_matrix_sync(fa, a, TILE);
+        wmma::load_matrix_sync(fb, b, TILE);
+        wmma::mma_sync(fc, fa, fb, fc);
+        __syncthreads();
+    }
+    wmma::store_matrix_sync(accum, fc, TILE, wmma::mem_row_major);
+    __syncthreads();
+    for (int i = tid; i < TILE * TILE; i += blockDim.x) {
+        const int r = row0 + i / TILE;
+        const int n = col0 + i % TILE;
+        if (r < rows && n < out_features) {
+            output[static_cast<size_t>(r) * out_features + n] =
+                __float2bfloat16_rn(accum[i] * weight_scales[n]);
+        }
+    }
+#else
     const int row = static_cast<int>(blockIdx.y);
     const int out = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (out >= out_features) return;
+    if (row >= rows || out >= out_features) return;
     float sum = 0.0f;
-    const size_t activation_base = static_cast<size_t>(row) * columns;
-    const size_t weight_base = static_cast<size_t>(out) * columns;
-    for (int k = 0; k < columns; ++k) {
-        sum = fmaf(__bfloat162float(activations[activation_base + k]),
-                   static_cast<float>(weights[weight_base + k]), sum);
-    }
-    output[static_cast<size_t>(row) * out_features + out] =
-        __float2bfloat16_rn(sum * weight_scales[out]);
+    for (int k = 0; k < columns; ++k)
+        sum = fmaf(__bfloat162float(activations[static_cast<size_t>(row) * columns + k]),
+                   static_cast<float>(weights[static_cast<size_t>(out) * columns + k]), sum);
+    output[static_cast<size_t>(row) * out_features + out] = __float2bfloat16_rn(sum * weight_scales[out]);
+#endif
 }
 
 int fail_cuda(cudaError_t status, const char* operation) {
@@ -862,7 +905,7 @@ int h3_cuda_linear_convrot_bf16(void* opaque_input, void* opaque_weight, void* o
     convrot_rotate_bf16_kernel<<<dim3(in_features / group_size, rows), group_size>>>(
         static_cast<const __nv_bfloat16*>(input->data), static_cast<__nv_bfloat16*>(rotated.data), rows, in_features, group_size);
     if (const int error = fail_cuda(cudaGetLastError(), "ConvRot rotation launch")) { cleanup(); return error; }
-    convrot_int8_gemm_bf16_kernel<<<dim3((out_features + 127) / 128, rows), 128>>>(
+    convrot_int8_gemm_bf16_kernel<<<dim3((out_features + 15) / 16, (rows + 15) / 16), 256>>>(
         static_cast<const __nv_bfloat16*>(rotated.data), static_cast<const int8_t*>(weight->data),
         static_cast<const float*>(scale->data), static_cast<__nv_bfloat16*>(output->data),
         rows, in_features, out_features);
