@@ -23,7 +23,7 @@ impl Qwen3VlTextConfig{
   cfg.validate()?;Ok(cfg)
  }
  pub fn validate(&self)->Result<()>{
-  if self.hidden_size==0||self.intermediate_size==0||self.num_hidden_layers<50||self.num_attention_heads==0||self.num_key_value_heads==0||self.head_dim!=128||self.num_attention_heads%self.num_key_value_heads!=0||self.num_attention_heads*self.head_dim!=self.hidden_size||self.num_hidden_layers<50{return Err(anyhow!("unsupported Qwen3-VL text architecture: expected >=50 layers, head_dim 128, hidden=heads*128 and integral GQA groups"));}
+  if self.hidden_size==0||self.intermediate_size==0||self.num_hidden_layers<50||self.num_attention_heads==0||self.num_key_value_heads==0||self.head_dim!=128||self.num_attention_heads%self.num_key_value_heads!=0||self.num_attention_heads.checked_mul(self.head_dim)!=Some(self.hidden_size)||self.num_hidden_layers<50{return Err(anyhow!("unsupported Qwen3-VL text architecture: expected >=50 layers, head_dim 128, hidden=heads*128 and integral GQA groups"));}
   if self.attention_bias{return Err(anyhow!("Qwen3-VL attention_bias=true is not yet supported by the native layer loader"));}
   Ok(())
  }
@@ -124,3 +124,21 @@ pub(crate) fn run_qwen3_vl_text_layers(cuda:&NativeCuda,checkpoint:&MappedSafete
  hidden_owned.ok_or_else(||anyhow!("Qwen3-VL encoder produced no layer outputs"))
 }
 fn inner_dim(heads:usize,d:usize)->usize{heads*d}
+
+#[cfg(test)]
+mod tests{
+ use super::*;
+ #[test]
+ fn parses_h3_qwen3_vl_32b_text_config(){
+  let json=r#"{"text_config":{"hidden_size":5120,"intermediate_size":17408,"num_hidden_layers":64,"num_attention_heads":64,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"attention_bias":false}}"#;
+  let cfg=Qwen3VlTextConfig::from_json(json).unwrap();
+  assert_eq!(cfg.hidden_size,5120);assert_eq!(cfg.intermediate_size,17408);
+  assert_eq!(cfg.num_attention_heads,64);assert_eq!(cfg.num_key_value_heads,8);
+  assert_eq!(cfg.head_dim,128);assert_eq!(cfg.num_hidden_layers,64);
+ }
+ #[test]
+ fn rejects_qwen_config_with_non_h3_head_width(){
+  let json=r#"{"text_config":{"hidden_size":4096,"intermediate_size":11008,"num_hidden_layers":32,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128}}"#;
+  assert!(Qwen3VlTextConfig::from_json(json).is_err());
+ }
+}

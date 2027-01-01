@@ -746,7 +746,7 @@ int h3_cuda_attention_tiled_bf16(void* oq,void* ok,void* ov,void* om,void* oo,in
  auto*q=static_cast<DeviceBuffer*>(oq);auto*k=static_cast<DeviceBuffer*>(ok);auto*v=static_cast<DeviceBuffer*>(ov);auto*m=static_cast<DeviceBuffer*>(om);auto*out=static_cast<DeviceBuffer*>(oo);
  if(!q||!k||!v||!out||tokens<=0||heads<=0||heads>256||static_cast<int64_t>(tokens)*heads>INT_MAX||!std::isfinite(scale)||scale<=0.0f){last_error="invalid BF16 tiled attention arguments";return -1;}
  const size_t bytes=static_cast<size_t>(tokens)*static_cast<size_t>(heads)*128*sizeof(uint16_t);
- if(q->ordinal!=k->ordinal||q->ordinal!=v->ordinal||q->ordinal!=out->ordinal||q->bytes<bytes||k->bytes<bytes||v->bytes<bytes||out->bytes<bytes||(m&&m->ordinal!=q->ordinal)){last_error="BF16 tiled attention buffers have mismatched devices or insufficient capacity";return -1;}
+ if(q->ordinal!=k->ordinal||q->ordinal!=v->ordinal||q->ordinal!=out->ordinal||q->bytes<bytes||k->bytes<bytes||v->bytes<bytes||out->bytes<bytes||(m&&(m->ordinal!=q->ordinal||m->bytes<static_cast<size_t>(tokens)*static_cast<size_t>(tokens)*sizeof(float)))){last_error="BF16 tiled attention buffers have mismatched devices or insufficient capacity";return -1;}
  if(const int e=fail_cuda(cudaSetDevice(q->ordinal),"cudaSetDevice"))return e;
  attention_tiled_bf16_kernel<<<static_cast<unsigned int>(tokens*heads),128>>>(static_cast<const __nv_bfloat16*>(q->data),static_cast<const __nv_bfloat16*>(k->data),static_cast<const __nv_bfloat16*>(v->data),m?static_cast<const float*>(m->data):nullptr,static_cast<__nv_bfloat16*>(out->data),tokens,heads,scale);
  if(const int e=fail_cuda(cudaGetLastError(),"tiled attention kernel launch"))return e;
