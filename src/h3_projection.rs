@@ -148,7 +148,7 @@ pub fn project_audio_latents(
     let channels = config.audio_in_channels;
     if latent.len() != checked_product(&[channels, audio_steps, 2], "audio latent")? ||
         latent.iter().any(|x| !x.is_finite()) {
-        return Err(anyhow!("audio latent must have shape [channels, audio_steps, 2] and finite values"));
+        return Err(anyhow!("audio latent must have shape [channels, 2, audio_steps] and finite values"));
     }
     let mut rows = Vec::with_capacity(latent.len());
     for stereo in 0..2 {
