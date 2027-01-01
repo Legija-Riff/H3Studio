@@ -38,6 +38,7 @@ type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32,
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
+type LinearInt8Bf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32, i32) -> i32;
 type LinearConvRotBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32, i32) -> i32;
 type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AddBiasBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
@@ -329,6 +330,7 @@ pub struct NativeCuda {
     gemm_bf16: GemmBf16,
     linear_f32: LinearF32,
     linear_bf16: LinearBf16,
+    linear_int8_bf16: LinearInt8Bf16,
     linear_convrot_bf16: LinearConvRotBf16,
     rmsnorm_bf16: RmsNormBf16,
     add_bias_bf16: AddBiasBf16,
@@ -383,7 +385,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_000e {
+            if version != 0x0001_000f {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -399,6 +401,7 @@ impl NativeCuda {
             let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
             let linear_f32: LinearF32 = *library.get(b"h3_cuda_linear_f32\0")?;
             let linear_bf16: LinearBf16 = *library.get(b"h3_cuda_linear_bf16\0")?;
+            let linear_int8_bf16: LinearInt8Bf16 = *library.get(b"h3_cuda_linear_int8_bf16\0")?;
             let linear_convrot_bf16: LinearConvRotBf16 = *library.get(b"h3_cuda_linear_convrot_bf16\0")?;
             let rmsnorm_bf16: RmsNormBf16 = *library.get(b"h3_cuda_rmsnorm_bf16\0")?;
             let add_bias_bf16: AddBiasBf16 = *library.get(b"h3_cuda_add_bias_bf16\0")?;
@@ -420,7 +423,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.14\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.15\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -450,6 +453,7 @@ impl NativeCuda {
                 gemm_bf16,
                 linear_f32,
                 linear_bf16,
+                linear_int8_bf16,
                 linear_convrot_bf16,
                 rmsnorm_bf16,
                 add_bias_bf16,
@@ -582,6 +586,12 @@ impl NativeCuda {
         Ok(())
     }
 
+    pub fn upload_i8_tensor(&self,checkpoint:&crate::safetensors::MappedSafetensorsSet,name:&str,ordinal:i32)->Result<DeviceTensor>{
+        let info=checkpoint.tensor_info(name).with_context(||format!("tensor {name} does not exist in the selected checkpoint"))?;
+        if info.dtype!="I8"{return Err(anyhow!("tensor {name} must be I8, found {}",info.dtype));}
+        self.upload_payload(checkpoint.tensor_bytes(name)?,info.shape.clone(),ordinal,name,DeviceElementType::I8)
+    }
+
     pub fn upload_f32_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32) -> Result<DeviceTensor> {
         let info = checkpoint.tensor_info(name).with_context(|| format!("tensor {name} does not exist in the selected checkpoint"))?;
         if info.dtype != "F32" {
@@ -712,6 +722,17 @@ impl NativeCuda {
             return Err(anyhow!("FP32 linear projection failed ({status}): {}", unsafe { read_error(self.last_error) }));
         }
         Ok(())
+    }
+
+    pub fn run_linear_int8_bf16(&self,input:&DeviceTensor,weight:&DeviceTensor,scale:&DeviceTensor,output:&DeviceTensor,rows:usize,in_features:usize,out_features:usize)->Result<()>{
+        if rows==0||in_features==0||out_features==0||[rows,in_features,out_features].iter().any(|v|*v>i32::MAX as usize){return Err(anyhow!("invalid INT8 linear dimensions"));}
+        let input_bytes=rows.checked_mul(in_features).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("INT8 linear input overflow"))?;
+        let weight_bytes=out_features.checked_mul(in_features).ok_or_else(||anyhow!("INT8 linear weight overflow"))?;
+        let output_bytes=rows.checked_mul(out_features).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("INT8 linear output overflow"))?;
+        let scales=scale.shape.iter().try_fold(1usize,|n,d|n.checked_mul(*d as usize)).ok_or_else(||anyhow!("INT8 scale shape overflow"))?;
+        if input.element_type!=DeviceElementType::Bf16||weight.element_type!=DeviceElementType::I8||scale.element_type!=DeviceElementType::F32||output.element_type!=DeviceElementType::Bf16||input.ordinal!=weight.ordinal||input.ordinal!=scale.ordinal||input.ordinal!=output.ordinal||input.shape!=vec![rows as u64,in_features as u64]||weight.shape!=vec![out_features as u64,in_features as u64]||output.shape!=vec![rows as u64,out_features as u64]||!(scales==1||scales==out_features)||input.bytes<input_bytes||weight.bytes<weight_bytes||scale.bytes<scales*4||output.bytes<output_bytes{return Err(anyhow!("INT8 linear input, weight, scale or output has invalid shape, dtype, device or capacity"));}
+        let status=unsafe{(self.linear_int8_bf16)(input.handle,weight.handle,scale.handle,output.handle,rows as i32,in_features as i32,out_features as i32,scales as i32)};
+        if status!=0{return Err(anyhow!("CUDA INT8 linear failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
 
     pub fn run_linear_bf16(

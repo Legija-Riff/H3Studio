@@ -45,6 +45,8 @@ H3_CUDA_API int h3_cuda_gemm_bf16(void* a, void* b, void* c, int m, int n, int k
 /* FP32 row-major Linear: input [rows,in], weight [out,in], bias [out], output [rows,out]. */
 H3_CUDA_API int h3_cuda_linear_f32(void* input, void* weight, void* bias, void* output, int rows, int in_features, int out_features);
 H3_CUDA_API int h3_cuda_linear_bf16(void* input, void* weight, void* output, int rows, int in_features, int out_features);
+/* Quanto-style signed INT8 weights with scalar or per-output-row FP32 scales. */
+H3_CUDA_API int h3_cuda_linear_int8_bf16(void* input, void* weight_i8, void* weight_scale_f32, void* output, int rows, int in_features, int out_features, int scale_count);
 /* Native WanGP ConvRot: BF16 input, row-major INT8 [out,in] weights, FP32 per-row scales. */
 H3_CUDA_API int h3_cuda_linear_convrot_bf16(void* input, void* weight_i8, void* weight_scale_f32, void* output, int rows, int in_features, int out_features, int group_size);
 

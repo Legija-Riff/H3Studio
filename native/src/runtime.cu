@@ -29,6 +29,7 @@ __global__ void add_bias_f32_kernel(float* output, const float* bias, size_t ele
     if (index < elements) output[index] += bias[index % static_cast<size_t>(columns)];
 }
 
+__global__ void dequantize_int8_rows_bf16_kernel(const int8_t* source,const float* scales,__nv_bfloat16* output,size_t elements,int columns,int scale_count){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=elements)return;const size_t row=i/static_cast<size_t>(columns);const float scale=scales[scale_count==1?0:row];output[i]=__float2bfloat16_rn(static_cast<float>(source[i])*scale);}
 __global__ void add_bias_bf16_kernel(__nv_bfloat16* output,const __nv_bfloat16* bias,size_t elements,int columns){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements)output[i]=__float2bfloat16_rn(__bfloat162float(output[i])+__bfloat162float(bias[i%static_cast<size_t>(columns)]));}
 __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloat16* weight, __nv_bfloat16* output, int columns, float epsilon) {
     const int row = blockIdx.x;
@@ -568,6 +569,23 @@ int h3_cuda_linear_f32(void* opaque_input, void* opaque_weight, void* opaque_bia
     return result;
 }
 
+int h3_cuda_linear_int8_bf16(void* opaque_input,void* opaque_weight,void* opaque_scale,void* opaque_output,int rows,int in_features,int out_features,int scale_count){
+ auto*input=static_cast<DeviceBuffer*>(opaque_input);auto*weight=static_cast<DeviceBuffer*>(opaque_weight);auto*scale=static_cast<DeviceBuffer*>(opaque_scale);auto*output=static_cast<DeviceBuffer*>(opaque_output);
+ if(!input||!weight||!scale||!output||rows<=0||in_features<=0||out_features<=0||(scale_count!=1&&scale_count!=out_features)){last_error="invalid INT8-to-BF16 linear arguments";return -1;}
+ const size_t ib=static_cast<size_t>(rows)*in_features*sizeof(uint16_t),wb=static_cast<size_t>(out_features)*in_features, sb=static_cast<size_t>(scale_count)*sizeof(float),ob=static_cast<size_t>(rows)*out_features*sizeof(uint16_t),db=static_cast<size_t>(out_features)*in_features*sizeof(uint16_t);
+ if(input->ordinal!=weight->ordinal||input->ordinal!=scale->ordinal||input->ordinal!=output->ordinal||input->bytes<ib||weight->bytes<wb||scale->bytes<sb||output->bytes<ob||input==output||weight==output||scale==output){last_error="INT8 linear buffers have mismatched devices, aliasing or insufficient capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(input->ordinal),"cudaSetDevice"))return e;
+ __nv_bfloat16* dense=nullptr;if(const int e=fail_cuda(cudaMalloc(reinterpret_cast<void**>(&dense),db),"cudaMalloc(INT8 dequantized weight)"))return e;
+ constexpr int threads=256;const size_t elements=static_cast<size_t>(out_features)*in_features;const int blocks=static_cast<int>((elements+threads-1)/threads);
+ dequantize_int8_rows_bf16_kernel<<<blocks,threads>>>(static_cast<const int8_t*>(weight->data),static_cast<const float*>(scale->data),dense,elements,in_features,scale_count);
+ int result=fail_cuda(cudaGetLastError(),"INT8 weight dequantization launch");
+ cublasHandle_t handle=nullptr;if(result==0)result=fail_cublas(cublasCreate(&handle),"cublasCreate(INT8 linear)");
+ if(result==0){const float alpha=1.0f,beta=0.0f;const auto status=cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,out_features,rows,in_features,&alpha,dense,CUDA_R_16BF,in_features,input->data,CUDA_R_16BF,in_features,&beta,output->data,CUDA_R_16BF,out_features,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT_TENSOR_OP);result=fail_cublas(status,"cublasGemmEx(dequantized INT8 Linear)");}
+ if(handle){const auto e=cublasDestroy(handle);if(result==0)result=fail_cublas(e,"cublasDestroy(INT8 linear)");}
+ const auto free_status=cudaFree(dense);if(result==0)result=fail_cuda(free_status,"cudaFree(INT8 dequantized weight)");
+ if(result==0)last_error.clear();return result;
+}
+
 int h3_cuda_linear_bf16(void* opaque_input, void* opaque_weight, void* opaque_output,
     int rows, int in_features, int out_features) {
     auto* input = static_cast<DeviceBuffer*>(opaque_input);
@@ -610,7 +628,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x0001000eu;
+    return 0x0001000fu;
 }
 
 }
