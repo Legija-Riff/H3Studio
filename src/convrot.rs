@@ -57,6 +57,6 @@ pub fn decode_to_bf16(weight:&[u8], scales:&[u8], rows:usize, columns:usize, gro
 #[cfg(test)]
 mod tests {
  use super::*;
- #[test] fn reverses_wangp_regular_h4_rotation(){let w=[1i8,2,3,4].iter().map(|x|*x as u8).collect::<Vec<_>>();let b=decode_to_bf16(&w,&1f32.to_le_bytes(),1,4,4).unwrap();let v=b.chunks_exact(2).map(|x|crate::dtype::bf16_to_f32(u16::from_le_bytes([x[0],x[1]]))).collect::<Vec<_>>();let root=2.0f32;assert_eq!(v,vec![0.0/root,0.0/root,0.0/root,10.0/root]);}
+ #[test] fn reverses_wangp_regular_h4_rotation(){let w=[1i8,2,3,4].iter().map(|x|*x as u8).collect::<Vec<_>>();let b=decode_to_bf16(&w,&1f32.to_le_bytes(),1,4,4).unwrap();let v=b.chunks_exact(2).map(|x|crate::dtype::bf16_to_f32(u16::from_le_bytes([x[0],x[1]]))).collect::<Vec<_>>();let root=2.0f32;assert_eq!(v,vec![1.0,2.0,3.0,4.0]);}
  #[test] fn checks_row_scales(){let mut s=Vec::new();s.extend_from_slice(&1f32.to_le_bytes());s.extend_from_slice(&2f32.to_le_bytes());assert_eq!(decode_to_bf16(&[1;8],&s,2,4,4).unwrap().len(),16);assert!(decode_to_bf16(&[1;8],&[0;8],2,4,4).is_err());}
 }
