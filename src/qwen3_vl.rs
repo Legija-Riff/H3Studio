@@ -7,7 +7,7 @@ use crate::{native_cuda::{DeviceElementType,DeviceTensor,NativeCuda},safetensors
 
 #[derive(Clone,Debug)]
 pub(crate) struct Qwen3VlTextConfig{
- pub hidden_size:usize,pub intermediate_size:usize,pub num_hidden_layers:usize,
+ pub vocab_size:usize,pub hidden_size:usize,pub intermediate_size:usize,pub num_hidden_layers:usize,
  pub num_attention_heads:usize,pub num_key_value_heads:usize,pub head_dim:usize,
  pub rms_norm_eps:f32,pub rope_theta:f32,pub attention_bias:bool,
 }
@@ -17,9 +17,9 @@ impl Qwen3VlTextConfig{
   let t=root.get("text_config").unwrap_or(&root);
   let int=|key:&str|->Result<usize>{let v=t.get(key).and_then(Value::as_u64).ok_or_else(||anyhow!("Qwen3-VL config missing integer '{key}'"))?;usize::try_from(v).map_err(|_|anyhow!("Qwen3-VL '{key}' exceeds addressable range"))};
   let float=|key:&str,default:f32|->Result<f32>{let v=t.get(key).and_then(Value::as_f64).map(|x|x as f32).unwrap_or(default);if !v.is_finite()||v<=0.0{return Err(anyhow!("Qwen3-VL '{key}' must be finite and positive"));}Ok(v)};
-  let hidden_size=int("hidden_size")?;let num_attention_heads=int("num_attention_heads")?;
+  let vocab_size=int("vocab_size")?;let hidden_size=int("hidden_size")?;let num_attention_heads=int("num_attention_heads")?;
   let head_dim=t.get("head_dim").and_then(Value::as_u64).map(|v|v as usize).unwrap_or(hidden_size/num_attention_heads.max(1));
-  let cfg=Self{hidden_size,intermediate_size:int("intermediate_size")?,num_hidden_layers:int("num_hidden_layers")?,num_attention_heads,num_key_value_heads:int("num_key_value_heads")?,head_dim,rms_norm_eps:float("rms_norm_eps",1e-6)?,rope_theta:float("rope_theta",1_000_000.0)?,attention_bias:t.get("attention_bias").and_then(Value::as_bool).unwrap_or(false)};
+  let cfg=Self{vocab_size,hidden_size,intermediate_size:int("intermediate_size")?,num_hidden_layers:int("num_hidden_layers")?,num_attention_heads,num_key_value_heads:int("num_key_value_heads")?,head_dim,rms_norm_eps:float("rms_norm_eps",1e-6)?,rope_theta:float("rope_theta",1_000_000.0)?,attention_bias:t.get("attention_bias").and_then(Value::as_bool).unwrap_or(false)};
   cfg.validate()?;Ok(cfg)
  }
  pub fn validate(&self)->Result<()>{
@@ -86,6 +86,23 @@ pub(crate) fn load_qwen3_vl_layer(cuda:&NativeCuda,checkpoint:&MappedSafetensors
   down:load_linear(cuda,checkpoint,&get("mlp.down_proj.weight"),hidden,ffn,ordinal)?,
  })
 }
+
+pub(crate) fn embed_qwen_tokens(cuda:&NativeCuda,checkpoint:&MappedSafetensorsSet,cfg:&Qwen3VlTextConfig,token_ids:&[u32],ordinal:i32)->Result<DeviceTensor>{
+ if token_ids.is_empty(){return Err(anyhow!("Qwen token sequence is empty"));}
+ if token_ids.iter().any(|id|*id as usize>=cfg.vocab_size){return Err(anyhow!("Qwen token ID is outside vocabulary size {}",cfg.vocab_size));}
+ let name=unique(checkpoint,"language_model.embed_tokens.weight")?;let info=checkpoint.tensor_info(&name).unwrap();
+ if info.dtype!="BF16"||info.shape!=vec![cfg.vocab_size as u64,cfg.hidden_size as u64]{return Err(anyhow!("Qwen embedding table '{name}' must be BF16 [{},{}], found {} {:?}",cfg.vocab_size,cfg.hidden_size,info.dtype,info.shape));}
+ let payload=checkpoint.tensor_bytes(&name)?;let row_bytes=cfg.hidden_size.checked_mul(2).ok_or_else(||anyhow!("Qwen embedding row size overflow"))?;
+ let count=token_ids.len().checked_mul(cfg.hidden_size).ok_or_else(||anyhow!("Qwen embedding output size overflow"))?;let mut selected=Vec::with_capacity(count);
+ for id in token_ids{let start=(*id as usize).checked_mul(row_bytes).ok_or_else(||anyhow!("Qwen embedding offset overflow"))?;let end=start.checked_add(row_bytes).ok_or_else(||anyhow!("Qwen embedding range overflow"))?;let row=payload.get(start..end).ok_or_else(||anyhow!("Qwen embedding row {id} extends beyond the mapped table"))?;for pair in row.chunks_exact(2){selected.push(u16::from_le_bytes([pair[0],pair[1]]));}}
+ cuda.upload_bf16_values(&selected,vec![token_ids.len() as u64,cfg.hidden_size as u64],ordinal,"Qwen3-VL token embeddings")
+}
+pub(crate) fn run_h3_text_prompt(cuda:&NativeCuda,qwen_checkpoint:&MappedSafetensorsSet,qwen_cfg:&Qwen3VlTextConfig,h3_checkpoint:&MappedSafetensorsSet,h3_cfg:&crate::model::H3TransformerConfig,token_ids:&[u32],ordinal:i32)->Result<DeviceTensor>{
+ let embeddings=embed_qwen_tokens(cuda,qwen_checkpoint,qwen_cfg,token_ids,ordinal)?;
+ let qwen_states=run_qwen3_vl_text_layers(cuda,qwen_checkpoint,qwen_cfg,&embeddings,token_ids.len(),ordinal)?;
+ let refiner=crate::token_refiner::load_token_refiner_weights(cuda,h3_checkpoint,h3_cfg,ordinal)?;
+ crate::token_refiner::run_h3_text_conditioning(cuda,&refiner,&qwen_states,token_ids.len())
+}
 pub(crate) fn run_qwen3_vl_text_layers(cuda:&NativeCuda,checkpoint:&MappedSafetensorsSet,cfg:&Qwen3VlTextConfig,embeddings:&DeviceTensor,tokens:usize,ordinal:i32)->Result<DeviceTensor>{
  cfg.validate()?;if tokens==0||tokens>i32::MAX as usize||embeddings.element_type!=DeviceElementType::Bf16||embeddings.ordinal!=ordinal||embeddings.shape!=vec![tokens as u64,cfg.hidden_size as u64]{return Err(anyhow!("Qwen3-VL input embeddings must be BF16 [tokens,{}] on GPU {ordinal}",cfg.hidden_size));}
  let heads=cfg.num_attention_heads;let kv_heads=cfg.num_key_value_heads;let d=cfg.head_dim;let hidden=cfg.hidden_size;let ffn=cfg.intermediate_size;
@@ -130,9 +147,9 @@ mod tests{
  use super::*;
  #[test]
  fn parses_h3_qwen3_vl_32b_text_config(){
-  let json=r#"{"text_config":{"hidden_size":5120,"intermediate_size":17408,"num_hidden_layers":64,"num_attention_heads":64,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"attention_bias":false}}"#;
+  let json=r#"{"text_config":{"vocab_size":152064,"hidden_size":5120,"intermediate_size":17408,"num_hidden_layers":64,"num_attention_heads":64,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"attention_bias":false}}"#;
   let cfg=Qwen3VlTextConfig::from_json(json).unwrap();
-  assert_eq!(cfg.hidden_size,5120);assert_eq!(cfg.intermediate_size,17408);
+  assert_eq!(cfg.vocab_size,152064);assert_eq!(cfg.hidden_size,5120);assert_eq!(cfg.intermediate_size,17408);
   assert_eq!(cfg.num_attention_heads,64);assert_eq!(cfg.num_key_value_heads,8);
   assert_eq!(cfg.head_dim,128);assert_eq!(cfg.num_hidden_layers,64);
  }
