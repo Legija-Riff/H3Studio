@@ -1,9 +1,8 @@
 //! GPU-resident loader for the WanGP MiniMax-H3 token-refiner weights.
 //!
-//! WanGP defines two pre-norm RefinerBlocks. Each block has a fused, non-interleaved
-//! QKV projection, per-head Q/K RMSNorm, output projection, and a SwiGLU MLP.
-//! This module only loads and validates the weights; it deliberately does not claim
-//! to execute the refiner until the dedicated non-AdaLN CUDA execution path is wired.
+//! WanGP defines two pre-norm RefinerBlocks with fused per-head interleaved QKV,
+//! per-head Q/K RMSNorm, attention without DiT RoPE/AdaLN, output projection,
+//! and a SwiGLU MLP. This module loads and executes that path on native CUDA.
 
 use anyhow::{anyhow, Context, Result};
 
@@ -202,4 +201,34 @@ mod tests {
         drop(mapped);
         std::fs::remove_file(path).unwrap();
     }
+}
+
+
+pub(crate) fn run_token_refiner(cuda:&NativeCuda,weights:&TokenRefinerWeights,input:&DeviceTensor,tokens:usize)->Result<DeviceTensor>{
+ if tokens==0||tokens>4096{return Err(anyhow!("token-refiner reference attention supports 1..=4096 tokens"));}
+ if !weights.qkv_interleaved{return Err(anyhow!("token-refiner QKV layout must be per-head interleaved"));}
+ let h=weights.hidden_size;let heads=weights.heads;let d=weights.head_dim;let inner=weights.inner_size;let ffn=weights.ffn_size;
+ if d!=128||inner!=heads*d||input.element_type!=DeviceElementType::Bf16||input.shape!=vec![tokens as u64,h as u64]||input.ordinal!=weights.ordinal{return Err(anyhow!("token-refiner input shape, dtype or device mismatch"));}
+ let alloc=|shape:Vec<u64>,label:&str|cuda.allocate_device_tensor(shape,2,weights.ordinal,label);
+ let mut hidden_owned:Option<DeviceTensor>=None;
+ for block in &weights.layers{
+  let hidden=hidden_owned.as_ref().unwrap_or(input);
+  let norm=alloc(vec![tokens as u64,h as u64],"refiner norm1")?;cuda.run_rmsnorm_bf16(hidden,&block.norm1,&norm,tokens,h,weights.epsilon)?;
+  let fused=alloc(vec![tokens as u64,(3*inner) as u64],"refiner fused QKV")?;cuda.run_linear_bf16(&norm,&block.qkv,&fused,tokens,h,3*inner)?;
+  let q=alloc(vec![tokens as u64,inner as u64],"refiner Q")?;let k=alloc(vec![tokens as u64,inner as u64],"refiner K")?;let v=alloc(vec![tokens as u64,inner as u64],"refiner V")?;
+  cuda.split_qkv_interleaved_bf16(&fused,&q,&k,&v,tokens,heads)?;
+  let qn=alloc(vec![tokens as u64,inner as u64],"refiner normalized Q")?;let kn=alloc(vec![tokens as u64,inner as u64],"refiner normalized K")?;
+  cuda.run_rmsnorm_bf16(&q,&block.q_norm,&qn,tokens*heads,d,weights.qk_epsilon)?;cuda.run_rmsnorm_bf16(&k,&block.k_norm,&kn,tokens*heads,d,weights.qk_epsilon)?;
+  let attended=alloc(vec![tokens as u64,inner as u64],"refiner attention")?;cuda.run_attention_reference_bf16(&qn,&kn,&v,&attended,tokens,heads)?;
+  let projected=alloc(vec![tokens as u64,h as u64],"refiner attention projection")?;cuda.run_linear_bf16(&attended,&block.out_proj,&projected,tokens,inner,h)?;
+  let after_attention=alloc(vec![tokens as u64,h as u64],"refiner attention residual")?;cuda.run_residual_add_bf16(hidden,&projected,&after_attention,tokens*h)?;
+  let norm2=alloc(vec![tokens as u64,h as u64],"refiner norm2")?;cuda.run_rmsnorm_bf16(&after_attention,&block.norm2,&norm2,tokens,h,weights.epsilon)?;
+  let packed=alloc(vec![tokens as u64,(2*ffn) as u64],"refiner MLP packed")?;cuda.run_linear_bf16(&norm2,&block.mlp_fc1,&packed,tokens,h,2*ffn)?;
+  let activated=alloc(vec![tokens as u64,ffn as u64],"refiner MLP SwiGLU")?;cuda.run_swiglu_bf16(&packed,&activated,tokens,ffn)?;
+  let mlp=alloc(vec![tokens as u64,h as u64],"refiner MLP projection")?;cuda.run_linear_bf16(&activated,&block.mlp_fc2,&mlp,tokens,ffn,h)?;
+  let next=alloc(vec![tokens as u64,h as u64],"refiner MLP residual")?;cuda.run_residual_add_bf16(&after_attention,&mlp,&next,tokens*h)?;
+  hidden_owned=Some(next);
+ }
+ let final_input=hidden_owned.as_ref().unwrap_or(input);let output=alloc(vec![tokens as u64,h as u64],"refiner final norm")?;
+ cuda.run_rmsnorm_bf16(final_input,&weights.final_norm,&output,tokens,h,weights.final_epsilon)?;Ok(output)
 }

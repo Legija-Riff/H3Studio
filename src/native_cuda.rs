@@ -43,6 +43,8 @@ type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type SplitQkvInterleavedBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32) -> i32;
+type ResidualAddBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> i32;
 type TransformerBlockBf16 = unsafe extern "C" fn(*const TransformerBlockArgs) -> i32;
 type AdalnTableF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32, i32) -> i32;
 
@@ -329,6 +331,8 @@ pub struct NativeCuda {
     swiglu_bf16: SwiGluBf16,
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
+    split_qkv_interleaved_bf16: SplitQkvInterleavedBf16,
+    residual_add_bf16: ResidualAddBf16,
     transformer_block_bf16: TransformerBlockBf16,
     adaln_table_f32: AdalnTableF32,
     device_count: i32,
@@ -373,7 +377,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_000b {
+            if version != 0x0001_000c {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -394,6 +398,8 @@ impl NativeCuda {
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
+            let split_qkv_interleaved_bf16: SplitQkvInterleavedBf16 = *library.get(b"h3_cuda_split_qkv_interleaved_bf16\0")?;
+            let residual_add_bf16: ResidualAddBf16 = *library.get(b"h3_cuda_residual_add_bf16\0")?;
             let transformer_block_bf16: TransformerBlockBf16 = *library.get(b"h3_cuda_transformer_block_bf16\0")?;
             let adaln_table_f32: AdalnTableF32 = *library.get(b"h3_cuda_adaln_from_table_f32\0")?;
 
@@ -405,7 +411,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.11\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.12\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -440,6 +446,8 @@ impl NativeCuda {
                 swiglu_bf16,
                 rope_3axis_bf16,
                 attention_reference_bf16,
+                split_qkv_interleaved_bf16,
+                residual_add_bf16,
                 transformer_block_bf16,
                 adaln_table_f32,
                 device_count: count,
@@ -858,6 +866,42 @@ impl NativeCuda {
         }
         if max_error > 0.02 { return Err(anyhow!("pruned AdaLN table projection mismatch: max error {max_error:.6}")); }
         Ok(format!("PASS — pruned H3 AdaLN table interpolation, FP32 projection and modality gather; max error {max_error:.6}"))
+    }
+
+    pub fn run_rmsnorm_bf16(&self,input:&DeviceTensor,weight:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize,epsilon:f32)->Result<()>{
+        if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize||!epsilon.is_finite()||epsilon<=0.0{return Err(anyhow!("invalid RMSNorm dimensions or epsilon"));}
+        let bytes=rows.checked_mul(columns).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("RMSNorm size overflow"))?;
+        for (name,x,need) in [("input",input,bytes),("weight",weight,columns*2),("output",output,bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=input.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("RMSNorm {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.rmsnorm_bf16)(input.handle,weight.handle,output.handle,rows as i32,columns as i32,epsilon)};
+        if status!=0{return Err(anyhow!("CUDA RMSNorm failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    pub fn split_qkv_interleaved_bf16(&self,fused:&DeviceTensor,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
+        if tokens==0||heads==0||tokens>i32::MAX as usize||heads>i32::MAX as usize{return Err(anyhow!("invalid interleaved QKV dimensions"));}
+        let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(256)).ok_or_else(||anyhow!("QKV size overflow"))?;
+        for (name,x,need) in [("fused",fused,bytes*3),("Q",q,bytes),("K",k,bytes),("V",v,bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=fused.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("QKV {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.split_qkv_interleaved_bf16)(fused.handle,q.handle,k.handle,v.handle,tokens as i32,heads as i32)};
+        if status!=0{return Err(anyhow!("CUDA QKV split failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    pub fn run_attention_reference_bf16(&self,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,out:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
+        if tokens==0||tokens>4096||heads==0||tokens>i32::MAX as usize||heads>i32::MAX as usize{return Err(anyhow!("reference attention supports 1..=4096 tokens"));}
+        let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(256)).ok_or_else(||anyhow!("attention size overflow"))?;
+        for (name,x) in [("Q",q),("K",k),("V",v),("output",out)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=q.ordinal||x.bytes<bytes||x.handle.is_null(){return Err(anyhow!("attention {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.attention_reference_bf16)(q.handle,k.handle,v.handle,std::ptr::null_mut(),out.handle,tokens as i32,heads as i32,1.0f32/128.0f32.sqrt())};
+        if status!=0{return Err(anyhow!("CUDA attention failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    pub fn run_swiglu_bf16(&self,input:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize)->Result<()>{
+        if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize{return Err(anyhow!("invalid SwiGLU dimensions"));}
+        let bytes=rows.checked_mul(columns).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("SwiGLU size overflow"))?;
+        if input.element_type!=DeviceElementType::Bf16||output.element_type!=DeviceElementType::Bf16||input.ordinal!=output.ordinal||input.bytes<bytes*2||output.bytes<bytes{return Err(anyhow!("SwiGLU buffers have invalid dtype, device or capacity"));}
+        let status=unsafe{(self.swiglu_bf16)(input.handle,output.handle,rows as i32,columns as i32)};
+        if status!=0{return Err(anyhow!("CUDA SwiGLU failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    pub fn run_residual_add_bf16(&self,a:&DeviceTensor,b:&DeviceTensor,out:&DeviceTensor,elements:usize)->Result<()>{
+        if elements==0||elements>i32::MAX as usize{return Err(anyhow!("invalid residual size"));}
+        let bytes=elements.checked_mul(2).ok_or_else(||anyhow!("residual size overflow"))?;
+        for (name,x) in [("residual",a),("update",b),("output",out)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=a.ordinal||x.bytes<bytes||x.handle.is_null(){return Err(anyhow!("residual {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.residual_add_bf16)(a.handle,b.handle,out.handle,elements as i32)};
+        if status!=0{return Err(anyhow!("CUDA residual add failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
 
     pub fn download_bf16_tensor(&self, tensor: &DeviceTensor) -> Result<Vec<u16>> {

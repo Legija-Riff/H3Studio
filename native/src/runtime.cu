@@ -123,6 +123,8 @@ __global__ void attention_reference_bf16_kernel(
     output[output_offset] = __float2bfloat16_rn(accumulated);
 }
 
+__global__ void split_qkv_interleaved_bf16_kernel(const __nv_bfloat16* fused,__nv_bfloat16* q,__nv_bfloat16* k,__nv_bfloat16* v,size_t n,int heads){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;const size_t token=i/(static_cast<size_t>(heads)*128),within=i%(static_cast<size_t>(heads)*128),head=within/128,channel=within%128;const size_t src=token*static_cast<size_t>(heads)*384+head*384+channel;q[i]=fused[src];k[i]=fused[src+128];v[i]=fused[src+256];}
+__global__ void residual_add_bf16_kernel(const __nv_bfloat16* a,const __nv_bfloat16* b,__nv_bfloat16* out,size_t n){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<n)out[i]=__float2bfloat16_rn(__bfloat162float(a[i])+__bfloat162float(b[i]));}
 __global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* output, size_t elements, int columns) {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= elements) return;
@@ -577,7 +579,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x0001000bu;
+    return 0x0001000cu;
 }
 
 }
@@ -914,6 +916,25 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     cleanup();
     last_error.clear();
     return 0;
+}
+
+int h3_cuda_split_qkv_interleaved_bf16(void* of,void* oq,void* ok,void* ov,int tokens,int heads){
+ auto*f=static_cast<DeviceBuffer*>(of);auto*q=static_cast<DeviceBuffer*>(oq);auto*k=static_cast<DeviceBuffer*>(ok);auto*v=static_cast<DeviceBuffer*>(ov);
+ if(!f||!q||!k||!v||tokens<=0||heads<=0||heads>56){last_error="invalid interleaved QKV arguments";return -1;}
+ const size_t n=static_cast<size_t>(tokens)*heads*128,bytes=n*sizeof(uint16_t);
+ if(f->ordinal!=q->ordinal||f->ordinal!=k->ordinal||f->ordinal!=v->ordinal||f->bytes<3*bytes||q->bytes<bytes||k->bytes<bytes||v->bytes<bytes){last_error="interleaved QKV buffers have invalid device or capacity";return -1;}
+ if(f->data==q->data||f->data==k->data||f->data==v->data||q->data==k->data||q->data==v->data||k->data==v->data){last_error="interleaved QKV buffers must not alias";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(f->ordinal),"cudaSetDevice"))return e;constexpr int threads=256;const int blocks=static_cast<int>((n+threads-1)/threads);
+ split_qkv_interleaved_bf16_kernel<<<blocks,threads>>>(static_cast<const __nv_bfloat16*>(f->data),static_cast<__nv_bfloat16*>(q->data),static_cast<__nv_bfloat16*>(k->data),static_cast<__nv_bfloat16*>(v->data),n,heads);
+ if(const int e=fail_cuda(cudaGetLastError(),"QKV split launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"QKV split synchronize"))return e;last_error.clear();return 0;
+}
+int h3_cuda_residual_add_bf16(void* oa,void* ob,void* oo,int elements){
+ auto*a=static_cast<DeviceBuffer*>(oa);auto*b=static_cast<DeviceBuffer*>(ob);auto*o=static_cast<DeviceBuffer*>(oo);
+ if(!a||!b||!o||elements<=0){last_error="invalid residual-add arguments";return -1;}const size_t bytes=static_cast<size_t>(elements)*sizeof(uint16_t);
+ if(a->ordinal!=b->ordinal||a->ordinal!=o->ordinal||a->bytes<bytes||b->bytes<bytes||o->bytes<bytes||o->data==a->data||o->data==b->data){last_error="residual-add buffers have invalid device, capacity or aliasing";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(a->ordinal),"cudaSetDevice"))return e;constexpr int threads=256;const int blocks=(elements+threads-1)/threads;
+ residual_add_bf16_kernel<<<blocks,threads>>>(static_cast<const __nv_bfloat16*>(a->data),static_cast<const __nv_bfloat16*>(b->data),static_cast<__nv_bfloat16*>(o->data),static_cast<size_t>(elements));
+ if(const int e=fail_cuda(cudaGetLastError(),"residual-add launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"residual-add synchronize"))return e;last_error.clear();return 0;
 }
 
 int h3_cuda_linear_convrot_bf16(void* opaque_input, void* opaque_weight, void* opaque_scale, void* opaque_output,
