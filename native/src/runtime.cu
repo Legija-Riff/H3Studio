@@ -327,9 +327,9 @@ __global__ void h3_conv1d_im2col_f32(const float* input, float* columns,int batc
  const int ip=op*stride-padding+tap*dilation;
  columns[index]=(ip>=0&&ip<input_length)?input[(static_cast<size_t>(b)*in_channels+channel)*input_length+ip]:0.0f;
 }
-__global__ void h3_add_bias_channel_major_f32(float* output,const float* bias,size_t elements,int output_length) {
+__global__ void h3_add_bias_channel_major_f32(float* output,const float* bias,size_t elements,int output_length,int out_channels) {
  const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
- if(i<elements)output[i]+=bias[i/output_length];
+ if(i<elements)output[i]+=bias[(i/output_length)%out_channels];
 }
 __global__ void h3_zero_f32(float* output,size_t elements) {
  const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements)output[i]=0.0f;
@@ -1085,8 +1085,8 @@ int h3_cuda_conv1d_f32(void* oi,void* ow,void* ob,void* oo,int batch,int in_chan
  float* columns=nullptr;cublasHandle_t handle=nullptr;int result=fail_cuda(cudaMalloc(reinterpret_cast<void**>(&columns),reduction*positions*4),"cudaMalloc(Conv1d im2col)");
  if(result==0)result=fail_cublas(cublasCreate(&handle),"cublasCreate(Conv1d)");
  if(result==0){constexpr int t=256;const size_t count=reduction*positions;h3_conv1d_im2col_f32<<<static_cast<unsigned int>((count+t-1)/t),t>>>(static_cast<const float*>(input->data),columns,batch,in_channels,input_length,out_length,kernel_size,stride,padding,dilation);result=fail_cuda(cudaGetLastError(),"Conv1d im2col launch");}
- if(result==0){const float a=1.0f,b=0.0f;result=fail_cublas(cublasSgemm(handle,CUBLAS_OP_N,CUBLAS_OP_N,out_channels,static_cast<int>(positions),static_cast<int>(reduction),&a,weight->data,out_channels,columns,static_cast<int>(reduction),&b,output->data,out_channels),"cublasSgemm(Conv1d)");}
- if(result==0&&bias){constexpr int t=256;h3_add_bias_channel_major_f32<<<static_cast<unsigned int>((oe+t-1)/t),t>>>(static_cast<float*>(output->data),static_cast<const float*>(bias->data),oe,out_length);result=fail_cuda(cudaGetLastError(),"Conv1d bias launch");}
+ if(result==0){const float a=1.0f,b=0.0f;result=fail_cublas(cublasSgemm(handle,CUBLAS_OP_T,CUBLAS_OP_N,out_channels,static_cast<int>(positions),static_cast<int>(reduction),&a,weight->data,static_cast<int>(reduction),columns,static_cast<int>(reduction),&b,output->data,out_channels),"cublasSgemm(Conv1d)");}
+ if(result==0&&bias){constexpr int t=256;h3_add_bias_channel_major_f32<<<static_cast<unsigned int>((oe+t-1)/t),t>>>(static_cast<float*>(output->data),static_cast<const float*>(bias->data),oe,out_length,out_channels);result=fail_cuda(cudaGetLastError(),"Conv1d bias launch");}
  if(result==0)result=fail_cuda(cudaDeviceSynchronize(),"Conv1d synchronize");
  if(handle){const int e=fail_cublas(cublasDestroy(handle),"cublasDestroy(Conv1d)");if(result==0)result=e;}
  if(columns){const int e=fail_cuda(cudaFree(columns),"cudaFree(Conv1d im2col)");if(result==0)result=e;}
