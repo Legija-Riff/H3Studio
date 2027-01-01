@@ -6,6 +6,7 @@ mod checkpoint;
 mod model;
 mod safetensors;
 mod native_cuda;
+pub mod token_refiner;
 mod app_config;
 pub mod packing;
 pub mod scheduler;
