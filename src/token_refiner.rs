@@ -13,9 +13,9 @@ use crate::{
     safetensors::MappedSafetensorsSet,
 };
 
-pub struct TokenRefinerLayerWeights {
+pub(crate) struct TokenRefinerLayerWeights {
     pub norm1: DeviceTensor,
-    /// WanGP's default qkv_interleaved=false layout: [all Q rows; all K rows; all V rows].
+    /// Fused QKV projection. The source row order is described by TokenRefinerWeights::qkv_interleaved.
     pub qkv: DeviceTensor,
     pub q_norm: DeviceTensor,
     pub k_norm: DeviceTensor,
@@ -35,7 +35,10 @@ impl TokenRefinerLayerWeights {
     }
 }
 
-pub struct TokenRefinerWeights {
+pub(crate) struct TokenRefinerWeights {
+    /// WanGP model-factory QKV storage mode. For the FL2VA/Ref2VA registry
+    /// entries this is interleaved per head: [head0 Q,K,V; head1 Q,K,V; ...].
+    pub qkv_interleaved: bool,
     pub layers: Vec<TokenRefinerLayerWeights>,
     pub final_norm: DeviceTensor,
     pub hidden_size: usize,
@@ -69,7 +72,7 @@ fn require_bf16(
 /// Validates and uploads all WanGP token-refiner weights as BF16 device tensors.
 /// No tensor is silently dequantized or reshaped: the checkpoint layout must match
 /// the upstream RefinerBlock/Attention/MLP modules exactly.
-pub fn load_token_refiner_weights(
+pub(crate) fn load_token_refiner_weights(
     cuda: &NativeCuda,
     checkpoint: &MappedSafetensorsSet,
     config: &H3TransformerConfig,
@@ -131,6 +134,7 @@ pub fn load_token_refiner_weights(
 
     Ok(TokenRefinerWeights {
         layers,
+        qkv_interleaved: true,
         final_norm,
         hidden_size: config.hidden_size,
         heads: config.num_attention_heads,
