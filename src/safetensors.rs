@@ -295,6 +295,46 @@ impl MappedSafetensorsSet {
         self.tensor_names.iter().map(String::as_str)
     }
 
+    /// Produces a bounded structural index for checkpoint diagnostics. This reads
+    /// metadata only; tensor payloads remain memory-mapped and are not copied.
+    pub fn diagnostic_report(&self, limit: usize) -> String {
+        let mut dtype_counts = BTreeMap::<String, usize>::new();
+        let mut prefixes = BTreeMap::<String, usize>::new();
+        for name in &self.tensor_names {
+            if let Some(info) = self.tensor_info(name) {
+                *dtype_counts.entry(info.dtype.clone()).or_default() += 1;
+            }
+            let prefix = name.split('.').take(2).collect::<Vec<_>>().join(".");
+            *prefixes.entry(prefix).or_default() += 1;
+        }
+        let mut output = format!("TENSOR INDEX DIAGNOSTICS\\nTotal tensors: {}\\nDtypes: {}\\nTop-level prefixes: {}\\n",
+            self.tensor_count(),
+            dtype_counts.iter().map(|(dtype, count)| format!("{dtype}={count}")).collect::<Vec<_>>().join(", "),
+            prefixes.iter().rev().take(12).map(|(prefix, count)| format!("{prefix}={count}")).collect::<Vec<_>>().join(", "));
+        output.push_str("Key samples (name | dtype | shape):\\n");
+        for name in self.tensor_names.iter().take(limit) {
+            if let Some(info) = self.tensor_info(name) {
+                output.push_str(&format!("{} | {} | {:?}\\n", info.name, info.dtype, info.shape));
+            }
+        }
+        let anchors = [
+            "blocks.0.norm1.weight", "blocks.0.attn.qkv_proj.weight",
+            "blocks.0.adaln_proj.linear.weight", "adaln_t_table",
+            "transformer_blocks.0.norm1.weight", "video_patch_proj.weight",
+            "audio_patch_proj.weight", "time_embedder.proj_in.weight",
+            "token_refiner.blocks.0.norm1.weight",
+        ];
+        output.push_str("Known anchor matches:\\n");
+        for anchor in anchors {
+            match self.find_unique_tensor_suffix(anchor) {
+                Ok(name) => output.push_str(&format!("FOUND {anchor}: {name}\\n")),
+                Err(error) if error.to_string().contains("multiple tensors") => output.push_str(&format!("AMBIGUOUS {anchor}\\n")),
+                Err(_) => output.push_str(&format!("NOT FOUND {anchor}\\n")),
+            }
+        }
+        output
+    }
+
     /// Finds exactly one tensor whose full name equals `suffix` or ends in `.{suffix}`.
     /// This supports checkpoint-wide model prefixes without silently choosing among matches.
     pub fn find_unique_tensor_suffix(&self, suffix: &str) -> Result<&str> {

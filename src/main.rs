@@ -252,9 +252,9 @@ impl H3Studio {
         } else if has_wan_h3_anchors {
             "WAN-GP H3 CHECKPOINT DETECTED — video projection, timestep embedder and token refiner found; block key layout needs conversion/preflight.".to_owned()
         } else if has("time_embedder.proj_in.weight") || has("video_patch_proj.weight") || has("audio_patch_proj.weight") {
-            "PARTIAL H3 COMPONENT DETECTED — some H3 transformer anchors were found, but the selected file/folder is incomplete or uses an unsupported checkpoint layout.".to_owned()
+            "H3 CHECKPOINT CANDIDATE — one or more H3 projection anchors were found, but the key layout has not yet been structurally validated against the native loader. See tensor index diagnostics; this is not proof of an incomplete file.".to_owned()
         } else {
-            "SAFETENSORS VALIDATED — file structure is valid, but no known H3 transformer anchors were found. Select the transformer checkpoint, not a VAE or text encoder.".to_owned()
+            "SAFETENSORS VALIDATED — file structure is valid, but no known H3 transformer anchors were found. Inspect tensor index diagnostics before classifying this checkpoint.".to_owned()
         }
     }
 
@@ -393,6 +393,8 @@ impl H3Studio {
                     mapped.tensor_count(), mapped.shard_count(), mapped.summary(),
                     registry_report, compatibility, component_report
                 );
+                self.checkpoint_report.push_str("\\n\\n");
+                self.checkpoint_report.push_str(&mapped.diagnostic_report(48));
                 self.mapped_checkpoint = Some(mapped);
                 self.uploaded_tensor = None;
                 self.upload_report = "No checkpoint tensor uploaded.".to_owned();
