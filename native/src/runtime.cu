@@ -816,7 +816,7 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     const int hidden = args->hidden_size;
     const int heads = args->heads;
     const int ffn = args->ffn_size;
-    if (tokens <= 0 || tokens > 4096 || hidden <= 0 || hidden > 8192 || heads <= 0 || heads > 56 ||
+    if (tokens <= 0 || tokens > 32768 || hidden <= 0 || hidden > 8192 || heads <= 0 || heads > 56 ||
         ffn <= 0 || ffn > 14336 || !std::isfinite(args->epsilon) || args->epsilon <= 0.0f ||
         !std::isfinite(args->rope_theta) || args->rope_theta <= 0.0f) {
         last_error = "invalid H3 block dimensions or numeric parameters";
@@ -952,7 +952,7 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     if (status) return fail(status);
     status = h3_cuda_rope_3axis_bf16(k, args->positions, k_rot, tokens, heads, args->rope_theta);
     if (status) return fail(status);
-    status = h3_cuda_attention_reference_bf16(q_rot, k_rot, v, nullptr, q, tokens, heads, 1.0f / sqrtf(128.0f));
+    status = h3_cuda_attention_tiled_bf16(q_rot, k_rot, v, nullptr, q, tokens, heads, 1.0f / sqrtf(128.0f));
     if (status) return fail(status);
     status = project(q, args->out_weight, args->out_weight_scale, attention_projection, tokens, static_cast<int>(inner), hidden, 8u);
     if (status) return fail(status);

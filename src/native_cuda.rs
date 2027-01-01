@@ -1029,7 +1029,7 @@ impl NativeCuda {
         packed: &crate::packing::PackedH3Sequence,
         ordinal: i32,
     ) -> Result<UploadedH3Sequence> {
-        if packed.tokens == 0 || packed.tokens > 4096 ||
+        if packed.tokens == 0 || packed.tokens > 32768 ||
             packed.hidden_size == 0 || packed.hidden_size > 8192 {
             return Err(anyhow!("packed H3 sequence dimensions are outside the supported range"));
         }
@@ -1270,8 +1270,8 @@ impl NativeCuda {
         modality_tensor: &DeviceTensor,
         tokens: usize,
     ) -> Result<AdalnModulation> {
-        if tokens == 0 || tokens > 4096 {
-            return Err(anyhow!("pruned H3 AdaLN requires 1..4096 token rows"));
+        if tokens == 0 || tokens > 32768 {
+            return Err(anyhow!("pruned H3 AdaLN requires 1..32768 token rows"));
         }
         if table.element_type != DeviceElementType::F32 || table.ordinal != weights.ordinal ||
             table.shape.len() != 2 || table.shape[0] < 2 || table.shape[0] > 4097 ||
@@ -1344,8 +1344,8 @@ impl NativeCuda {
         timesteps: &[f32],
         modality_tags: &[i32],
     ) -> Result<AdalnModulation> {
-        if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 4096 {
-            return Err(anyhow!("pruned H3 AdaLN requires matching timestep/tag arrays with 1..4096 rows"));
+        if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 32768 {
+            return Err(anyhow!("pruned H3 AdaLN requires matching timestep/tag arrays with 1..32768 rows"));
         }
         if timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
             return Err(anyhow!("pruned H3 AdaLN timesteps must be finite values in [0,1]"));
@@ -1470,8 +1470,8 @@ impl NativeCuda {
         if !(1..=50).contains(&layer_count) {
             return Err(anyhow!("pruned H3 transformer stack must contain 1..50 layers"));
         }
-        if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 4096 {
-            return Err(anyhow!("pruned H3 stack requires matching timestep/tag arrays with 1..4096 tokens"));
+        if timesteps.is_empty() || timesteps.len() != modality_tags.len() || timesteps.len() > 32768 {
+            return Err(anyhow!("pruned H3 stack requires matching timestep/tag arrays with 1..32768 tokens"));
         }
         if hidden_size == 0 || hidden_size > 8192 || heads == 0 || heads > 56 || ffn_size == 0 || ffn_size > 14336 {
             return Err(anyhow!("invalid H3 transformer dimensions: hidden={hidden_size}, heads={heads}, ffn={ffn_size}"));
@@ -1574,8 +1574,8 @@ impl NativeCuda {
         epsilon: f32,
         rope_theta: f32,
     ) -> Result<()> {
-        if tokens == 0 || tokens > 4096 {
-            return Err(anyhow!("native H3 reference block supports 1..4096 tokens"));
+        if tokens == 0 || tokens > 32768 {
+            return Err(anyhow!("native H3 reference block supports 1..32768 tokens"));
         }
         if !epsilon.is_finite() || epsilon <= 0.0 || !rope_theta.is_finite() || rope_theta <= 0.0 {
             return Err(anyhow!("invalid H3 normalization epsilon or RoPE theta"));

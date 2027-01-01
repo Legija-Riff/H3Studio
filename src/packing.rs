@@ -86,8 +86,8 @@ impl PackedH3Sequence {
             }
             tokens = tokens.checked_add(count)
                 .ok_or_else(|| anyhow!("H3 packed token count overflow"))?;
-            if tokens > 4096 {
-                return Err(anyhow!("H3 reference packed sequence supports at most 4096 tokens"));
+            if tokens > 32768 {
+                return Err(anyhow!("H3 packed sequence supports at most 32768 tokens"));
             }
         }
 
@@ -175,12 +175,20 @@ mod tests {
     }
 
     #[test]
-    fn enforces_reference_token_limit() {
-        let hidden = vec![0x3f80u16; 4097];
-        let times = vec![0.5f32; 4097];
-        let positions = vec![[0, 0, 0]; 4097];
-        let update = vec![true; 4097];
-        let segment = [H3TokenSegment { modality: H3Modality::Video, hidden_bf16: &hidden, timesteps: &times, positions: &positions, scheduler_update: &update }];
-        assert!(PackedH3Sequence::pack(1, &segment).is_err());
+    fn accepts_sequences_beyond_the_old_reference_attention_limit() {
+        let count=4097;
+        let hidden=vec![0x3f80u16;count];let times=vec![0.5f32;count];
+        let positions=vec![[0,0,0];count];let update=vec![true;count];
+        let segment=[H3TokenSegment{modality:H3Modality::Video,hidden_bf16:&hidden,timesteps:&times,positions:&positions,scheduler_update:&update}];
+        assert_eq!(PackedH3Sequence::pack(1,&segment).unwrap().tokens,count);
+    }
+
+    #[test]
+    fn enforces_native_stack_token_limit() {
+        let count=32769;
+        let hidden=vec![0x3f80u16;count];let times=vec![0.5f32;count];
+        let positions=vec![[0,0,0];count];let update=vec![true;count];
+        let segment=[H3TokenSegment{modality:H3Modality::Video,hidden_bf16:&hidden,timesteps:&times,positions:&positions,scheduler_update:&update}];
+        assert!(PackedH3Sequence::pack(1,&segment).is_err());
     }
 }
