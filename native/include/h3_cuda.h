@@ -50,6 +50,7 @@ H3_CUDA_API int h3_cuda_linear_convrot_bf16(void* input, void* weight_i8, void* 
 
 /* BF16 RMSNorm over contiguous [rows, columns] with a shared [columns] scale. */
 H3_CUDA_API int h3_cuda_rmsnorm_bf16(void* input, void* weight, void* output, int rows, int columns, float epsilon);
+H3_CUDA_API int h3_cuda_add_bias_bf16(void* output, void* bias, int rows, int columns);
 /* BF16 SwiGLU: input rows are packed as [value columns | gate columns]. */
 H3_CUDA_API int h3_cuda_swiglu_bf16(void* input, void* output, int rows, int columns);
 /* H3 three-axis RoPE for contiguous [tokens, heads, 128] BF16 tensors and int32 [tokens, 3] (t,h,w) positions. */

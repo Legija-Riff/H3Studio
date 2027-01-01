@@ -35,6 +35,9 @@ impl TokenRefinerLayerWeights {
 }
 
 pub(crate) struct TokenRefinerWeights {
+    pub condition_proj: DeviceTensor,
+    pub condition_bias: DeviceTensor,
+    pub text_size: usize,
     /// TokenRefiner Attention uses its own class default: stacked [all Q; all K; all V].
     pub qkv_interleaved: bool,
     pub layers: Vec<TokenRefinerLayerWeights>,
@@ -86,8 +89,18 @@ pub(crate) fn load_token_refiner_weights(
     let inner = heads.checked_mul(head_dim).ok_or_else(|| anyhow!("token-refiner attention width overflow"))?;
     let ffn = config.ffn_dim as u64;
 
+    let condition_weight_name = "condition_proj.weight";
+    let condition_bias_name = "condition_proj.bias";
+    require_bf16(checkpoint, condition_weight_name, &[hidden, config.text_dim as u64])?;
+    require_bf16(checkpoint, condition_bias_name, &[hidden])?;
+    let condition_proj = cuda.upload_bf16_tensor(checkpoint, condition_weight_name, ordinal)
+        .context("uploading H3 text condition projection weight")?;
+    let condition_bias = cuda.upload_bf16_tensor(checkpoint, condition_bias_name, ordinal)
+        .context("uploading H3 text condition projection bias")?;
+    let mut total_bytes = condition_proj.bytes.checked_add(condition_bias.bytes)
+        .ok_or_else(|| anyhow!("condition projection resident byte count overflow"))?;
+
     let mut layers = Vec::with_capacity(config.num_refiner_layers);
-    let mut total_bytes = 0usize;
     for layer in 0..config.num_refiner_layers {
         let base = format!("token_refiner.blocks.{layer}");
         let specs = [
@@ -131,6 +144,9 @@ pub(crate) fn load_token_refiner_weights(
         .ok_or_else(|| anyhow!("token-refiner resident byte count overflow"))?;
 
     Ok(TokenRefinerWeights {
+        condition_proj,
+        condition_bias,
+        text_size: config.text_dim,
         layers,
         qkv_interleaved: false,
         final_norm,
@@ -230,4 +246,15 @@ pub(crate) fn run_token_refiner(cuda:&NativeCuda,weights:&TokenRefinerWeights,in
  }
  let final_input=hidden_owned.as_ref().unwrap_or(input);let output=alloc(vec![tokens as u64,h as u64],"refiner final norm")?;
  cuda.run_rmsnorm_bf16(final_input,&weights.final_norm,&output,tokens,h,weights.final_epsilon)?;Ok(output)
+}
+
+/// Full H3 text-conditioning front end: Qwen3-VL hidden states [tokens,5120]
+/// -> condition_proj Linear(5120,5376) with bias -> two-block token refiner.
+pub(crate) fn run_h3_text_conditioning(cuda:&NativeCuda,weights:&TokenRefinerWeights,text_states:&DeviceTensor,tokens:usize)->Result<DeviceTensor>{
+ if tokens==0||tokens>i32::MAX as usize{return Err(anyhow!("invalid H3 text token count"));}
+ if text_states.element_type!=DeviceElementType::Bf16||text_states.ordinal!=weights.ordinal||text_states.shape!=vec![tokens as u64,weights.text_size as u64]{return Err(anyhow!("Qwen3-VL text states must be BF16 [tokens, {}] on GPU {}",weights.text_size,weights.ordinal));}
+ let projected=cuda.allocate_device_tensor(vec![tokens as u64,weights.hidden_size as u64],2,weights.ordinal,"H3 condition projection output")?;
+ cuda.run_linear_bf16(text_states,&weights.condition_proj,&projected,tokens,weights.text_size,weights.hidden_size)?;
+ cuda.run_add_bias_bf16(&projected,&weights.condition_bias,tokens,weights.hidden_size)?;
+ run_token_refiner(cuda,weights,&projected,tokens)
 }

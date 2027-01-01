@@ -40,6 +40,7 @@ type LinearF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mu
 type LinearBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearConvRotBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32, i32) -> i32;
 type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type AddBiasBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
@@ -330,6 +331,7 @@ pub struct NativeCuda {
     linear_bf16: LinearBf16,
     linear_convrot_bf16: LinearConvRotBf16,
     rmsnorm_bf16: RmsNormBf16,
+    add_bias_bf16: AddBiasBf16,
     swiglu_bf16: SwiGluBf16,
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
@@ -381,7 +383,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_000d {
+            if version != 0x0001_000e {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -399,6 +401,7 @@ impl NativeCuda {
             let linear_bf16: LinearBf16 = *library.get(b"h3_cuda_linear_bf16\0")?;
             let linear_convrot_bf16: LinearConvRotBf16 = *library.get(b"h3_cuda_linear_convrot_bf16\0")?;
             let rmsnorm_bf16: RmsNormBf16 = *library.get(b"h3_cuda_rmsnorm_bf16\0")?;
+            let add_bias_bf16: AddBiasBf16 = *library.get(b"h3_cuda_add_bias_bf16\0")?;
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
@@ -417,7 +420,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.13\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.14\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -449,6 +452,7 @@ impl NativeCuda {
                 linear_bf16,
                 linear_convrot_bf16,
                 rmsnorm_bf16,
+                add_bias_bf16,
                 swiglu_bf16,
                 rope_3axis_bf16,
                 attention_reference_bf16,
@@ -874,6 +878,15 @@ impl NativeCuda {
         }
         if max_error > 0.02 { return Err(anyhow!("pruned AdaLN table projection mismatch: max error {max_error:.6}")); }
         Ok(format!("PASS — pruned H3 AdaLN table interpolation, FP32 projection and modality gather; max error {max_error:.6}"))
+    }
+
+    pub fn run_add_bias_bf16(&self,output:&DeviceTensor,bias:&DeviceTensor,rows:usize,columns:usize)->Result<()>{
+        if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize{return Err(anyhow!("invalid BF16 bias dimensions"));}
+        let out_bytes=rows.checked_mul(columns).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("BF16 bias output size overflow"))?;
+        let bias_bytes=columns.checked_mul(2).ok_or_else(||anyhow!("BF16 bias size overflow"))?;
+        if output.element_type!=DeviceElementType::Bf16||bias.element_type!=DeviceElementType::Bf16||output.ordinal!=bias.ordinal||output.bytes<out_bytes||bias.bytes<bias_bytes||output.handle.is_null()||bias.handle.is_null(){return Err(anyhow!("BF16 bias tensors have invalid dtype, device or capacity"));}
+        let status=unsafe{(self.add_bias_bf16)(output.handle,bias.handle,rows as i32,columns as i32)};
+        if status!=0{return Err(anyhow!("CUDA BF16 bias add failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
 
     pub fn run_rmsnorm_bf16(&self,input:&DeviceTensor,weight:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize,epsilon:f32)->Result<()>{

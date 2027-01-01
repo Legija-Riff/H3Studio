@@ -29,6 +29,7 @@ __global__ void add_bias_f32_kernel(float* output, const float* bias, size_t ele
     if (index < elements) output[index] += bias[index % static_cast<size_t>(columns)];
 }
 
+__global__ void add_bias_bf16_kernel(__nv_bfloat16* output,const __nv_bfloat16* bias,size_t elements,int columns){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements)output[i]=__float2bfloat16_rn(__bfloat162float(output[i])+__bfloat162float(bias[i%static_cast<size_t>(columns)]));}
 __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloat16* weight, __nv_bfloat16* output, int columns, float epsilon) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -609,7 +610,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x0001000du;
+    return 0x0001000eu;
 }
 
 }
@@ -655,6 +656,8 @@ int h3_cuda_swiglu_bf16(void* opaque_input, void* opaque_output, int rows, int c
     last_error.clear();
     return 0;
 }
+
+int h3_cuda_add_bias_bf16(void* opaque_output,void* opaque_bias,int rows,int columns){auto*out=static_cast<DeviceBuffer*>(opaque_output);auto*bias=static_cast<DeviceBuffer*>(opaque_bias);if(!out||!bias||rows<=0||columns<=0){last_error="invalid BF16 bias arguments";return -1;}const size_t elements=static_cast<size_t>(rows)*static_cast<size_t>(columns),out_bytes=elements*sizeof(uint16_t),bias_bytes=static_cast<size_t>(columns)*sizeof(uint16_t);if(out->ordinal!=bias->ordinal||out->bytes<out_bytes||bias->bytes<bias_bytes||out==bias){last_error="BF16 bias buffers have mismatched devices, aliasing or insufficient capacity";return -1;}if(const int e=fail_cuda(cudaSetDevice(out->ordinal),"cudaSetDevice"))return e;constexpr int threads=256;const int blocks=static_cast<int>((elements+threads-1)/threads);add_bias_bf16_kernel<<<blocks,threads>>>(static_cast<__nv_bfloat16*>(out->data),static_cast<const __nv_bfloat16*>(bias->data),elements,columns);if(const int e=fail_cuda(cudaGetLastError(),"BF16 bias kernel launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"BF16 bias kernel synchronize"))return e;last_error.clear();return 0;}
 
 int h3_cuda_rmsnorm_bf16(void* opaque_input, void* opaque_weight, void* opaque_output, int rows, int columns, float epsilon) {
     auto* input = static_cast<DeviceBuffer*>(opaque_input);
