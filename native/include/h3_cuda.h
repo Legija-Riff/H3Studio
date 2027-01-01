@@ -66,6 +66,13 @@ typedef struct h3_cuda_transformer_block_args {
     void* q_weight;
     void* k_weight;
     void* v_weight;
+    void* q_weight_scale;
+    void* k_weight_scale;
+    void* v_weight_scale;
+    void* out_weight_scale;
+    void* ffn_in_weight_scale;
+    void* ffn_out_weight_scale;
+    unsigned int convrot_mask;
     void* q_norm_weight;
     void* k_norm_weight;
     void* positions;

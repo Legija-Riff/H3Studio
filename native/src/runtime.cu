@@ -224,7 +224,7 @@ __global__ void convrot_int8_gemm_bf16_kernel(const __nv_bfloat16* activations,
     __shared__ __align__(32) __nv_bfloat16 b[TILE * TILE];
     __shared__ __align__(32) float accum[TILE * TILE];
     wmma::fragment<wmma::matrix_a, TILE, TILE, TILE, __nv_bfloat16, wmma::row_major> fa;
-    wmma::fragment<wmma::matrix_b, TILE, TILE, TILE, __nv_bfloat16, wmma::col_major> fb;
+    wmma::fragment<wmma::matrix_b, TILE, TILE, TILE, __nv_bfloat16, wmma::row_major> fb;
     wmma::fragment<wmma::accumulator, TILE, TILE, TILE, float> fc;
     wmma::fill_fragment(fc, 0.0f);
     for (int base = 0; base < columns; base += TILE) {
@@ -577,7 +577,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x0001000au;
+    return 0x0001000bu;
 }
 
 }
@@ -768,22 +768,47 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
 
     const void* external_ptrs[] = {
         args->hidden, args->norm1_weight, args->shift_msa, args->scale_msa, args->gate_msa,
-        args->q_weight, args->k_weight, args->v_weight, args->q_norm_weight, args->k_norm_weight,
-        args->positions, args->out_weight, args->norm2_weight, args->shift_mlp, args->scale_mlp,
-        args->gate_mlp, args->ffn_in_weight, args->ffn_out_weight, args->output
+        args->q_norm_weight, args->k_norm_weight, args->positions, args->norm2_weight,
+        args->shift_mlp, args->scale_mlp, args->gate_mlp, args->output
     };
     const size_t float_modulation_bytes = static_cast<size_t>(tokens) * hidden * sizeof(float);
     const size_t external_sizes[] = {
         token_hidden_bytes, norm_bytes, float_modulation_bytes, float_modulation_bytes, token_hidden_bytes,
-        qkv_weight_bytes, qkv_weight_bytes, qkv_weight_bytes, qk_norm_bytes, qk_norm_bytes,
-        position_bytes, output_weight_bytes, norm_bytes, float_modulation_bytes, float_modulation_bytes,
-        token_hidden_bytes, ffn_in_weight_bytes, ffn_out_weight_bytes, token_hidden_bytes
+        qk_norm_bytes, qk_norm_bytes, position_bytes, norm_bytes, float_modulation_bytes,
+        float_modulation_bytes, token_hidden_bytes, token_hidden_bytes
     };
     for (size_t i = 0; i < sizeof(external_ptrs) / sizeof(external_ptrs[0]); ++i) {
         auto* buffer = static_cast<DeviceBuffer*>(const_cast<void*>(external_ptrs[i]));
         if (!buffer || buffer->ordinal != ordinal || buffer->bytes < external_sizes[i]) {
-            last_error = "H3 transformer block has a null, wrong-device, or undersized input/weight/output buffer";
+            last_error = "H3 transformer block has a null, wrong-device, or undersized non-projection buffer";
             return -1;
+        }
+    }
+    const size_t projection_bytes[] = {
+        qkv_weight_bytes, qkv_weight_bytes, qkv_weight_bytes, output_weight_bytes,
+        ffn_in_weight_bytes, ffn_out_weight_bytes
+    };
+    void* projection_weights[] = {args->q_weight, args->k_weight, args->v_weight,
+        args->out_weight, args->ffn_in_weight, args->ffn_out_weight};
+    void* projection_scales[] = {args->q_weight_scale, args->k_weight_scale, args->v_weight_scale,
+        args->out_weight_scale, args->ffn_in_weight_scale, args->ffn_out_weight_scale};
+    const unsigned int projection_bits[] = {1u, 2u, 4u, 8u, 16u, 32u};
+    for (int i = 0; i < 6; ++i) {
+        auto* weight = static_cast<DeviceBuffer*>(projection_weights[i]);
+        const bool quantized = (args->convrot_mask & projection_bits[i]) != 0;
+        const size_t required = quantized ? projection_bytes[i] / 2 : projection_bytes[i];
+        if (!weight || weight->ordinal != ordinal || weight->bytes < required) {
+            last_error = "H3 transformer projection weight has invalid device or capacity";
+            return -1;
+        }
+        if (quantized) {
+            auto* scale = static_cast<DeviceBuffer*>(projection_scales[i]);
+            const size_t rows = (i == 0 || i == 1 || i == 2) ? inner :
+                (i == 3 || i == 5) ? hidden : 2 * static_cast<size_t>(ffn);
+            if (!scale || scale->ordinal != ordinal || scale->bytes < rows * sizeof(float)) {
+                last_error = "H3 ConvRot projection is missing its per-row FP32 scales";
+                return -1;
+            }
         }
     }
 
@@ -818,6 +843,16 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
         return fail(-1);
     }
 
+    auto project = [&](void* input, void* weight, void* scale, void* output,
+                        int rows, int in_features, int out_features, unsigned int bit) -> int {
+        if ((args->convrot_mask & bit) == 0)
+            return h3_cuda_linear_bf16(input, weight, output, rows, in_features, out_features);
+        const int group = (in_features % 256 == 0) ? 256 : (in_features % 64 == 0) ? 64 :
+                          (in_features % 16 == 0) ? 16 : 0;
+        if (group == 0) { last_error = "ConvRot projection input width has no supported H4 group"; return -1; }
+        return h3_cuda_linear_convrot_bf16(input, weight, scale, output, rows, in_features, out_features, group);
+    };
+
     const int norm1_status = h3_cuda_rmsnorm_bf16(args->hidden, args->norm1_weight, norm_work, tokens, hidden, args->epsilon);
     if (norm1_status) return fail(norm1_status);
     const size_t hidden_elements = static_cast<size_t>(tokens) * hidden;
@@ -829,11 +864,11 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     if (const int error = fail_cuda(cudaGetLastError(), "H3 attention AdaLN launch")) return fail(error);
     if (const int error = fail_cuda(cudaDeviceSynchronize(), "H3 attention AdaLN synchronize")) return fail(error);
 
-    int status = h3_cuda_linear_bf16(norm_work, args->q_weight, q, tokens, hidden, static_cast<int>(inner));
+    int status = project(norm_work, args->q_weight, args->q_weight_scale, q, tokens, hidden, static_cast<int>(inner), 1u);
     if (status) return fail(status);
-    status = h3_cuda_linear_bf16(norm_work, args->k_weight, k, tokens, hidden, static_cast<int>(inner));
+    status = project(norm_work, args->k_weight, args->k_weight_scale, k, tokens, hidden, static_cast<int>(inner), 2u);
     if (status) return fail(status);
-    status = h3_cuda_linear_bf16(norm_work, args->v_weight, v, tokens, hidden, static_cast<int>(inner));
+    status = project(norm_work, args->v_weight, args->v_weight_scale, v, tokens, hidden, static_cast<int>(inner), 4u);
     if (status) return fail(status);
 
     status = h3_cuda_rmsnorm_bf16(q, args->q_norm_weight, q, tokens * heads, 128, args->epsilon);
@@ -846,7 +881,7 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     if (status) return fail(status);
     status = h3_cuda_attention_reference_bf16(q_rot, k_rot, v, nullptr, q, tokens, heads, 1.0f / sqrtf(128.0f));
     if (status) return fail(status);
-    status = h3_cuda_linear_bf16(q, args->out_weight, attention_projection, tokens, static_cast<int>(inner), hidden);
+    status = project(q, args->out_weight, args->out_weight_scale, attention_projection, tokens, static_cast<int>(inner), hidden, 8u);
     if (status) return fail(status);
 
     gated_residual_bf16_kernel<<<hidden_blocks, threads>>>(
@@ -863,11 +898,11 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     if (const int error = fail_cuda(cudaGetLastError(), "H3 FFN AdaLN launch")) return fail(error);
     if (const int error = fail_cuda(cudaDeviceSynchronize(), "H3 FFN AdaLN synchronize")) return fail(error);
 
-    status = h3_cuda_linear_bf16(norm_work, args->ffn_in_weight, ffn_packed, tokens, hidden, 2 * ffn);
+    status = project(norm_work, args->ffn_in_weight, args->ffn_in_weight_scale, ffn_packed, tokens, hidden, 2 * ffn, 16u);
     if (status) return fail(status);
     status = h3_cuda_swiglu_bf16(ffn_packed, ffn_packed, tokens, ffn);
     if (status) return fail(status);
-    status = h3_cuda_linear_bf16(ffn_packed, args->ffn_out_weight, ffn_projection, tokens, ffn, hidden);
+    status = project(ffn_packed, args->ffn_out_weight, args->ffn_out_weight_scale, ffn_projection, tokens, ffn, hidden, 32u);
     if (status) return fail(status);
 
     gated_residual_bf16_kernel<<<hidden_blocks, threads>>>(
@@ -905,7 +940,7 @@ int h3_cuda_linear_convrot_bf16(void* opaque_input, void* opaque_weight, void* o
     convrot_rotate_bf16_kernel<<<dim3(in_features / group_size, rows), group_size>>>(
         static_cast<const __nv_bfloat16*>(input->data), static_cast<__nv_bfloat16*>(rotated.data), rows, in_features, group_size);
     if (const int error = fail_cuda(cudaGetLastError(), "ConvRot rotation launch")) { cleanup(); return error; }
-    convrot_int8_gemm_bf16_kernel<<<dim3((out_features + 15) / 16, (rows + 15) / 16), 256>>>(
+    convrot_int8_gemm_bf16_kernel<<<dim3((out_features + 15) / 16, (rows + 15) / 16), 32>>>(
         static_cast<const __nv_bfloat16*>(rotated.data), static_cast<const int8_t*>(weight->data),
         static_cast<const float*>(scale->data), static_cast<__nv_bfloat16*>(output->data),
         rows, in_features, out_features);

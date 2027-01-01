@@ -56,6 +56,13 @@ struct TransformerBlockArgs {
     q_weight: *mut c_void,
     k_weight: *mut c_void,
     v_weight: *mut c_void,
+    q_weight_scale: *mut c_void,
+    k_weight_scale: *mut c_void,
+    v_weight_scale: *mut c_void,
+    out_weight_scale: *mut c_void,
+    ffn_in_weight_scale: *mut c_void,
+    ffn_out_weight_scale: *mut c_void,
+    convrot_mask: u32,
     q_norm_weight: *mut c_void,
     k_norm_weight: *mut c_void,
     positions: *mut c_void,
@@ -158,6 +165,13 @@ pub struct TransformerBlockWeights {
     pub(crate) q_weight: DeviceTensor,
     pub(crate) k_weight: DeviceTensor,
     pub(crate) v_weight: DeviceTensor,
+    pub(crate) q_weight_scale: Option<DeviceTensor>,
+    pub(crate) k_weight_scale: Option<DeviceTensor>,
+    pub(crate) v_weight_scale: Option<DeviceTensor>,
+    pub(crate) out_weight_scale: Option<DeviceTensor>,
+    pub(crate) ffn_in_weight_scale: Option<DeviceTensor>,
+    pub(crate) ffn_out_weight_scale: Option<DeviceTensor>,
+    pub(crate) convrot_mask: u32,
     pub(crate) q_norm_weight: DeviceTensor,
     pub(crate) k_norm_weight: DeviceTensor,
     pub(crate) out_weight: DeviceTensor,
@@ -174,17 +188,15 @@ pub struct TransformerBlockWeights {
     pub ordinal: i32,
 }
 
-fn split_original_qkv_projection(
-    source: &[u8],
-    hidden_size: usize,
-    heads: usize,
-    projection: usize,
-    layout: OriginalQkvLayout,
+fn split_original_qkv_projection_bytes(
+    source: &[u8], hidden_size: usize, heads: usize, projection: usize,
+    layout: OriginalQkvLayout, element_bytes: usize,
 ) -> Result<Vec<u8>> {
     if projection >= 3 || hidden_size == 0 || heads == 0 {
         return Err(anyhow!("invalid fused QKV split dimensions"));
     }
-    let row_bytes = hidden_size.checked_mul(2).ok_or_else(|| anyhow!("QKV row byte count overflow"))?;
+    if element_bytes == 0 { return Err(anyhow!("QKV element width cannot be zero")); }
+    let row_bytes = hidden_size.checked_mul(element_bytes).ok_or_else(|| anyhow!("QKV row byte count overflow"))?;
     let inner = heads.checked_mul(128).ok_or_else(|| anyhow!("QKV inner dimension overflow"))?;
     let expected_source = inner.checked_mul(3).and_then(|n| n.checked_mul(row_bytes))
         .ok_or_else(|| anyhow!("fused QKV byte count overflow"))?;
@@ -210,7 +222,24 @@ fn split_original_qkv_projection(
     Ok(converted)
 }
 
+fn split_original_qkv_projection(source: &[u8], hidden_size: usize, heads: usize, projection: usize, layout: OriginalQkvLayout) -> Result<Vec<u8>> {
+    split_original_qkv_projection_bytes(source, hidden_size, heads, projection, layout, 2)
+}
+
+fn reorder_original_swiglu_projection_bytes(source: &[u8], ffn_size: usize, hidden_size: usize, element_bytes: usize) -> Result<Vec<u8>> {
+    let half_bytes = ffn_size.checked_mul(hidden_size).and_then(|n| n.checked_mul(element_bytes))
+        .ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
+    let expected = half_bytes.checked_mul(2).ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
+    if source.len() != expected { return Err(anyhow!("fused FFN projection has {} bytes; expected {expected}", source.len())); }
+    let mut converted = vec![0u8; expected];
+    converted[..half_bytes].copy_from_slice(&source[half_bytes..]);
+    converted[half_bytes..].copy_from_slice(&source[..half_bytes]);
+    Ok(converted)
+}
+
 fn reorder_original_swiglu_projection(source: &[u8], ffn_size: usize, hidden_size: usize) -> Result<Vec<u8>> {
+    reorder_original_swiglu_projection_bytes(source, ffn_size, hidden_size, 2)
+}
     let half_bytes = ffn_size.checked_mul(hidden_size).and_then(|n| n.checked_mul(2))
         .ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
     let expected = half_bytes.checked_mul(2).ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
@@ -357,7 +386,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_000a {
+            if version != 0x0001_000b {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -389,7 +418,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.10\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.11\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -986,19 +1015,16 @@ impl NativeCuda {
                 }
                 let rows = expected_shape[0] as usize;
                 let scale_name = format!("{name}.weight_scale");
-                let scale = checkpoint.tensor_info(&scale_name)
-                    .ok_or_else(|| anyhow!("INT8 tensor '{name}' is missing '{scale_name}'"))?;
+                let scale = checkpoint.tensor_info(&scale_name).ok_or_else(|| anyhow!("INT8 tensor '{name}' is missing '{scale_name}'"))?;
                 let scale_count = scale.shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d as usize))
                     .ok_or_else(|| anyhow!("scale shape overflow for '{scale_name}'"))?;
-                if scale.dtype != "F32" || (scale_count != 1 && scale_count != rows) {
-                    return Err(anyhow!("INT8 scale '{scale_name}' must be F32 scalar or one per output row"));
-                }
+                if scale.dtype != "F32" || scale_count != rows { return Err(anyhow!("INT8 scale '{scale_name}' must contain one FP32 value per output row")); }
                 let quant_name = format!("{}.comfy_quant", name.strip_suffix(".weight").unwrap_or(name));
-                let quant = checkpoint.tensor_info(&quant_name)
-                    .ok_or_else(|| anyhow!("INT8 tensor '{name}' is missing '{quant_name}'"))?;
+                let quant = checkpoint.tensor_info(&quant_name).ok_or_else(|| anyhow!("INT8 tensor '{name}' is missing '{quant_name}'"))?;
                 if quant.dtype != "U8" { return Err(anyhow!("ConvRot descriptor '{quant_name}' must be U8")); }
-                expected_shape.iter().try_fold(2usize, |n, d| n.checked_mul(*d as usize))
-                    .ok_or_else(|| anyhow!("decoded BF16 size overflow for '{name}'"))?
+                let raw = usize::try_from(info.end - info.start).map_err(|_| anyhow!("INT8 weight '{name}' exceeds addressable memory"))?;
+                let scale_bytes = usize::try_from(scale.end - scale.start).map_err(|_| anyhow!("INT8 scale '{scale_name}' exceeds addressable memory"))?;
+                raw.checked_add(scale_bytes).ok_or_else(|| anyhow!("INT8 projection byte count overflow"))?
             } else {
                 if info.dtype != "BF16" { return Err(anyhow!("{role} tensor '{name}' must be BF16 or tagged INT8 ConvRot, found {}", info.dtype)); }
                 usize::try_from(info.end - info.start)
@@ -1038,52 +1064,75 @@ impl NativeCuda {
         let norm1_weight = self.upload_payload(&norm1_data, names[0].2.clone(), ordinal, &names[0].1, DeviceElementType::Bf16)?;
         let q_norm_weight = self.upload_bf16_tensor(checkpoint, &names[2].1, ordinal)?;
         let k_norm_weight = self.upload_bf16_tensor(checkpoint, &names[3].1, ordinal)?;
-        let out_data = self.checkpoint_h3_weight_bf16(checkpoint, &names[4].1, &names[4].2)?;
-        let out_weight = self.upload_payload(&out_data, names[4].2.clone(), ordinal, &names[4].1, DeviceElementType::Bf16)?;
+        let mut convrot_mask = 0u32;
+        let (out_weight, out_weight_scale) = if checkpoint.tensor_info(&names[4].1).map(|x| x.dtype.as_str()) == Some("I8") {
+            convrot_mask |= 8;
+            (self.upload_int8_tensor(checkpoint, &names[4].1, ordinal)?,
+             Some(self.upload_convrot_scale(checkpoint, &format!("{}.weight_scale", names[4].1), ordinal, hidden_size)?))
+        } else {
+            let data = self.checkpoint_h3_weight_bf16(checkpoint, &names[4].1, &names[4].2)?;
+            (self.upload_payload(&data, names[4].2.clone(), ordinal, &names[4].1, DeviceElementType::Bf16)?, None)
+        };
         let norm2_data = self.checkpoint_h3_weight_bf16(checkpoint, &names[5].1, &names[5].2)?;
         let norm2_weight = self.upload_payload(&norm2_data, names[5].2.clone(), ordinal, &names[5].1, DeviceElementType::Bf16)?;
 
-        let qkv_bytes = self.checkpoint_h3_weight_bf16(checkpoint, &names[1].1, &names[1].2)?;
-        // WanGP's H3 ConvRot layout transform groups Q, K and V rows after
-        // quantization: [heads, Q/K/V, head_dim] -> [Q/K/V, heads, head_dim].
-        // The decoded checkpoint is therefore stacked even though the source
-        // model registry describes its pre-conversion rows as interleaved.
-        let effective_qkv_layout = if checkpoint.tensor_info(&names[1].1).map(|x| x.dtype.as_str()) == Some("I8")
-            && crate::convrot::is_wangp_int8_convrot(checkpoint.metadata()) {
-            OriginalQkvLayout::Stacked
-        } else { qkv_layout };
+        let qkv_info = checkpoint.tensor_info(&names[1].1).ok_or_else(|| anyhow!("QKV tensor disappeared"))?;
+        let qkv_quantized = qkv_info.dtype == "I8";
+        let effective_qkv_layout = if qkv_quantized && crate::convrot::is_wangp_int8_convrot(checkpoint.metadata()) { OriginalQkvLayout::Stacked } else { qkv_layout };
+        let qkv_element_bytes = if qkv_quantized { 1 } else if qkv_info.dtype == "BF16" { 2 } else { return Err(anyhow!("unsupported QKV dtype {}", qkv_info.dtype)); };
+        let qkv_raw = checkpoint.tensor_bytes(&names[1].1)?;
         let mut projections = Vec::with_capacity(3);
+        let mut projection_scales = Vec::with_capacity(3);
         for projection in 0..3 {
-            let converted = split_original_qkv_projection(&qkv_bytes, hidden_size, heads, projection, effective_qkv_layout)?;
-            projections.push(self.upload_payload(
-                &converted,
-                vec![inner as u64, hidden_size as u64],
-                ordinal,
+            let converted = split_original_qkv_projection_bytes(qkv_raw, hidden_size, heads, projection, effective_qkv_layout, qkv_element_bytes)?;
+            projections.push(self.upload_payload(&converted, vec![inner as u64, hidden_size as u64], ordinal,
                 &format!("{}.attn.{}_proj.weight", prefix, ["q", "k", "v"][projection]),
-                DeviceElementType::Bf16,
-            )?);
+                if qkv_quantized { DeviceElementType::I8 } else { DeviceElementType::Bf16 })?);
+            if qkv_quantized {
+                let scale_name = format!("{}.weight_scale", names[1].1);
+                let scale_raw = checkpoint.tensor_bytes(&scale_name)?;
+                if scale_raw.len() != 3 * inner * 4 { return Err(anyhow!("QKV scales must contain one FP32 value per projection row")); }
+                let lo = projection * inner * 4;
+                projection_scales.push(Some(self.upload_payload(&scale_raw[lo..lo + inner * 4], vec![inner as u64], ordinal,
+                    &format!("{scale_name} projection {projection}"), DeviceElementType::F32)?));
+            } else { projection_scales.push(None); }
         }
         let q_weight = projections.remove(0);
         let k_weight = projections.remove(0);
         let v_weight = projections.remove(0);
+        let q_weight_scale = projection_scales.remove(0);
+        let k_weight_scale = projection_scales.remove(0);
+        let v_weight_scale = projection_scales.remove(0);
+        if qkv_quantized { convrot_mask |= 1 | 2 | 4; }
 
-        let ffn_source = self.checkpoint_h3_weight_bf16(checkpoint, &names[6].1, &names[6].2)?;
-        let ffn_converted = reorder_original_swiglu_projection(&ffn_source, ffn_size, hidden_size)?;
-        let ffn_in_weight = self.upload_payload(
-            &ffn_converted,
-            vec![(2 * ffn_size) as u64, hidden_size as u64],
-            ordinal,
-            &format!("{prefix}.mlp.fc1.weight (value/gate reordered)"),
-            DeviceElementType::Bf16,
-        )?;
-        let ffn_out_data = self.checkpoint_h3_weight_bf16(checkpoint, &names[7].1, &names[7].2)?;
-        let ffn_out_weight = self.upload_payload(&ffn_out_data, names[7].2.clone(), ordinal, &names[7].1, DeviceElementType::Bf16)?;
+        let ffn_info = checkpoint.tensor_info(&names[6].1).ok_or_else(|| anyhow!("FFN input tensor disappeared"))?;
+        let ffn_quantized = ffn_info.dtype == "I8";
+        let ffn_source = checkpoint.tensor_bytes(&names[6].1)?;
+        let ffn_converted = reorder_original_swiglu_projection_bytes(ffn_source, ffn_size, hidden_size, if ffn_quantized { 1 } else { 2 })?;
+        let ffn_in_weight = self.upload_payload(&ffn_converted, names[6].2.clone(), ordinal, &names[6].1,
+            if ffn_quantized { DeviceElementType::I8 } else { DeviceElementType::Bf16 })?;
+        let ffn_in_weight_scale = if ffn_quantized {
+            convrot_mask |= 16;
+            let raw = checkpoint.tensor_bytes(&format!("{}.weight_scale", names[6].1))?;
+            if raw.len() != 2 * ffn_size * 4 { return Err(anyhow!("FFN input scales must contain one FP32 value per row")); }
+            let half = ffn_size * 4;
+            let mut reordered = Vec::with_capacity(raw.len());
+            reordered.extend_from_slice(&raw[half..]); reordered.extend_from_slice(&raw[..half]);
+            Some(self.upload_payload(&reordered, vec![(2 * ffn_size) as u64], ordinal, "FFN input row scales", DeviceElementType::F32)?)
+        } else { None };
+        let ffn_out_info = checkpoint.tensor_info(&names[7].1).ok_or_else(|| anyhow!("FFN output tensor disappeared"))?;
+        let ffn_out_quantized = ffn_out_info.dtype == "I8";
+        let ffn_out_weight = if ffn_out_quantized { convrot_mask |= 32; self.upload_int8_tensor(checkpoint, &names[7].1, ordinal)? }
+            else { let raw = self.checkpoint_h3_weight_bf16(checkpoint, &names[7].1, &names[7].2)?;
+                self.upload_payload(&raw, names[7].2.clone(), ordinal, &names[7].1, DeviceElementType::Bf16)? };
+        let ffn_out_weight_scale = if ffn_out_quantized { Some(self.upload_convrot_scale(checkpoint, &format!("{}.weight_scale", names[7].1), ordinal, hidden_size)?) } else { None };
         let adaln_proj_weight = self.upload_f32_tensor(checkpoint, &adaln_weight_name, ordinal)?;
         let adaln_proj_bias = self.upload_f32_tensor(checkpoint, &adaln_bias_name, ordinal)?;
 
         Ok(TransformerBlockWeights {
-            norm1_weight, q_weight, k_weight, v_weight, q_norm_weight, k_norm_weight,
-            out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
+            norm1_weight, q_weight, k_weight, v_weight, q_weight_scale, k_weight_scale, v_weight_scale,
+            out_weight_scale, ffn_in_weight_scale, ffn_out_weight_scale, convrot_mask,
+            q_norm_weight, k_norm_weight, out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
             adaln_proj_weight, adaln_proj_bias, adaln_rank,
             hidden_size, heads, ffn_size, total_bytes, ordinal,
         })
@@ -1484,15 +1533,30 @@ impl NativeCuda {
             ("ffn_in_weight", &weights.ffn_in_weight, vec![(2 * weights.ffn_size) as u64, weights.hidden_size as u64]),
             ("ffn_out_weight", &weights.ffn_out_weight, vec![weights.hidden_size as u64, weights.ffn_size as u64]),
         ];
-        for (label, tensor, expected_shape) in static_specs {
-            let expected_bytes = expected_shape.iter().try_fold(2usize, |bytes, dimension| {
+        for (index, (label, tensor, expected_shape)) in static_specs.into_iter().enumerate() {
+            let bit = match index { 1 => 1u32, 2 => 2, 3 => 4, 6 => 8, 8 => 16, 9 => 32, _ => 0 };
+            let quantized = bit != 0 && weights.convrot_mask & bit != 0;
+            let element_bytes = if quantized { 1usize } else { 2usize };
+            let expected_bytes = expected_shape.iter().try_fold(element_bytes, |bytes, dimension| {
                 bytes.checked_mul(usize::try_from(*dimension).ok()?)
             }).ok_or_else(|| anyhow!("H3 {label} expected byte count overflow"))?;
-            if tensor.element_type != DeviceElementType::Bf16 ||
-                tensor.ordinal != weights.ordinal || tensor.shape != expected_shape ||
-                tensor.bytes < expected_bytes || tensor.handle.is_null() {
-                return Err(anyhow!("H3 {label} weight has an invalid device, shape, or capacity"));
+            let expected_type = if quantized { DeviceElementType::I8 } else { DeviceElementType::Bf16 };
+            if tensor.element_type != expected_type || tensor.ordinal != weights.ordinal ||
+                tensor.shape != expected_shape || tensor.bytes < expected_bytes || tensor.handle.is_null() {
+                return Err(anyhow!("H3 {label} weight has an invalid device, dtype, shape, or capacity"));
             }
+        }
+        for (label, scale, bit) in [
+            ("q", &weights.q_weight_scale, 1u32), ("k", &weights.k_weight_scale, 2u32),
+            ("v", &weights.v_weight_scale, 4u32), ("attention output", &weights.out_weight_scale, 8u32),
+            ("FFN input", &weights.ffn_in_weight_scale, 16u32), ("FFN output", &weights.ffn_out_weight_scale, 32u32),
+        ] {
+            if weights.convrot_mask & bit != 0 {
+                let tensor = scale.as_ref().ok_or_else(|| anyhow!("H3 ConvRot {label} projection is missing FP32 scales"))?;
+                if tensor.element_type != DeviceElementType::F32 || tensor.ordinal != weights.ordinal || tensor.handle.is_null() {
+                    return Err(anyhow!("H3 ConvRot {label} scale has invalid device or dtype"));
+                }
+            } else if scale.is_some() { return Err(anyhow!("H3 unquantized {label} projection unexpectedly has a scale")); }
         }
         if weights.hidden_size == 0 || weights.heads == 0 || weights.ffn_size == 0 {
             return Err(anyhow!("H3 transformer block weights contain zero dimensions"));
@@ -1511,6 +1575,13 @@ impl NativeCuda {
             q_weight: weights.q_weight.handle,
             k_weight: weights.k_weight.handle,
             v_weight: weights.v_weight.handle,
+            q_weight_scale: weights.q_weight_scale.as_ref().map_or(std::ptr::null_mut(), |x| x.handle),
+            k_weight_scale: weights.k_weight_scale.as_ref().map_or(std::ptr::null_mut(), |x| x.handle),
+            v_weight_scale: weights.v_weight_scale.as_ref().map_or(std::ptr::null_mut(), |x| x.handle),
+            out_weight_scale: weights.out_weight_scale.as_ref().map_or(std::ptr::null_mut(), |x| x.handle),
+            ffn_in_weight_scale: weights.ffn_in_weight_scale.as_ref().map_or(std::ptr::null_mut(), |x| x.handle),
+            ffn_out_weight_scale: weights.ffn_out_weight_scale.as_ref().map_or(std::ptr::null_mut(), |x| x.handle),
+            convrot_mask: weights.convrot_mask,
             q_norm_weight: weights.q_norm_weight.handle,
             k_norm_weight: weights.k_norm_weight.handle,
             positions: positions.handle,
@@ -1624,8 +1695,10 @@ impl NativeCuda {
         let adaln_proj_bias = self.upload_f32_tensor(checkpoint, &names.adaln_proj_bias, ordinal)?;
 
         Ok(TransformerBlockWeights {
-            norm1_weight, q_weight, k_weight, v_weight, q_norm_weight, k_norm_weight,
-            out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
+            norm1_weight, q_weight, k_weight, v_weight,
+            q_weight_scale: None, k_weight_scale: None, v_weight_scale: None,
+            out_weight_scale: None, ffn_in_weight_scale: None, ffn_out_weight_scale: None, convrot_mask: 0,
+            q_norm_weight, k_norm_weight, out_weight, norm2_weight, ffn_in_weight, ffn_out_weight,
             adaln_proj_weight, adaln_proj_bias, adaln_rank,
             hidden_size, heads, ffn_size, total_bytes, ordinal,
         })
