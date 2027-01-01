@@ -9,10 +9,12 @@ Native Windows application foundation for MiniMax H3 FL2VA and Ref2VA.
 - Checkpoint detection recognizes WanGP pruned H3 key names (including wrapped prefixes), Diffusers H3 names, and partial H3 components. Official Hugging Face task-root layouts are resolved separately for FL2VA and Ref2VA, including `visual_vae` and `audio_vae` config paths.
 - Diagnostic text is selectable and the complete report can be copied from one control.
 - Windows CUDA loading explicitly registers the actual app-local DLL directory before resolving CUDA/cuBLAS dependencies. The release workflow checks required CUDA runtime DLLs and stages the matching MSVC runtime.
-- Native CUDA foundation: device enumeration, VRAM reporting, opaque device buffers, host/device transfer, FP32/BF16 GEMM, BF16 Linear, RMSNorm, SwiGLU, three-axis RoPE, packed attention reference kernel, pruned AdaLN projection, transformer-block execution and layerwise stack APIs.
+- Native CUDA execution: device enumeration, VRAM reporting, opaque device buffers, host/device transfer, FP32/BF16 GEMM, BF16 Linear, RMSNorm, SwiGLU, continuous three-axis RoPE, tiled BF16 attention, pruned AdaLN projection, transformer-block execution and layerwise stack APIs.
+- Native text-conditioning path: Qwen3-VL text tokenization/embedding lookup, 50 language layers, H3 condition projection and two-block token refiner.
+- Native H3 latent path: WanGP-compatible video/audio patch packing and FP32 input projections, text/audio/video packed-sequence assembly, 50-layer transformer execution, final modality heads, inverse latent packing and coupled video/audio Euler denoising loop.
 - CUDA 12.8.1 build targets SM 80, 86, 89 and 90, including the RTX 3060.
 
-**End-to-end H3 inference and video/audio generation are not implemented yet.** The current executable is a checkpoint/configuration inspector and CUDA backend diagnostic tool, not a finished generator. The transformer stack still needs its upstream-validated input projections, Qwen3-VL text/vision encoder and processor, visual/audio VAE execution, complete FL2VA/Ref2VA orchestration, scheduler integration, and video/audio output. The reference attention kernel is limited to 4,096 packed tokens and is not a production FlashAttention implementation. Do not treat successful compilation or a CUDA self-test as proof of model inference.
+**The full video/audio generator is not complete yet.** The core now contains a callable native FL2VA latent denoising loop, but the desktop UI does not yet drive it end-to-end. Visual/audio VAE execution, latent geometry and seeded initialization, output media muxing, reference-conditioned Ref2VA, and final UI wiring remain incomplete. Qwen3-VL visual input is not implemented; the current text path is text-only. The H3 tiled attention path accepts up to 32,768 packed tokens but is a correctness-first O(N²) implementation, not production FlashAttention. The older reference-attention API remains capped at 4,096 tokens. Compilation is not numerical parity: real-GPU comparison against WanGP and end-to-end validation remain release gates.
 
 Numerical parity against upstream reference tensors and real-GPU end-to-end validation remain release gates.
 
@@ -35,7 +37,7 @@ The native backend is initially pinned to CUDA 12.8.1 and targets SM 80, 86, 89 
 
 ## Build and CI
 
-The Windows workflow builds the Rust UI and native CUDA DLL together, stages the required app-local CUDA/cuBLAS runtime DLLs, and assembles a single portable ZIP package. Automatic push builds are disabled while the release candidate is being repaired. The Windows workflow is manual-dispatch only; run one deliberate release build after source validation is complete.
+The Windows workflow runs on pushes to the portable CUDA branch, tests the Rust application, builds the native CUDA DLL, stages the required app-local CUDA/cuBLAS runtime DLLs, and assembles a single portable Windows package. Obsolete runs, artifacts and caches are pruned by the workflow.
 
 GitHub-hosted Windows runners generally have no NVIDIA GPU. CI can prove compilation and linking, but GPU execution of the cuBLAS self-test must be validated on a real CUDA machine before a release is declared GPU-tested.
 
