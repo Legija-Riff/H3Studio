@@ -91,8 +91,9 @@ pub(crate) fn run_qwen3_vl_text_layers(cuda:&NativeCuda,checkpoint:&MappedSafete
  let cos=cuda.upload_f32_values(&cos_values,vec![tokens as u64,(d/2) as u64],ordinal,"Qwen RoPE cosine")?;
  let sin=cuda.upload_f32_values(&sin_values,vec![tokens as u64,(d/2) as u64],ordinal,"Qwen RoPE sine")?;
  let alloc=|shape:Vec<u64>,label:&str|cuda.allocate_device_tensor(shape,2,ordinal,label);
- let mut hidden_state=embeddings;
+ let mut hidden_owned:Option<DeviceTensor>=None;
  for layer in 0..50{
+  let hidden_state=hidden_owned.as_ref().unwrap_or(embeddings);
   let w=load_qwen3_vl_layer(cuda,checkpoint,cfg,layer,ordinal).with_context(||format!("loading Qwen3-VL layer {layer}"))?;
   let norm=alloc(vec![tokens as u64,hidden as u64],"Qwen input RMSNorm")?;cuda.run_rmsnorm_bf16(&hidden_state,&w.input_norm,&norm,tokens,hidden,cfg.rms_norm_eps)?;
   let q=alloc(vec![tokens as u64,inner_dim(heads,d) as u64],"Qwen Q projection")?;w.q.run(cuda,&norm,&q,tokens,hidden,heads*d)?;
@@ -113,8 +114,8 @@ pub(crate) fn run_qwen3_vl_text_layers(cuda:&NativeCuda,checkpoint:&MappedSafete
   let activated=alloc(vec![tokens as u64,ffn as u64],"Qwen SwiGLU")?;cuda.run_swiglu_separate_bf16(&gate,&up,&activated,tokens,ffn)?;
   let down=alloc(vec![tokens as u64,hidden as u64],"Qwen MLP down")?;w.down.run(cuda,&activated,&down,tokens,ffn,hidden)?;
   let next=alloc(vec![tokens as u64,hidden as u64],"Qwen layer residual")?;cuda.run_residual_add_bf16(&residual,&down,&next,tokens*hidden)?;
-  hidden_state=next;
+  hidden_owned=Some(next);
  }
- Ok(hidden_state)
+ hidden_owned.ok_or_else(||anyhow!("Qwen3-VL encoder produced no layer outputs"))
 }
 fn inner_dim(heads:usize,d:usize)->usize{heads*d}
