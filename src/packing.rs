@@ -14,13 +14,13 @@ impl H3Modality {
 }
 
 /// One already-projected modality segment. Hidden states are row-major BF16
-/// [tokens, hidden_size], positions are H3 (time, height, width) integer triples,
+/// [tokens, hidden_size], positions are H3 (time, height, width) FP32 triples,
 /// and timesteps are per-token values in the scheduler's [0, 1] convention.
 pub struct H3TokenSegment<'a> {
     pub modality: H3Modality,
     pub hidden_bf16: &'a [u16],
     pub timesteps: &'a [f32],
-    pub positions: &'a [[i32; 3]],
+    pub positions: &'a [[f32; 3]],
     /// True for generated rows updated by the sampler; false for fixed conditions.
     pub scheduler_update: &'a [bool],
 }
