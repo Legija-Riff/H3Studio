@@ -185,8 +185,8 @@ mod tests {
         let text_hidden = [0x40a0, 0x40c0];
         let video_times = [0.2, 0.4];
         let text_times = [0.0];
-        let video_positions = [[1, 2, 3], [1, 2, 4]];
-        let text_positions = [[0, 0, 0]];
+        let video_positions = [[1.0f32, 2.0, 3.0], [1.0, 2.0, 4.0]];
+        let text_positions = [[0.0f32, 0.0, 0.0]];
         let video_update = [true, false];
         let text_update = [false];
         let segments = [
@@ -208,7 +208,7 @@ mod tests {
     fn rejects_inconsistent_segment_shapes_and_invalid_values() {
         let hidden = [0x3f80, 0x4000];
         let time = [0.5];
-        let position = [[0, 0, 0]];
+        let position = [[0.0f32, 0.0, 0.0]];
         let bad_shape = [H3TokenSegment { modality: H3Modality::Audio, hidden_bf16: &hidden, timesteps: &time, positions: &position, scheduler_update: &[false] }];
         assert!(PackedH3Sequence::pack(1, &bad_shape).is_err());
 
@@ -238,7 +238,7 @@ mod tests {
     fn accepts_sequences_beyond_the_old_reference_attention_limit() {
         let count=4097;
         let hidden=vec![0x3f80u16;count];let times=vec![0.5f32;count];
-        let positions=vec![[0,0,0];count];let update=vec![true;count];
+        let positions=vec![[0.0f32,0.0,0.0];count];let update=vec![true;count];
         let segment=[H3TokenSegment{modality:H3Modality::Video,hidden_bf16:&hidden,timesteps:&times,positions:&positions,scheduler_update:&update}];
         assert_eq!(PackedH3Sequence::pack(1,&segment).unwrap().tokens,count);
     }
