@@ -325,15 +325,15 @@ impl MappedSafetensorsSet {
             let prefix = name.split('.').take(2).collect::<Vec<_>>().join(".");
             *prefixes.entry(prefix).or_default() += 1;
         }
-        let mut output = format!("TENSOR INDEX DIAGNOSTICS\\nTotal tensors: {}\\nDtypes: {}\\nTop-level prefixes: {}\\n",
+        let mut output = format!("TENSOR INDEX DIAGNOSTICS\nTotal tensors: {}\nDtypes: {}\nTop-level prefixes: {}\n",
             self.tensor_count(),
             dtype_counts.iter().map(|(dtype, count)| format!("{dtype}={count}")).collect::<Vec<_>>().join(", "),
             prefixes.iter().rev().take(12).map(|(prefix, count)| format!("{prefix}={count}")).collect::<Vec<_>>().join(", "));
-        output.push_str(&format!("Safetensors metadata: {}\\n", if self.metadata.is_empty() { "none".to_owned() } else { self.metadata.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("; ") }));
-        output.push_str("Key samples (name | dtype | shape):\\n");
+        output.push_str(&format!("Safetensors metadata: {}\n", if self.metadata.is_empty() { "none".to_owned() } else { self.metadata.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("; ") }));
+        output.push_str("Key samples (name | dtype | shape):\n");
         for name in self.tensor_names.iter().take(limit) {
             if let Some(info) = self.tensor_info(name) {
-                output.push_str(&format!("{} | {} | {:?}\\n", info.name, info.dtype, info.shape));
+                output.push_str(&format!("{} | {} | {:?}\n", info.name, info.dtype, info.shape));
             }
         }
         let anchors = [
@@ -343,12 +343,12 @@ impl MappedSafetensorsSet {
             "audio_patch_proj.weight", "time_embedder.proj_in.weight",
             "token_refiner.blocks.0.norm1.weight",
         ];
-        output.push_str("Known anchor matches:\\n");
+        output.push_str("Known anchor matches:\n");
         for anchor in anchors {
             match self.find_unique_tensor_suffix(anchor) {
-                Ok(name) => output.push_str(&format!("FOUND {anchor}: {name}\\n")),
-                Err(error) if error.to_string().contains("multiple tensors") => output.push_str(&format!("AMBIGUOUS {anchor}\\n")),
-                Err(_) => output.push_str(&format!("NOT FOUND {anchor}\\n")),
+                Ok(name) => output.push_str(&format!("FOUND {anchor}: {name}\n")),
+                Err(error) if error.to_string().contains("multiple tensors") => output.push_str(&format!("AMBIGUOUS {anchor}\n")),
+                Err(_) => output.push_str(&format!("NOT FOUND {anchor}\n")),
             }
         }
         output
