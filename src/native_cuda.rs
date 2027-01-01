@@ -37,6 +37,7 @@ type BufferDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type Conv1dF32 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32,i32,i32,i32,i32,i32)->i32;
 type ConvTranspose1dF32 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32,i32,i32,i32,i32,i32,i32)->i32;
+type AliasfreeSnakeBetaF32 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32)->i32;
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
@@ -334,6 +335,7 @@ pub struct NativeCuda {
     sgemm_f32: SgemmF32,
     conv1d_f32: Conv1dF32,
     conv_transpose1d_f32: ConvTranspose1dF32,
+    aliasfree_snake_beta_f32: AliasfreeSnakeBetaF32,
     gemm_bf16: GemmBf16,
     linear_f32: LinearF32,
     linear_bf16: LinearBf16,
@@ -395,7 +397,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0011 {
+            if version != 0x0001_0012 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -410,6 +412,7 @@ impl NativeCuda {
             let sgemm_f32: SgemmF32 = *library.get(b"h3_cuda_sgemm_f32\0")?;
             let conv1d_f32: Conv1dF32 = *library.get(b"h3_cuda_conv1d_f32\0")?;
             let conv_transpose1d_f32: ConvTranspose1dF32 = *library.get(b"h3_cuda_conv_transpose1d_f32\0")?;
+            let aliasfree_snake_beta_f32: AliasfreeSnakeBetaF32 = *library.get(b"h3_cuda_aliasfree_snake_beta_f32\0")?;
             let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
             let linear_f32: LinearF32 = *library.get(b"h3_cuda_linear_f32\0")?;
             let linear_bf16: LinearBf16 = *library.get(b"h3_cuda_linear_bf16\0")?;
@@ -438,7 +441,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.17\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.18\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -467,6 +470,7 @@ impl NativeCuda {
                 sgemm_f32,
                 conv1d_f32,
                 conv_transpose1d_f32,
+                aliasfree_snake_beta_f32,
                 gemm_bf16,
                 linear_f32,
                 linear_bf16,
@@ -868,6 +872,16 @@ impl NativeCuda {
         check(input,&[batch as u64,in_channels as u64,input_length as u64],"input")?;check(weight,&[in_channels as u64,out_channels as u64,kernel_size as u64],"weight")?;check(output,&[batch as u64,out_channels as u64,out_len as u64],"output")?;if let Some(b)=bias{check(b,&[out_channels as u64],"bias")?;}
         let status=unsafe{(self.conv_transpose1d_f32)(input.handle,weight.handle,bias.map_or(std::ptr::null_mut(),|b|b.handle),output.handle,cv(batch,"batch")?,cv(in_channels,"in_channels")?,cv(out_channels,"out_channels")?,cv(input_length,"input_length")?,cv(kernel_size,"kernel_size")?,cv(stride,"stride")?,cv(padding,"padding")?,cv(dilation,"dilation")?,cv(output_padding,"output_padding")?)};
         if status!=0{return Err(anyhow!("CUDA FP32 ConvTranspose1d failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+
+
+
+    /// BigVGAN alias-free SnakeBeta (2x Kaiser-sinc upsample, SnakeBeta, 2x low-pass downsample).
+    pub fn run_aliasfree_snake_beta_f32(&self,input:&DeviceTensor,alpha:&DeviceTensor,beta:&DeviceTensor,filter:&DeviceTensor,output:&DeviceTensor,batch:usize,channels:usize,length:usize)->Result<()> {
+        if batch==0||channels==0||length==0||[input,alpha,beta,filter,output].iter().any(|t|t.element_type!=DeviceElementType::F32||t.ordinal!=input.ordinal){return Err(anyhow!("alias-free SnakeBeta requires nonempty FP32 tensors on one CUDA device"));}
+        if input.shape!=vec![batch as u64,channels as u64,length as u64]||output.shape!=input.shape||alpha.shape!=vec![channels as u64]||beta.shape!=vec![channels as u64]||filter.shape!=vec![12]{return Err(anyhow!("alias-free SnakeBeta tensor shapes do not match [batch,channels,length], per-channel alpha/beta and 12-tap filter"));}
+        let status=unsafe{(self.aliasfree_snake_beta_f32)(input.handle,alpha.handle,beta.handle,filter.handle,output.handle,i32::try_from(batch)?,i32::try_from(channels)?,i32::try_from(length)?)};
+        if status!=0{return Err(anyhow!("CUDA alias-free SnakeBeta failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
 
 

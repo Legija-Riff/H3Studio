@@ -55,6 +55,9 @@ H3_CUDA_API int h3_cuda_linear_convrot_bf16(void* input, void* weight_i8, void* 
 H3_CUDA_API int h3_cuda_conv1d_f32(void* input, void* weight, void* bias, void* output, int batch, int in_channels, int out_channels, int input_length, int kernel_size, int stride, int padding, int dilation);
 H3_CUDA_API int h3_cuda_conv_transpose1d_f32(void* input, void* weight, void* bias, void* output, int batch, int in_channels, int out_channels, int input_length, int kernel_size, int stride, int padding, int dilation, int output_padding);
 
+/* BigVGAN alias-free SnakeBeta: FP32 NCL tensors, alpha/beta [channels], filter [12]. */
+H3_CUDA_API int h3_cuda_aliasfree_snake_beta_f32(void* input, void* alpha, void* beta, void* filter, void* output, int batch, int channels, int length);
+
 /* BF16 RMSNorm over contiguous [rows, columns] with a shared [columns] scale. */
 H3_CUDA_API int h3_cuda_rmsnorm_bf16(void* input, void* weight, void* output, int rows, int columns, float epsilon);
 H3_CUDA_API int h3_cuda_add_bias_bf16(void* output, void* bias, int rows, int columns);

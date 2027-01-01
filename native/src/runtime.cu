@@ -345,6 +345,31 @@ __global__ void h3_conv_transpose_scatter_f32(const float* columns,float* output
  if(op>=0&&op<output_length)atomicAdd(&output[(static_cast<size_t>(b)*out_channels+channel)*output_length+op],columns[i]);
 }
 
+
+__global__ void h3_aa_upsample_f32(const float* input,const float* filter,float* output,int batch,int channels,int length) {
+ const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+ const size_t out_length=static_cast<size_t>(length)*2,total=static_cast<size_t>(batch)*channels*out_length;
+ if(i>=total)return;
+ const int y=static_cast<int>(i%out_length),channel=static_cast<int>((i/out_length)%channels),b=static_cast<int>(i/(out_length*channels));
+ const int full_y=y+15;float sum=0.0f;
+ for(int p=0;p<12;++p){const int input_pad=(full_y-p);if((input_pad&1)!=0)continue;const int padded_pos=input_pad/2;if(padded_pos<0||padded_pos>=length+10)continue;const int source=max(0,min(length-1,padded_pos-5));sum=fmaf(input[(static_cast<size_t>(b)*channels+channel)*length+source],filter[p],sum);}
+ output[i]=2.0f*sum;
+}
+__global__ void h3_snake_beta_f32(float* values,const float* alpha,const float* beta,size_t elements,int channels,int length) {
+ const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=elements)return;
+ const int channel=static_cast<int>((i/length)%channels);
+ const float a=expf(alpha[channel]),b=expf(beta[channel]),x=values[i],s=sinf(a*x);
+ values[i]=x+(s*s)/(b+1e-9f);
+}
+__global__ void h3_aa_downsample_f32(const float* input,const float* filter,float* output,int batch,int channels,int length) {
+ const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+ const size_t total=static_cast<size_t>(batch)*channels*length;if(i>=total)return;
+ const int y=static_cast<int>(i%length),channel=static_cast<int>((i/length)%channels),b=static_cast<int>(i/(static_cast<size_t>(length)*channels));
+ const int up_length=length*2;float sum=0.0f;
+ for(int k=0;k<12;++k){const int source=max(0,min(up_length-1,y*2+k-5));sum=fmaf(input[(static_cast<size_t>(b)*channels+channel)*up_length+source],filter[k],sum);}
+ output[i]=sum;
+}
+
 }
 
 extern "C" {
@@ -661,7 +686,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010011u;
+    return 0x00010012u;
 }
 
 }
@@ -1111,6 +1136,24 @@ int h3_cuda_conv_transpose1d_f32(void* oi,void* ow,void* ob,void* oo,int batch,i
  if(result==0)result=fail_cuda(cudaDeviceSynchronize(),"ConvTranspose1d synchronize");
  if(handle){const int e=fail_cublas(cublasDestroy(handle),"cublasDestroy(ConvTranspose1d)");if(result==0)result=e;}
  if(columns){const int e=fail_cuda(cudaFree(columns),"cudaFree(ConvTranspose1d columns)");if(result==0)result=e;}
+ if(result==0)last_error.clear();return result;
+}
+
+
+int h3_cuda_aliasfree_snake_beta_f32(void* oi,void* oa,void* ob,void* of,void* oo,int batch,int channels,int length) {
+ auto* input=static_cast<DeviceBuffer*>(oi);auto* alpha=static_cast<DeviceBuffer*>(oa);auto* beta=static_cast<DeviceBuffer*>(ob);auto* filter=static_cast<DeviceBuffer*>(of);auto* output=static_cast<DeviceBuffer*>(oo);
+ if(!input||!alpha||!beta||!filter||!output||batch<=0||channels<=0||length<=0){last_error="invalid alias-free SnakeBeta arguments";return -1;}
+ const size_t elements=static_cast<size_t>(batch)*channels*length,up_elements=elements*2;
+ if(input->ordinal!=alpha->ordinal||input->ordinal!=beta->ordinal||input->ordinal!=filter->ordinal||input->ordinal!=output->ordinal||
+ input->bytes<elements*4||alpha->bytes<static_cast<size_t>(channels)*4||beta->bytes<static_cast<size_t>(channels)*4||filter->bytes<12*4||output->bytes<elements*4||
+ input->data==output->data){last_error="alias-free SnakeBeta buffers have mismatched devices, aliasing or insufficient capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(input->ordinal),"cudaSetDevice(alias-free SnakeBeta)"))return e;
+ float* up=nullptr;int result=fail_cuda(cudaMalloc(reinterpret_cast<void**>(&up),up_elements*4),"cudaMalloc(alias-free SnakeBeta upsample)");
+ if(result==0){constexpr int t=256;h3_aa_upsample_f32<<<static_cast<unsigned int>((up_elements+t-1)/t),t>>>(static_cast<const float*>(input->data),static_cast<const float*>(filter->data),up,batch,channels,length);result=fail_cuda(cudaGetLastError(),"alias-free upsample launch");}
+ if(result==0){constexpr int t=256;h3_snake_beta_f32<<<static_cast<unsigned int>((up_elements+t-1)/t),t>>>(up,static_cast<const float*>(alpha->data),static_cast<const float*>(beta->data),up_elements,channels,length*2);result=fail_cuda(cudaGetLastError(),"SnakeBeta activation launch");}
+ if(result==0){constexpr int t=256;h3_aa_downsample_f32<<<static_cast<unsigned int>((elements+t-1)/t),t>>>(up,static_cast<const float*>(filter->data),static_cast<float*>(output->data),batch,channels,length);result=fail_cuda(cudaGetLastError(),"alias-free downsample launch");}
+ if(result==0)result=fail_cuda(cudaDeviceSynchronize(),"alias-free SnakeBeta synchronize");
+ if(up){const int e=fail_cuda(cudaFree(up),"cudaFree(alias-free SnakeBeta)");if(result==0)result=e;}
  if(result==0)last_error.clear();return result;
 }
 
