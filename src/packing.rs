@@ -225,8 +225,8 @@ mod tests {
         let bad_time = [H3TokenSegment { modality: H3Modality::Text, hidden_bf16: &hidden[..1], timesteps: &nan_time, positions: &position, scheduler_update: &[false] }];
         assert!(PackedH3Sequence::pack(1, &bad_time).is_err());
 
-        let negative_position = [[0, -1, 0]];
-        let bad_position = [H3TokenSegment { modality: H3Modality::Video, hidden_bf16: &hidden[..1], timesteps: &time, positions: &negative_position, scheduler_update: &[true] }];
+        let non_finite_position = [[0.0, f32::NAN, 0.0]];
+        let bad_position = [H3TokenSegment { modality: H3Modality::Video, hidden_bf16: &hidden[..1], timesteps: &time, positions: &non_finite_position, scheduler_update: &[true] }];
         assert!(PackedH3Sequence::pack(1, &bad_position).is_err());
 
         let nan_bf16 = [0x7fc1u16];
