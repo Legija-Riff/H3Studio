@@ -15,7 +15,7 @@ use crate::{
 pub struct H3StepPrediction {
     /// Channel-first video velocity [C,T,H,W], in the latent space consumed by the Euler scheduler.
     pub video_velocity: Vec<f32>,
-    /// Audio velocity [C,T,2], in the latent space consumed by the Euler scheduler.
+    /// Audio velocity [C,2,T], in the latent space consumed by the Euler scheduler.
     pub audio_velocity: Vec<f32>,
     pub packed_tokens: usize,
 }

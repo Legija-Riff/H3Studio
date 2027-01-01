@@ -151,10 +151,10 @@ pub fn project_audio_latents(
         return Err(anyhow!("audio latent must have shape [channels, audio_steps, 2] and finite values"));
     }
     let mut rows = Vec::with_capacity(latent.len());
-    for t in 0..audio_steps {
-        for stereo in 0..2 {
+    for stereo in 0..2 {
+        for t in 0..audio_steps {
             for channel in 0..channels {
-                rows.push(latent[(channel * audio_steps + t) * 2 + stereo]);
+                rows.push(latent[(channel * 2 + stereo) * audio_steps + t]);
             }
         }
     }
@@ -307,8 +307,8 @@ pub fn unpack_audio_predictions(rows: &[f32], channels: usize, audio_steps: usiz
     for time in 0..audio_steps {
         for stereo in 0..2 {
             for channel in 0..channels {
-                let source = (time * 2 + stereo) * channels + channel;
-                let target = (channel * audio_steps + time) * 2 + stereo;
+                let source = (stereo * audio_steps + time) * channels + channel;
+                let target = (channel * 2 + stereo) * audio_steps + time;
                 latent[target] = rows[source];
             }
         }
@@ -354,10 +354,10 @@ mod tests {
     fn audio_pack_and_unpack_round_trip() {
         let source = (0..24).map(|v| v as f32).collect::<Vec<_>>();
         let mut rows = Vec::new();
-        for time in 0..4 {
-            for stereo in 0..2 {
+        for stereo in 0..2 {
+            for time in 0..4 {
                 for channel in 0..3 {
-                    rows.push(source[(channel * 4 + time) * 2 + stereo]);
+                    rows.push(source[(channel * 2 + stereo) * 4 + time]);
                 }
             }
         }
