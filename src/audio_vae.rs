@@ -88,7 +88,7 @@ fn upload_weight_norm(
     let v_name = resolve_name(checkpoint, &v_candidates)?;
     let g_info = checkpoint.tensor_info(&g_name).ok_or_else(|| anyhow!("missing metadata for {g_name}"))?;
     let v_info = checkpoint.tensor_info(&v_name).ok_or_else(|| anyhow!("missing metadata for {v_name}"))?;
-    if g_info.dtype != "F32" || v_info.dtype != "F32" || v_info.shape != expected_shape {
+    if g_info.dtype != "F32" || v_info.dtype != "F32" || v_info.shape.as_slice() != expected_shape {
         return Err(anyhow!("{prefix}: expected FP32 weight_v shape {expected_shape:?}, found {} {:?}", v_info.dtype, v_info.shape));
     }
     let first_dim = *expected_shape.first().ok_or_else(|| anyhow!("{prefix}: weight shape is empty"))? as usize;
