@@ -7,6 +7,7 @@ mod model;
 mod safetensors;
 mod native_cuda;
 mod h3_projection;
+mod h3_inference;
 pub mod token_refiner;
 mod qwen3_vl;
 mod app_config;
