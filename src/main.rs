@@ -776,7 +776,7 @@ impl eframe::App for H3Studio {
                                             ui.vertical(|ui| {
                                                 let selected = self.selected_reference == Some(index);
                                                 if let Some(texture) = self.reference_thumbnails.get(path) {
-                                                    if ui.add(egui::ImageButton::new((texture.id(), egui::vec2(112.0, 112.0))).selected(selected)).clicked() {
+                                                    if ui.add(egui::ImageButton::new((texture.id(), egui::vec2(112.0, 112.0)))).clicked() {
                                                         self.selected_reference = Some(index);
                                                         self.preview_texture_path = None;
                                                     }
