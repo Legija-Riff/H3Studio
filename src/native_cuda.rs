@@ -1046,7 +1046,7 @@ impl NativeCuda {
         }
         if packed.timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) ||
             packed.modality_tags.iter().any(|tag| !(0..=2).contains(tag)) ||
-            packed.positions.iter().any(|coordinate| *coordinate < 0) ||
+            packed.positions.iter().any(|coordinate| !coordinate.is_finite()) ||
             packed.hidden_bf16.iter().any(|value| !f32::from_bits((*value as u32) << 16).is_finite()) {
             return Err(anyhow!("packed H3 sequence contains invalid timestep, modality, position, or hidden values"));
         }
@@ -1058,7 +1058,7 @@ impl NativeCuda {
         let hidden_b = self.allocate_device_tensor(
             hidden_shape, 2, ordinal, "packed H3 ping-pong hidden buffer",
         )?;
-        let positions = self.upload_i32_values(
+        let positions = self.upload_f32_values(
             &packed.positions, vec![packed.tokens as u64, 3], ordinal, "packed H3 positions",
         )?;
         Ok(UploadedH3Sequence {
@@ -1488,10 +1488,10 @@ impl NativeCuda {
         let expected_positions_shape = vec![timesteps.len() as u64, 3];
         let expected_position_bytes = timesteps.len().checked_mul(3).and_then(|n| n.checked_mul(4))
             .ok_or_else(|| anyhow!("H3 position tensor byte count overflow"))?;
-        if positions.element_type != DeviceElementType::I32 || positions.handle.is_null() ||
+        if positions.element_type != DeviceElementType::F32 || positions.handle.is_null() ||
             positions.ordinal != ordinal || positions.shape != expected_positions_shape ||
             positions.bytes < expected_position_bytes {
-            return Err(anyhow!("H3 positions must be an int32 [tokens, 3] buffer on GPU {ordinal}"));
+            return Err(anyhow!("H3 positions must be an FP32 [tokens, 3] buffer on GPU {ordinal}"));
         }
         if table.element_type != DeviceElementType::F32 || table.handle.is_null() ||
             table.shape.len() != 2 || !(2..=4097).contains(&table.shape[0]) ||
@@ -1596,7 +1596,7 @@ impl NativeCuda {
             ("shift_mlp", shift_mlp, modulation_bytes, DeviceElementType::F32),
             ("scale_mlp", scale_mlp, modulation_bytes, DeviceElementType::F32),
             ("gate_mlp", gate_mlp, hidden_bytes, DeviceElementType::Bf16),
-            ("positions", positions, position_bytes, DeviceElementType::I32),
+            ("positions", positions, position_bytes, DeviceElementType::F32),
             ("output", output, hidden_bytes, DeviceElementType::Bf16),
         ];
         for (label, tensor, required_bytes, expected_type) in dynamic {
@@ -2021,7 +2021,7 @@ impl NativeCuda {
         fn bf16(value: f32) -> u16 { let bits = value.to_bits(); ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16 }
         fn from_bf16(value: u16) -> f32 { f32::from_bits((value as u32) << 16) }
         let input_host: Vec<u16> = (1..=128).map(|v| bf16(v as f32)).collect();
-        let positions_host = [1i32, 2, 3];
+        let positions_host = [1.25f32, -0.5, 3.0];
         let mut output_host = vec![0u16; 128];
         let tensor_bytes = input_host.len() * std::mem::size_of::<u16>();
         let position_bytes = std::mem::size_of_val(&positions_host);
@@ -2052,7 +2052,7 @@ impl NativeCuda {
             let pair = if channel < 48 { channel } else { channel - 48 };
             let axis = pair / 16;
             let frequency = pair % 16;
-            let angle = positions_host[axis] as f32 * 10000.0f32.powf(-(frequency as f32) / 16.0);
+            let angle = positions_host[axis] * 10000.0f32.powf(-(frequency as f32) / 16.0);
             let cosine = from_bf16(bf16(angle.cos()));
             let sine = from_bf16(bf16(angle.sin()));
             let partner = if channel < 48 { channel + 48 } else { channel - 48 };
@@ -2159,7 +2159,7 @@ impl NativeCuda {
         gate_mlp_host[0] = bf16(0.5);
         let zero_qkv = vec![bf16(0.0); HIDDEN * HEADS * 128];
         let qk_norm = vec![bf16(1.0); 128];
-        let positions = [0i32, 0, 0];
+        let positions = [0.0f32, 0.0, 0.0];
         let zero_out = vec![bf16(0.0); HIDDEN * HEADS * 128];
         let mut ffn_in_host = vec![bf16(0.0); 2 * FFN * HIDDEN];
         ffn_in_host[0] = bf16(1.0);

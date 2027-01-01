@@ -59,7 +59,7 @@ __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloa
     }
 }
 
-__global__ void rope_3axis_bf16_kernel(const __nv_bfloat16* input, const int32_t* positions, __nv_bfloat16* output, size_t elements, int heads, float theta) {
+__global__ void rope_3axis_bf16_kernel(const __nv_bfloat16* input, const float* positions, __nv_bfloat16* output, size_t elements, int heads, float theta) {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= elements) return;
     const int channel = static_cast<int>(index % 128);
@@ -69,7 +69,7 @@ __global__ void rope_3axis_bf16_kernel(const __nv_bfloat16* input, const int32_t
     const int axis = pair / 16;
     const int frequency = pair % 16;
     const float inverse_frequency = powf(theta, -static_cast<float>(frequency) / 16.0f);
-    const float angle = static_cast<float>(positions[token * 3 + axis]) * inverse_frequency;
+    const float angle = positions[token * 3 + axis] * inverse_frequency;
     const __nv_bfloat16 cosine = __float2bfloat16_rn(cosf(angle));
     const __nv_bfloat16 sine = __float2bfloat16_rn(sinf(angle));
     const size_t partner = channel < 48 ? index + 48 : index - 48;
@@ -652,7 +652,7 @@ int h3_cuda_rope_3axis_bf16(void* opaque_input, void* opaque_positions, void* op
     if (const int error = fail_cuda(cudaSetDevice(input->ordinal), "cudaSetDevice")) return error;
     constexpr int threads = 256;
     const int blocks = static_cast<int>((elements + threads - 1) / threads);
-    rope_3axis_bf16_kernel<<<blocks, threads>>>(static_cast<const __nv_bfloat16*>(input->data), static_cast<const int32_t*>(positions->data), static_cast<__nv_bfloat16*>(output->data), elements, heads, theta);
+    rope_3axis_bf16_kernel<<<blocks, threads>>>(static_cast<const __nv_bfloat16*>(input->data), static_cast<const float*>(positions->data), static_cast<__nv_bfloat16*>(output->data), elements, heads, theta);
     if (const int error = fail_cuda(cudaGetLastError(), "three-axis RoPE kernel launch")) return error;
     if (const int error = fail_cuda(cudaDeviceSynchronize(), "three-axis RoPE kernel synchronize")) return error;
     last_error.clear();

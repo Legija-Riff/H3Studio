@@ -35,7 +35,7 @@ pub struct PackedH3Sequence {
     pub hidden_bf16: Vec<u16>,
     pub timesteps: Vec<f32>,
     pub modality_tags: Vec<i32>,
-    pub positions: Vec<i32>,
+    pub positions: Vec<f32>,
     pub scheduler_update_mask: Vec<bool>,
 }
 
@@ -78,8 +78,8 @@ impl PackedH3Sequence {
             if segment.timesteps.iter().any(|value| !value.is_finite() || !(0.0..=1.0).contains(value)) {
                 return Err(anyhow!("H3 segment {index} timesteps must be finite values in [0,1]"));
             }
-            if segment.positions.iter().flatten().any(|coordinate| *coordinate < 0) {
-                return Err(anyhow!("H3 segment {index} contains a negative (time, height, width) position"));
+            if segment.positions.iter().flatten().any(|coordinate| !coordinate.is_finite()) {
+                return Err(anyhow!("H3 segment {index} contains a non-finite (time, height, width) position"));
             }
             if segment.hidden_bf16.iter().any(|value| !f32::from_bits((*value as u32) << 16).is_finite()) {
                 return Err(anyhow!("H3 segment {index} contains a non-finite BF16 hidden value"));
