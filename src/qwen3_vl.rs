@@ -57,8 +57,13 @@ fn load_linear(cuda:&NativeCuda,checkpoint:&MappedSafetensorsSet,suffix:&str,out
    }).ok_or_else(||anyhow!("Quanto INT8 Qwen weight '{name}' has no associated FP32 scale tensor"))?;
    let scale_info=checkpoint.tensor_info(&scale_name).unwrap();
    let count=scale_info.shape.iter().try_fold(1usize,|n,d|n.checked_mul(*d as usize)).ok_or_else(||anyhow!("Qwen scale shape overflow"))?;
-   if scale_info.dtype!="F32"||!(count==1||count==outn){return Err(anyhow!("Qwen INT8 scale '{scale_name}' must be F32 scalar or per-output-row [{outn}], found {} {:?}",scale_info.dtype,scale_info.shape));}
-   Ok(LinearWeight::Int8{weight:cuda.upload_i8_tensor(checkpoint,&name,ordinal)?,scale:cuda.upload_f32_tensor(checkpoint,&scale_name,ordinal)?})
+   if !(count==1||count==outn){return Err(anyhow!("Qwen INT8 scale '{scale_name}' must contain one scalar or one value per output row [{outn}], found {:?}",scale_info.shape));}
+   let scale=match scale_info.dtype.as_str(){
+    "F32"=>cuda.upload_f32_tensor(checkpoint,&scale_name,ordinal)?,
+    "BF16"=>{let bytes=checkpoint.tensor_bytes(&scale_name)?;if bytes.len()!=count*2{return Err(anyhow!("Qwen BF16 scale '{scale_name}' payload size mismatch"));}let values=bytes.chunks_exact(2).map(|b|crate::dtype::bf16_to_f32(u16::from_le_bytes([b[0],b[1]]))).collect::<Vec<_>>();cuda.upload_f32_values(&values,scale_info.shape.clone(),ordinal,&scale_name)?},
+    dtype=>return Err(anyhow!("unsupported Qwen INT8 scale dtype {dtype} for '{scale_name}'")),
+   };
+   Ok(LinearWeight::Int8{weight:cuda.upload_i8_tensor(checkpoint,&name,ordinal)?,scale})
   }
   dtype=>Err(anyhow!("unsupported Qwen projection dtype {dtype} for '{name}'; expected BF16 or Quanto I8")),
  }
