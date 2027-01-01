@@ -7,6 +7,7 @@ mod model;
 mod safetensors;
 mod native_cuda;
 pub mod token_refiner;
+mod qwen3_vl;
 mod app_config;
 pub mod packing;
 pub mod scheduler;
