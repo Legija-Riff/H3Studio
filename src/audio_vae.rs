@@ -189,6 +189,42 @@ fn activation(
 pub struct H3AudioVaeDecoder;
 
 impl H3AudioVaeDecoder {
+
+    /// Decodes H3Studio's channel-first [32, stereo, steps] latent layout.
+    /// The upstream audio VAE represents stereo as batch [2, 32, steps], so
+    /// this boundary performs that exact channel/stereo transpose before upload.
+    pub fn decode_h3_stereo(
+        cuda: &NativeCuda,
+        checkpoint: &MappedSafetensorsSet,
+        config: &H3AudioVaeConfig,
+        audio_latents: &[f32],
+        latent_steps: usize,
+        ordinal: i32,
+    ) -> Result<DeviceTensor> {
+        let expected = config.latent_channels.checked_mul(2)
+            .and_then(|value| value.checked_mul(latent_steps))
+            .ok_or_else(|| anyhow!("H3 stereo audio latent size overflow"))?;
+        if latent_steps == 0 || audio_latents.len() != expected {
+            return Err(anyhow!("H3 stereo audio latents must contain [32, 2, {latent_steps}] values; expected {expected}, found {}", audio_latents.len()));
+        }
+        let mut batch_first = vec![0.0f32; expected];
+        for channel in 0..config.latent_channels {
+            for stereo in 0..2 {
+                let source = (channel * 2 + stereo) * latent_steps;
+                let destination = (stereo * config.latent_channels + channel) * latent_steps;
+                batch_first[destination..destination + latent_steps]
+                    .copy_from_slice(&audio_latents[source..source + latent_steps]);
+            }
+        }
+        let uploaded = cuda.upload_f32_values(
+            &batch_first,
+            vec![2, config.latent_channels as u64, latent_steps as u64],
+            ordinal,
+            "H3 stereo audio latents",
+        )?;
+        Self::decode(cuda, checkpoint, config, &uploaded)
+    }
+
     pub fn decode(
         cuda: &NativeCuda,
         checkpoint: &MappedSafetensorsSet,
