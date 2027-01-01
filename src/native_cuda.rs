@@ -920,9 +920,6 @@ impl NativeCuda {
         for (role, name, expected_shape) in &names {
             let info = checkpoint.tensor_info(name)
                 .ok_or_else(|| anyhow!("checkpoint is missing {role} tensor '{name}'"))?;
-            if info.dtype != "BF16" {
-                return Err(anyhow!("{role} tensor '{name}' must be BF16, found {}", info.dtype));
-            }
             if info.shape.as_slice() != expected_shape.as_slice() {
                 return Err(anyhow!("{role} tensor '{name}' has shape {:?}; expected {:?}", info.shape, expected_shape));
             }
@@ -958,16 +955,19 @@ impl NativeCuda {
             return Err(anyhow!("one original H3 block needs {:.2} GiB of BF16 weights, but GPU {ordinal} has {:.2} GiB available after a 512 MiB reserve (free {:.2} GiB / total {:.2} GiB)", total_bytes as f64 / 1_073_741_824.0, available as f64 / 1_073_741_824.0, free_bytes as f64 / 1_073_741_824.0, total_vram as f64 / 1_073_741_824.0));
         }
 
-        let norm1_weight = self.upload_bf16_tensor(checkpoint, &names[0].1, ordinal)?;
+        let norm1_data = self.checkpoint_h3_weight_bf16(checkpoint, &names[0].1, &names[0].2)?;
+        let norm1_weight = self.upload_payload(&norm1_data, names[0].2.clone(), ordinal, &names[0].1, DeviceElementType::Bf16)?;
         let q_norm_weight = self.upload_bf16_tensor(checkpoint, &names[2].1, ordinal)?;
         let k_norm_weight = self.upload_bf16_tensor(checkpoint, &names[3].1, ordinal)?;
-        let out_weight = self.upload_bf16_tensor(checkpoint, &names[4].1, ordinal)?;
-        let norm2_weight = self.upload_bf16_tensor(checkpoint, &names[5].1, ordinal)?;
+        let out_data = self.checkpoint_h3_weight_bf16(checkpoint, &names[4].1, &names[4].2)?;
+        let out_weight = self.upload_payload(&out_data, names[4].2.clone(), ordinal, &names[4].1, DeviceElementType::Bf16)?;
+        let norm2_data = self.checkpoint_h3_weight_bf16(checkpoint, &names[5].1, &names[5].2)?;
+        let norm2_weight = self.upload_payload(&norm2_data, names[5].2.clone(), ordinal, &names[5].1, DeviceElementType::Bf16)?;
 
-        let qkv_bytes = checkpoint.tensor_bytes(&names[1].1)?;
+        let qkv_bytes = self.checkpoint_h3_weight_bf16(checkpoint, &names[1].1, &names[1].2)?;
         let mut projections = Vec::with_capacity(3);
         for projection in 0..3 {
-            let converted = split_original_qkv_projection(qkv_bytes, hidden_size, heads, projection, qkv_layout)?;
+            let converted = split_original_qkv_projection(&qkv_bytes, hidden_size, heads, projection, qkv_layout)?;
             projections.push(self.upload_payload(
                 &converted,
                 vec![inner as u64, hidden_size as u64],
@@ -980,8 +980,8 @@ impl NativeCuda {
         let k_weight = projections.remove(0);
         let v_weight = projections.remove(0);
 
-        let ffn_source = checkpoint.tensor_bytes(&names[6].1)?;
-        let ffn_converted = reorder_original_swiglu_projection(ffn_source, ffn_size, hidden_size)?;
+        let ffn_source = self.checkpoint_h3_weight_bf16(checkpoint, &names[6].1, &names[6].2)?;
+        let ffn_converted = reorder_original_swiglu_projection(&ffn_source, ffn_size, hidden_size)?;
         let ffn_in_weight = self.upload_payload(
             &ffn_converted,
             vec![(2 * ffn_size) as u64, hidden_size as u64],
@@ -989,7 +989,8 @@ impl NativeCuda {
             &format!("{prefix}.mlp.fc1.weight (value/gate reordered)"),
             DeviceElementType::Bf16,
         )?;
-        let ffn_out_weight = self.upload_bf16_tensor(checkpoint, &names[7].1, ordinal)?;
+        let ffn_out_data = self.checkpoint_h3_weight_bf16(checkpoint, &names[7].1, &names[7].2)?;
+        let ffn_out_weight = self.upload_payload(&ffn_out_data, names[7].2.clone(), ordinal, &names[7].1, DeviceElementType::Bf16)?;
         let adaln_proj_weight = self.upload_f32_tensor(checkpoint, &adaln_weight_name, ordinal)?;
         let adaln_proj_bias = self.upload_f32_tensor(checkpoint, &adaln_bias_name, ordinal)?;
 
