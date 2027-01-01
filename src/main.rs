@@ -12,7 +12,7 @@ pub mod scheduler;
 
 use eframe::egui;
 use model::Architecture;
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 #[derive(Clone, Debug)]
 struct GenerationSettings {
@@ -75,6 +75,11 @@ struct H3Studio {
     negative_prompt: String,
     generation: GenerationSettings,
     reference_images: Vec<PathBuf>,
+    selected_reference: Option<usize>,
+    show_preview_window: bool,
+    preview_texture: Option<egui::TextureHandle>,
+    preview_texture_path: Option<PathBuf>,
+    reference_thumbnails: HashMap<PathBuf, egui::TextureHandle>,
     preparation_report: String,
     model_root: Option<PathBuf>,
     model_config_architecture: Option<Architecture>,
@@ -138,6 +143,11 @@ impl Default for H3Studio {
             negative_prompt: String::new(),
             generation: GenerationSettings::default(),
             reference_images: Vec::new(),
+            selected_reference: None,
+            show_preview_window: true,
+            preview_texture: None,
+            preview_texture_path: None,
+            reference_thumbnails: HashMap::new(),
             preparation_report: "Model not loaded. Select components, then run Load components.".to_owned(),
             model_root: None,
             model_config_architecture: None,
@@ -467,6 +477,55 @@ impl eframe::App for H3Studio {
         visuals.widgets.active.bg_fill = egui::Color32::from_rgb(91, 68, 28);
         visuals.selection.bg_fill = egui::Color32::from_rgb(145, 105, 35);
         ctx.set_visuals(visuals);
+        if self.show_preview_window {
+            egui::Window::new("H3 Studio · Preview")
+                .open(&mut self.show_preview_window)
+                .default_size(egui::vec2(760.0, 620.0))
+                .min_size(egui::vec2(420.0, 320.0))
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.heading("Reference preview");
+                        ui.separator();
+                        ui.weak(format!("{} image(s)", self.reference_images.len()));
+                    });
+                    ui.separator();
+                    if let Some(index) = self.selected_reference.filter(|i| *i < self.reference_images.len()) {
+                        let path = self.reference_images[index].clone();
+                        if self.preview_texture_path.as_ref() != Some(&path) {
+                            self.preview_texture = image::open(&path).ok().map(|image| {
+                                let image = image.thumbnail(1600, 1200).into_rgba8();
+                                let size = [image.width() as usize, image.height() as usize];
+                                let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+                                ctx.load_texture("h3studio-reference-preview", color, egui::TextureOptions::LINEAR)
+                            });
+                            self.preview_texture_path = Some(path.clone());
+                        }
+                        ui.label(path.file_name().unwrap_or_default().to_string_lossy());
+                        if let Some(texture) = self.preview_texture.as_ref() {
+                            let available = ui.available_size();
+                            let source = texture.size_vec2();
+                            let scale = (available.x / source.x).min((available.y - 42.0).max(1.0) / source.y).min(1.0);
+                            ui.image((texture.id(), source * scale.max(0.01)));
+                        } else {
+                            ui.colored_label(egui::Color32::LIGHT_RED, "Could not decode this image. Check its format and file access.");
+                        }
+                    } else {
+                        ui.centered_and_justified(|ui| ui.weak("Add a reference image and select its thumbnail to preview it here."));
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        for (index, path) in self.reference_images.iter().enumerate() {
+                            if ui.selectable_label(self.selected_reference == Some(index), format!("{}", index + 1)).on_hover_text(path.file_name().unwrap_or_default().to_string_lossy()).clicked() {
+                                self.selected_reference = Some(index);
+                                self.preview_texture_path = None;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.weak("Output preview will appear here when the native generation and video decoding pipeline is implemented.");
+                });
+        }
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -476,7 +535,9 @@ impl eframe::App for H3Studio {
                     ui.heading("H3 Studio");
                     ui.separator();
                     ui.label("MiniMax H3 · FL2VA / Ref2VA");
+                    ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Preview window").clicked() { self.show_preview_window = !self.show_preview_window; }
                         if ui.button("Copy all logs").clicked() {
                             ctx.copy_text(format!(
                                 "CHECKPOINT\n{}\n\nMODEL CONFIG\n{}\n\nCOMPONENTS\n{}\n\nPREPARATION\n{}\n\nCUDA\n{}\n{}\n\nTESTS\ncuBLAS: {}\nTensor: {}\nBF16: {}\nLinear: {}\nRMSNorm: {}\nSwiGLU: {}\nRoPE: {}\nAttention: {}\nAdaLN: {}\nBlock: {}\n\nUPLOAD\n{}",
@@ -694,29 +755,57 @@ impl eframe::App for H3Studio {
                             ui.horizontal(|ui| {
                                 ui.heading("05  ·  REFERENCE IMAGES");
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("Clear all").clicked() { self.reference_images.clear(); }
+                                    if ui.button("Clear all").clicked() { self.reference_images.clear(); self.reference_thumbnails.clear(); self.selected_reference = None; self.preview_texture = None; self.preview_texture_path = None; }
                                     if ui.button("Add images…").clicked() {
                                         self.reference_images.extend(rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp"]).pick_files().unwrap_or_default());
                                         self.reference_images.sort();
                                         self.reference_images.dedup();
+                                        if self.selected_reference.is_none() && !self.reference_images.is_empty() { self.selected_reference = Some(0); }
+                                        self.preview_texture_path = None;
+                                        self.preview_texture = None;
                                     }
                                 });
                             });
                             if self.reference_images.is_empty() {
-                                ui.weak("No reference images selected.");
+                                ui.weak("No reference images selected. Add images to preview them here and in the floating Preview window.");
                             } else {
                                 let mut remove = Vec::new();
-                                egui::Grid::new("reference_image_grid").num_columns(2).spacing([10.0, 7.0]).striped(true).show(ui, |ui| {
-                                    for (index, path) in self.reference_images.iter().enumerate() {
-                                        ui.vertical(|ui| {
-                                            ui.label(path.file_name().unwrap_or_default().to_string_lossy());
-                                            ui.small(path.parent().map(|p| p.display().to_string()).unwrap_or_default());
-                                        });
-                                        if ui.small_button("Remove").clicked() { remove.push(index); }
-                                        ui.end_row();
-                                    }
+                                egui::ScrollArea::horizontal().max_height(156.0).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        for (index, path) in self.reference_images.iter().enumerate() {
+                                            ui.vertical(|ui| {
+                                                let selected = self.selected_reference == Some(index);
+                                                if let Some(texture) = self.reference_thumbnails.get(path) {
+                                                    if ui.add(egui::ImageButton::new((texture.id(), egui::vec2(112.0, 112.0))).selected(selected)).clicked() {
+                                                        self.selected_reference = Some(index);
+                                                        self.preview_texture_path = None;
+                                                    }
+                                                } else if ui.add_sized([112.0, 112.0], egui::Button::new("Load\npreview")).clicked() {
+                                                    if let Ok(image) = image::open(path) {
+                                                        let thumb = image.thumbnail(224, 224).into_rgba8();
+                                                        let size = [thumb.width() as usize, thumb.height() as usize];
+                                                        let color = egui::ColorImage::from_rgba_unmultiplied(size, thumb.as_raw());
+                                                        self.reference_thumbnails.insert(path.clone(), ctx.load_texture(format!("reference-thumb-{}", index), color, egui::TextureOptions::LINEAR));
+                                                    }
+                                                    self.selected_reference = Some(index);
+                                                    self.preview_texture_path = None;
+                                                }
+                                                ui.add_sized([116.0, 34.0], egui::Label::new(path.file_name().unwrap_or_default().to_string_lossy()).wrap());
+                                                if selected { ui.weak("Selected"); }
+                                                if ui.small_button("Remove").clicked() { remove.push(index); }
+                                            });
+                                        }
+                                    });
                                 });
-                                for index in remove.into_iter().rev() { self.reference_images.remove(index); }
+                                for index in remove.into_iter().rev() {
+                                    let removed_path = self.reference_images.remove(index);
+                                    self.reference_thumbnails.remove(&removed_path);
+                                    if self.selected_reference == Some(index) { self.selected_reference = None; }
+                                    else if self.selected_reference.is_some_and(|selected| selected > index) { self.selected_reference = self.selected_reference.map(|selected| selected - 1); }
+                                }
+                                if self.reference_images.is_empty() { self.selected_reference = None; }
+                                else if self.selected_reference.is_none_or(|i| i >= self.reference_images.len()) { self.selected_reference = Some(0); }
+                                if ui.button("Open large preview").clicked() { self.show_preview_window = true; }
                             }
                         });
                     });

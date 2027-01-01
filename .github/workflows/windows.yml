@@ -122,10 +122,13 @@ jobs:
             }
           }
           Copy-Item "README.md" $app
+          $archive = "dist/H3Studio-win-x64-v0.2.0.zip"
+          Compress-Archive -Path "$app/*" -DestinationPath $archive -CompressionLevel Optimal -Force
+          Get-Item $archive | Select-Object FullName, Length
       - name: Upload standalone package
         uses: actions/upload-artifact@v4
         with:
-          name: H3Studio-win-x64
-          path: dist/H3Studio/
+          name: H3Studio-win-x64-v0.2.0
+          path: dist/H3Studio-win-x64-v0.2.0.zip
           if-no-files-found: error
           retention-days: 7
