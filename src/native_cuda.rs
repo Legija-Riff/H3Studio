@@ -453,6 +453,25 @@ impl NativeCuda {
         })
     }
 
+    /// Decodes a checkpoint weight to the BF16 matrix layout used by native H3 kernels.
+    fn checkpoint_h3_weight_bf16(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, expected: &[u64]) -> Result<Vec<u8>> {
+        let info=checkpoint.tensor_info(name).ok_or_else(||anyhow!("missing H3 weight '{name}'"))?;
+        if info.shape.as_slice()!=expected { return Err(anyhow!("H3 weight '{name}' shape {:?}; expected {:?}",info.shape,expected)); }
+        match info.dtype.as_str() {
+            "BF16"=>Ok(checkpoint.tensor_bytes(name)?.to_vec()),
+            "I8"=>{
+                if !crate::convrot::is_wangp_int8_convrot(checkpoint.metadata()) { return Err(anyhow!("INT8 weight '{name}' lacks WanGP int8_convrot/comfy_quant_v1 metadata")); }
+                let sn=format!("{name}.weight_scale");
+                let si=checkpoint.tensor_info(&sn).ok_or_else(||anyhow!("INT8 weight '{name}' is missing scale tensor '{sn}'"))?;
+                let rows=expected[0] as usize; let cols=expected[1] as usize;
+                let count=si.shape.iter().try_fold(1usize,|n,d|n.checked_mul(*d as usize)).ok_or_else(||anyhow!("scale shape overflow"))?;
+                if si.dtype!="F32" || (count!=1 && count!=rows) { return Err(anyhow!("scale '{sn}' must be F32 scalar or one value per output row")); }
+                crate::convrot::decode_to_bf16(checkpoint.tensor_bytes(name)?,checkpoint.tensor_bytes(&sn)?,rows,cols,crate::convrot::group_size(cols)?)
+            },
+            d=>Err(anyhow!("unsupported H3 weight dtype {d} for '{name}'"))
+        }
+    }
+
     /// Uploads an in-memory BF16 tensor, used for timestep/modality conditioning and activations.
     pub fn upload_bf16_values(&self, values: &[u16], shape: Vec<u64>, ordinal: i32, label: &str) -> Result<DeviceTensor> {
         let expected_elements = shape.iter().try_fold(1usize, |count, &dimension| {

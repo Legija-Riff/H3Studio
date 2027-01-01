@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod dtype;
+mod convrot;
 mod checkpoint;
 mod model;
 mod safetensors;
