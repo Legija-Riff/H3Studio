@@ -240,19 +240,6 @@ fn reorder_original_swiglu_projection_bytes(source: &[u8], ffn_size: usize, hidd
 fn reorder_original_swiglu_projection(source: &[u8], ffn_size: usize, hidden_size: usize) -> Result<Vec<u8>> {
     reorder_original_swiglu_projection_bytes(source, ffn_size, hidden_size, 2)
 }
-    let half_bytes = ffn_size.checked_mul(hidden_size).and_then(|n| n.checked_mul(2))
-        .ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
-    let expected = half_bytes.checked_mul(2).ok_or_else(|| anyhow!("FFN projection byte count overflow"))?;
-    if source.len() != expected {
-        return Err(anyhow!("fused FFN projection has {} bytes; expected {expected}", source.len()));
-    }
-    let mut converted = vec![0u8; expected];
-    // Source is [gate; value], while the native SwiGLU kernel reads [value; gate].
-    converted[..half_bytes].copy_from_slice(&source[half_bytes..]);
-    converted[half_bytes..].copy_from_slice(&source[..half_bytes]);
-    Ok(converted)
-}
-
 /// Metadata-only preflight for a pruned original-format H3 block.
 /// This deliberately performs no GPU allocation, so the complete stack can be
 /// checked before the first layer mutates either caller-owned activation buffer.
@@ -295,8 +282,8 @@ fn validate_pruned_transformer_block_checkpoint(
             .ok_or_else(|| anyhow!("INT8 layer {layer_index} {role} is missing scale '{scale_name}'"))?;
         let scale_count = scale.shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d as usize))
             .ok_or_else(|| anyhow!("scale shape overflow for '{scale_name}'"))?;
-        if scale.dtype != "F32" || (scale_count != 1 && scale_count != rows) {
-            return Err(anyhow!("INT8 scale '{scale_name}' must be F32 scalar or one value per output row"));
+        if scale.dtype != "F32" || scale_count != rows {
+            return Err(anyhow!("INT8 scale '{scale_name}' must be F32 with exactly one value per output row"));
         }
         let quant_name = format!("{}.comfy_quant", name.strip_suffix(".weight").unwrap_or(&name));
         let quant = checkpoint.tensor_info(&quant_name)
