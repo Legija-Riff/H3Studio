@@ -316,6 +316,62 @@ pub fn run_h3_denoising_loop(
     })
 }
 
+
+/// Complete text-to-latent core orchestration. This joins the already implemented
+/// geometry, deterministic noise initialization, coupled video/audio transformer
+/// denoising and independent H3 scheduler grids. VAE decoding and media export
+/// deliberately remain separate stages.
+#[derive(Clone, Debug)]
+pub struct H3TextToLatentsResult {
+    pub geometry: H3LatentGeometry,
+    pub resolved_seed: u64,
+    pub denoising: H3DenoisingResult,
+}
+
+pub fn run_h3_text_to_latents(
+    cuda: &NativeCuda,
+    checkpoint: &MappedSafetensorsSet,
+    bundle: &crate::model::H3ModelConfigBundle,
+    text_hidden_bf16: &[u16],
+    width: usize,
+    height: usize,
+    pixel_frames: usize,
+    frame_rate: usize,
+    duration_seconds: f64,
+    sigma_grid_points: usize,
+    seed: u64,
+    ordinal: i32,
+) -> Result<H3TextToLatentsResult> {
+    if sigma_grid_points < 2 {
+        return Err(anyhow!("H3 generation requires at least two sigma-grid points"));
+    }
+    let geometry = H3LatentGeometry::from_output(
+        bundle, width, height, pixel_frames, frame_rate, duration_seconds,
+    )?;
+    let initial = geometry.initialize_noise(seed);
+    let denoising = run_h3_denoising_loop(
+        cuda,
+        checkpoint,
+        &bundle.transformer,
+        text_hidden_bf16,
+        &initial.video,
+        &initial.audio,
+        geometry.latent_frames,
+        geometry.latent_height,
+        geometry.latent_width,
+        geometry.audio_latent_steps,
+        sigma_grid_points,
+        ordinal,
+    )?;
+    if denoising.video_latents.len() != geometry.video_values ||
+        denoising.audio_latents.len() != geometry.audio_values ||
+        denoising.transformer_evaluations != sigma_grid_points - 1 ||
+        denoising.final_video_sigma != 0.0 || denoising.final_audio_sigma != 0.0 {
+        return Err(anyhow!("H3 denoising result failed final latent geometry or scheduler validation"));
+    }
+    Ok(H3TextToLatentsResult { geometry, resolved_seed: initial.seed, denoising })
+}
+
 #[cfg(test)]
 mod latent_geometry_tests {
     use super::*;
