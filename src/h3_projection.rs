@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn video_patch_order_handles_multiple_spatial_patches() {
-        let latent = (0..16).map(|v| v as f32).collect::<Vec<_>>();
+        let latent = (0..8).map(|v| v as f32).collect::<Vec<_>>();
         let rows = patchify_video_latents(&latent, 1, 1, 2, 4, [1, 2, 2]).unwrap();
         assert_eq!(rows, vec![0.0, 1.0, 4.0, 5.0, 2.0, 3.0, 6.0, 7.0]);
     }
