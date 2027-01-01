@@ -18,12 +18,14 @@ pub struct Inspection {
     pub summary: String,
     pub data_start: u64,
     pub tensors: Vec<TensorInfo>,
+    pub metadata: BTreeMap<String, String>,
 }
 
 pub struct MappedSafetensors {
     map: Mmap,
     data_start: usize,
     tensors: HashMap<String, TensorInfo>,
+    metadata: BTreeMap<String, String>,
     summary: String,
 }
 
@@ -69,12 +71,14 @@ fn inspect_file(file: &mut File) -> Result<Inspection> {
     let mut ranges = Vec::<(u64, u64, String)>::new();
     let mut largest = Vec::<(u64, String, String)>::new();
     let mut tensors = Vec::<TensorInfo>::new();
+    let mut metadata = BTreeMap::<String, String>::new();
 
     for (name, item) in object {
         if name == "__metadata__" {
-            if !item.is_object() { bail!("__metadata__ must be a string-to-string object"); }
-            for (key, value) in item.as_object().unwrap() {
-                if !value.is_string() { bail!("metadata value for {key} is not a string"); }
+            let values = item.as_object().context("__metadata__ must be a string-to-string object")?;
+            for (key, value) in values {
+                let value = value.as_str().with_context(|| format!("metadata value for {key} is not a string"))?;
+                metadata.insert(key.clone(), value.to_owned());
             }
             continue;
         }
@@ -141,6 +145,7 @@ fn inspect_file(file: &mut File) -> Result<Inspection> {
         tensor_count: count,
         data_start,
         tensors,
+        metadata,
         summary: format!(
             "Payload: {:.2} GiB; dtypes: {dtype_summary}\nLargest tensors:\n{largest_summary}",
             total_bytes as f64 / 1_073_741_824.0
@@ -154,6 +159,7 @@ pub struct MappedSafetensorsSet {
     shards: Vec<MappedSafetensors>,
     tensor_to_shard: HashMap<String, usize>,
     tensor_names: Vec<String>,
+    metadata: BTreeMap<String, String>,
     summary: String,
 }
 
@@ -258,6 +264,7 @@ impl MappedSafetensorsSet {
         let mut shards = Vec::with_capacity(paths.len());
         let mut tensor_to_shard = HashMap::new();
         let mut tensor_names = Vec::new();
+        let mut metadata = BTreeMap::new();
         let mut summaries = Vec::with_capacity(paths.len());
         for shard_path in &paths {
             let shard = MappedSafetensors::open(shard_path)?;
@@ -267,6 +274,15 @@ impl MappedSafetensorsSet {
                     bail!("duplicate tensor name '{name}' appears in more than one checkpoint shard");
                 }
                 tensor_names.push(name.to_owned());
+            }
+            for (key, value) in shard.metadata() {
+                if let Some(existing) = metadata.get(key) {
+                    if existing != value {
+                        bail!("checkpoint shard metadata conflict for '{key}': '{existing}' versus '{value}'");
+                    }
+                } else {
+                    metadata.insert(key.clone(), value.clone());
+                }
             }
             summaries.push(format!("{}: {} tensors", shard_path.file_name().unwrap_or_default().to_string_lossy(), shard.tensor_count()));
             shards.push(shard);
@@ -279,12 +295,14 @@ impl MappedSafetensorsSet {
             tensor_count,
             summaries.join("\n")
         );
-        Ok(Self { shards, tensor_to_shard, tensor_names, summary })
+        Ok(Self { shards, tensor_to_shard, tensor_names, metadata, summary })
     }
 
     pub fn shard_count(&self) -> usize { self.shards.len() }
     pub fn tensor_count(&self) -> usize { self.tensor_names.len() }
     pub fn summary(&self) -> &str { &self.summary }
+
+    pub fn metadata(&self) -> &BTreeMap<String, String> { &self.metadata }
 
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         let shard = *self.tensor_to_shard.get(name)?;
@@ -311,6 +329,7 @@ impl MappedSafetensorsSet {
             self.tensor_count(),
             dtype_counts.iter().map(|(dtype, count)| format!("{dtype}={count}")).collect::<Vec<_>>().join(", "),
             prefixes.iter().rev().take(12).map(|(prefix, count)| format!("{prefix}={count}")).collect::<Vec<_>>().join(", "));
+        output.push_str(&format!("Safetensors metadata: {}\\n", if self.metadata.is_empty() { "none".to_owned() } else { self.metadata.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join("; ") }));
         output.push_str("Key samples (name | dtype | shape):\\n");
         for name in self.tensor_names.iter().take(limit) {
             if let Some(info) = self.tensor_info(name) {
@@ -370,12 +389,14 @@ impl MappedSafetensors {
         let tensors = inspection.tensors.into_iter()
             .map(|tensor| (tensor.name.clone(), tensor))
             .collect();
-        Ok(Self { map, data_start, tensors, summary })
+        Ok(Self { map, data_start, tensors, metadata: inspection.metadata, summary })
     }
 
     pub fn tensor_count(&self) -> usize { self.tensors.len() }
 
     pub fn summary(&self) -> &str { &self.summary }
+
+    pub fn metadata(&self) -> &BTreeMap<String, String> { &self.metadata }
 
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.get(name)
