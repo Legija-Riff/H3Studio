@@ -769,7 +769,7 @@ int h3_cuda_adaln_from_table_f32(void* opaque_table, void* opaque_timesteps, voi
     auto* scale_mlp = static_cast<DeviceBuffer*>(opaque_scale_mlp);
     auto* gate_mlp = static_cast<DeviceBuffer*>(opaque_gate_mlp);
     if (!table || !timesteps || !tags || !weight || !bias || !shift_msa || !scale_msa || !gate_msa ||
-        !shift_mlp || !scale_mlp || !gate_mlp || tokens <= 0 || tokens > 4096 || hidden <= 0 ||
+        !shift_mlp || !scale_mlp || !gate_mlp || tokens <= 0 || tokens > 32768 || hidden <= 0 ||
         hidden > 8192 || rank <= 0 || rank > 64 || grid_size < 2 || grid_size > 4097) {
         last_error = "invalid pruned H3 AdaLN table projection arguments";
         return -1;
