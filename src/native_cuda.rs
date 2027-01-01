@@ -35,6 +35,8 @@ type BufferUpload = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> i
 type BufferDownload = unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> i32;
 type BufferDestroy = unsafe extern "C" fn(*mut c_void) -> i32;
 type SgemmF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
+type Conv1dF32 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32,i32,i32,i32,i32,i32)->i32;
+type ConvTranspose1dF32 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32,i32,i32,i32,i32,i32,i32)->i32;
 type GemmBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearF32 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
 type LinearBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, i32) -> i32;
@@ -330,6 +332,8 @@ pub struct NativeCuda {
     buffer_download: BufferDownload,
     buffer_destroy: BufferDestroy,
     sgemm_f32: SgemmF32,
+    conv1d_f32: Conv1dF32,
+    conv_transpose1d_f32: ConvTranspose1dF32,
     gemm_bf16: GemmBf16,
     linear_f32: LinearF32,
     linear_bf16: LinearBf16,
@@ -391,7 +395,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0010 {
+            if version != 0x0001_0011 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -404,6 +408,8 @@ impl NativeCuda {
             let buffer_download: BufferDownload = *library.get(b"h3_cuda_buffer_download\0")?;
             let buffer_destroy: BufferDestroy = *library.get(b"h3_cuda_buffer_destroy\0")?;
             let sgemm_f32: SgemmF32 = *library.get(b"h3_cuda_sgemm_f32\0")?;
+            let conv1d_f32: Conv1dF32 = *library.get(b"h3_cuda_conv1d_f32\0")?;
+            let conv_transpose1d_f32: ConvTranspose1dF32 = *library.get(b"h3_cuda_conv_transpose1d_f32\0")?;
             let gemm_bf16: GemmBf16 = *library.get(b"h3_cuda_gemm_bf16\0")?;
             let linear_f32: LinearF32 = *library.get(b"h3_cuda_linear_f32\0")?;
             let linear_bf16: LinearBf16 = *library.get(b"h3_cuda_linear_bf16\0")?;
@@ -432,7 +438,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.16\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.17\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -459,6 +465,8 @@ impl NativeCuda {
                 buffer_download,
                 buffer_destroy,
                 sgemm_f32,
+                conv1d_f32,
+                conv_transpose1d_f32,
                 gemm_bf16,
                 linear_f32,
                 linear_bf16,
@@ -836,6 +844,32 @@ impl NativeCuda {
         }
         Ok(())
     }
+
+
+    /// FP32 channel-first Conv1d using an im2col transform and cuBLAS.
+    pub fn run_conv1d_f32(&self,input:&DeviceTensor,weight:&DeviceTensor,bias:Option<&DeviceTensor>,output:&DeviceTensor,batch:usize,in_channels:usize,out_channels:usize,input_length:usize,kernel_size:usize,stride:usize,padding:usize,dilation:usize)->Result<()> {
+        let cv=|v:usize,n:&str|i32::try_from(v).map_err(|_|anyhow!("{n} exceeds CUDA integer range"));
+        if [batch,in_channels,out_channels,input_length,kernel_size,stride,dilation].contains(&0){return Err(anyhow!("FP32 Conv1d dimensions must be nonzero"));}
+        let effective=dilation.checked_mul(kernel_size-1).and_then(|v|v.checked_add(1)).ok_or_else(||anyhow!("Conv1d effective kernel overflow"))?;
+        let out_len=input_length.checked_add(padding.checked_mul(2).ok_or_else(||anyhow!("Conv1d padding overflow"))?).and_then(|v|v.checked_sub(effective)).map(|v|v/stride+1).ok_or_else(||anyhow!("Conv1d output geometry is invalid"))?;
+        if out_len==0{return Err(anyhow!("Conv1d output length is zero"));}
+        let check=|t:&DeviceTensor,shape:&[u64],label:&str|->Result<()>{let bytes=shape.iter().try_fold(4usize,|n,d|n.checked_mul(*d as usize)).ok_or_else(||anyhow!("{label} size overflow"))?;if t.element_type!=DeviceElementType::F32||t.ordinal!=input.ordinal||t.shape!=shape||t.bytes<bytes{return Err(anyhow!("Conv1d {label} has invalid dtype, device, shape or capacity"));}Ok(())};
+        check(input,&[batch as u64,in_channels as u64,input_length as u64],"input")?;check(weight,&[out_channels as u64,in_channels as u64,kernel_size as u64],"weight")?;check(output,&[batch as u64,out_channels as u64,out_len as u64],"output")?;if let Some(b)=bias{check(b,&[out_channels as u64],"bias")?;}
+        let status=unsafe{(self.conv1d_f32)(input.handle,weight.handle,bias.map_or(std::ptr::null_mut(),|b|b.handle),output.handle,cv(batch,"batch")?,cv(in_channels,"in_channels")?,cv(out_channels,"out_channels")?,cv(input_length,"input_length")?,cv(kernel_size,"kernel_size")?,cv(stride,"stride")?,cv(padding,"padding")?,cv(dilation,"dilation")?)};
+        if status!=0{return Err(anyhow!("CUDA FP32 Conv1d failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+
+    /// FP32 channel-first ConvTranspose1d with PyTorch weight layout [in,out,k].
+    pub fn run_conv_transpose1d_f32(&self,input:&DeviceTensor,weight:&DeviceTensor,bias:Option<&DeviceTensor>,output:&DeviceTensor,batch:usize,in_channels:usize,out_channels:usize,input_length:usize,kernel_size:usize,stride:usize,padding:usize,dilation:usize,output_padding:usize)->Result<()> {
+        let cv=|v:usize,n:&str|i32::try_from(v).map_err(|_|anyhow!("{n} exceeds CUDA integer range"));
+        if [batch,in_channels,out_channels,input_length,kernel_size,stride,dilation].contains(&0)||output_padding>=stride{return Err(anyhow!("invalid FP32 ConvTranspose1d dimensions"));}
+        let out_len=input_length.checked_sub(1).and_then(|v|v.checked_mul(stride)).and_then(|v|v.checked_sub(padding.checked_mul(2)?)).and_then(|v|v.checked_add(dilation.checked_mul(kernel_size-1)?)).and_then(|v|v.checked_add(output_padding+1)).ok_or_else(||anyhow!("ConvTranspose1d output geometry overflow"))?;
+        let check=|t:&DeviceTensor,shape:&[u64],label:&str|->Result<()>{let bytes=shape.iter().try_fold(4usize,|n,d|n.checked_mul(*d as usize)).ok_or_else(||anyhow!("{label} size overflow"))?;if t.element_type!=DeviceElementType::F32||t.ordinal!=input.ordinal||t.shape!=shape||t.bytes<bytes{return Err(anyhow!("ConvTranspose1d {label} has invalid dtype, device, shape or capacity"));}Ok(())};
+        check(input,&[batch as u64,in_channels as u64,input_length as u64],"input")?;check(weight,&[in_channels as u64,out_channels as u64,kernel_size as u64],"weight")?;check(output,&[batch as u64,out_channels as u64,out_len as u64],"output")?;if let Some(b)=bias{check(b,&[out_channels as u64],"bias")?;}
+        let status=unsafe{(self.conv_transpose1d_f32)(input.handle,weight.handle,bias.map_or(std::ptr::null_mut(),|b|b.handle),output.handle,cv(batch,"batch")?,cv(in_channels,"in_channels")?,cv(out_channels,"out_channels")?,cv(input_length,"input_length")?,cv(kernel_size,"kernel_size")?,cv(stride,"stride")?,cv(padding,"padding")?,cv(dilation,"dilation")?,cv(output_padding,"output_padding")?)};
+        if status!=0{return Err(anyhow!("CUDA FP32 ConvTranspose1d failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+
 
     pub fn download_f32_tensor(&self, tensor: &DeviceTensor) -> Result<Vec<f32>> {
         if tensor.element_type != DeviceElementType::F32 {

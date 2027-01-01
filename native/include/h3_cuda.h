@@ -50,6 +50,11 @@ H3_CUDA_API int h3_cuda_linear_int8_bf16(void* input, void* weight_i8, void* wei
 /* Native WanGP ConvRot: BF16 input, row-major INT8 [out,in] weights, FP32 per-row scales. */
 H3_CUDA_API int h3_cuda_linear_convrot_bf16(void* input, void* weight_i8, void* weight_scale_f32, void* output, int rows, int in_features, int out_features, int group_size);
 
+/* FP32 channel-first Conv1d and ConvTranspose1d. PyTorch weight layouts:
+   Conv1d [out,in,k], ConvTranspose1d [in,out,k]. */
+H3_CUDA_API int h3_cuda_conv1d_f32(void* input, void* weight, void* bias, void* output, int batch, int in_channels, int out_channels, int input_length, int kernel_size, int stride, int padding, int dilation);
+H3_CUDA_API int h3_cuda_conv_transpose1d_f32(void* input, void* weight, void* bias, void* output, int batch, int in_channels, int out_channels, int input_length, int kernel_size, int stride, int padding, int dilation, int output_padding);
+
 /* BF16 RMSNorm over contiguous [rows, columns] with a shared [columns] scale. */
 H3_CUDA_API int h3_cuda_rmsnorm_bf16(void* input, void* weight, void* output, int rows, int columns, float epsilon);
 H3_CUDA_API int h3_cuda_add_bias_bf16(void* output, void* bias, int rows, int columns);
