@@ -55,6 +55,9 @@ H3_CUDA_API int h3_cuda_rmsnorm_bf16(void* input, void* weight, void* output, in
 H3_CUDA_API int h3_cuda_add_bias_bf16(void* output, void* bias, int rows, int columns);
 /* BF16 SwiGLU: input rows are packed as [value columns | gate columns]. */
 H3_CUDA_API int h3_cuda_swiglu_bf16(void* input, void* output, int rows, int columns);
+H3_CUDA_API int h3_cuda_swiglu_separate_bf16(void* gate, void* up, void* output, int rows, int columns);
+H3_CUDA_API int h3_cuda_repeat_kv_bf16(void* input, void* output, int tokens, int heads, int kv_heads);
+H3_CUDA_API int h3_cuda_rope_qwen_bf16(void* input, void* cosine_f32, void* sine_f32, void* output, int tokens, int heads, int head_dim);
 /* H3 three-axis RoPE for contiguous [tokens, heads, 128] BF16 tensors and int32 [tokens, 3] (t,h,w) positions. */
 H3_CUDA_API int h3_cuda_rope_3axis_bf16(void* input, void* positions, void* output, int tokens, int heads, float theta);
 /* Correctness-first packed self-attention reference; optional float additive mask [tokens,tokens]. */

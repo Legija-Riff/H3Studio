@@ -43,6 +43,9 @@ type LinearConvRotBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_v
 type RmsNormBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AddBiasBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
 type SwiGluBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, i32, i32) -> i32;
+type SwiGluSeparateBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,i32,i32)->i32;
+type RepeatKvBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,i32,i32,i32)->i32;
+type RopeQwenBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32)->i32;
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionTiledBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
@@ -335,6 +338,9 @@ pub struct NativeCuda {
     rmsnorm_bf16: RmsNormBf16,
     add_bias_bf16: AddBiasBf16,
     swiglu_bf16: SwiGluBf16,
+    swiglu_separate_bf16: SwiGluSeparateBf16,
+    repeat_kv_bf16: RepeatKvBf16,
+    rope_qwen_bf16: RopeQwenBf16,
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
     attention_tiled_bf16: AttentionTiledBf16,
@@ -385,7 +391,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_000f {
+            if version != 0x0001_0010 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -406,6 +412,9 @@ impl NativeCuda {
             let rmsnorm_bf16: RmsNormBf16 = *library.get(b"h3_cuda_rmsnorm_bf16\0")?;
             let add_bias_bf16: AddBiasBf16 = *library.get(b"h3_cuda_add_bias_bf16\0")?;
             let swiglu_bf16: SwiGluBf16 = *library.get(b"h3_cuda_swiglu_bf16\0")?;
+            let swiglu_separate_bf16: SwiGluSeparateBf16 = *library.get(b"h3_cuda_swiglu_separate_bf16\0")?;
+            let repeat_kv_bf16: RepeatKvBf16 = *library.get(b"h3_cuda_repeat_kv_bf16\0")?;
+            let rope_qwen_bf16: RopeQwenBf16 = *library.get(b"h3_cuda_rope_qwen_bf16\0")?;
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
             let attention_tiled_bf16: AttentionTiledBf16 = *library.get(b"h3_cuda_attention_tiled_bf16\0")?;
@@ -423,7 +432,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.15\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.16\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -458,6 +467,9 @@ impl NativeCuda {
                 rmsnorm_bf16,
                 add_bias_bf16,
                 swiglu_bf16,
+                swiglu_separate_bf16,
+                repeat_kv_bf16,
+                rope_qwen_bf16,
                 rope_3axis_bf16,
                 attention_reference_bf16,
                 attention_tiled_bf16,
@@ -938,6 +950,30 @@ impl NativeCuda {
         let status=unsafe{(self.attention_tiled_bf16)(q.handle,k.handle,v.handle,std::ptr::null_mut(),out.handle,tokens as i32,heads as i32,1.0f32/128.0f32.sqrt())};
         if status!=0{return Err(anyhow!("CUDA tiled attention failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
+    pub fn run_swiglu_separate_bf16(&self,gate:&DeviceTensor,up:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize)->Result<()>{
+        if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize{return Err(anyhow!("invalid separate SwiGLU dimensions"));}
+        let bytes=rows.checked_mul(columns).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("SwiGLU size overflow"))?;
+        for (name,t) in [("gate",gate),("up",up),("output",output)]{if t.element_type!=DeviceElementType::Bf16||t.ordinal!=gate.ordinal||t.bytes<bytes||t.handle.is_null(){return Err(anyhow!("SwiGLU {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.swiglu_separate_bf16)(gate.handle,up.handle,output.handle,rows as i32,columns as i32)};
+        if status!=0{return Err(anyhow!("CUDA separate SwiGLU failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    pub fn run_repeat_kv_bf16(&self,input:&DeviceTensor,output:&DeviceTensor,tokens:usize,heads:usize,kv_heads:usize,head_dim:usize)->Result<()>{
+        if head_dim!=128||tokens==0||heads==0||kv_heads==0||heads%kv_heads!=0||[tokens,heads,kv_heads].iter().any(|v|*v>i32::MAX as usize){return Err(anyhow!("invalid repeat-KV dimensions"));}
+        let ib=tokens.checked_mul(kv_heads).and_then(|n|n.checked_mul(head_dim)).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("repeat-KV input overflow"))?;
+        let ob=tokens.checked_mul(heads).and_then(|n|n.checked_mul(head_dim)).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("repeat-KV output overflow"))?;
+        if input.element_type!=DeviceElementType::Bf16||output.element_type!=DeviceElementType::Bf16||input.ordinal!=output.ordinal||input.bytes<ib||output.bytes<ob||input.handle==output.handle{return Err(anyhow!("repeat-KV tensors have invalid dtype, device or capacity"));}
+        let status=unsafe{(self.repeat_kv_bf16)(input.handle,output.handle,tokens as i32,heads as i32,kv_heads as i32)};
+        if status!=0{return Err(anyhow!("CUDA repeat-KV failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    pub fn run_rope_qwen_bf16(&self,input:&DeviceTensor,cos:&DeviceTensor,sin:&DeviceTensor,output:&DeviceTensor,tokens:usize,heads:usize,head_dim:usize)->Result<()>{
+        if tokens==0||heads==0||head_dim==0||head_dim%2!=0||[tokens,heads,head_dim].iter().any(|v|*v>i32::MAX as usize){return Err(anyhow!("invalid Qwen RoPE dimensions"));}
+        let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(head_dim)).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("Qwen RoPE tensor overflow"))?;
+        let cb=tokens.checked_mul(head_dim/2).and_then(|n|n.checked_mul(4)).ok_or_else(||anyhow!("Qwen RoPE table overflow"))?;
+        if input.element_type!=DeviceElementType::Bf16||output.element_type!=DeviceElementType::Bf16||cos.element_type!=DeviceElementType::F32||sin.element_type!=DeviceElementType::F32||input.ordinal!=output.ordinal||input.ordinal!=cos.ordinal||input.ordinal!=sin.ordinal||input.bytes<bytes||output.bytes<bytes||cos.bytes<cb||sin.bytes<cb||input.handle==output.handle{return Err(anyhow!("Qwen RoPE tensors have invalid dtype, device or capacity"));}
+        let status=unsafe{(self.rope_qwen_bf16)(input.handle,cos.handle,sin.handle,output.handle,tokens as i32,heads as i32,head_dim as i32)};
+        if status!=0{return Err(anyhow!("CUDA Qwen RoPE failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+
     pub fn run_swiglu_bf16(&self,input:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize)->Result<()>{
         if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize{return Err(anyhow!("invalid SwiGLU dimensions"));}
         let bytes=rows.checked_mul(columns).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("SwiGLU size overflow"))?;
