@@ -944,10 +944,15 @@ impl NativeCuda {
         if status!=0{return Err(anyhow!("CUDA stacked QKV split failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
     pub fn run_attention_tiled_bf16(&self,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,out:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
+        self.run_attention_tiled_masked_bf16(q,k,v,None,out,tokens,heads)
+    }
+    pub fn run_attention_tiled_masked_bf16(&self,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,mask:Option<&DeviceTensor>,out:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
         if tokens==0||heads==0||tokens>i32::MAX as usize||heads>i32::MAX as usize||tokens.checked_mul(heads).is_none_or(|n|n>i32::MAX as usize){return Err(anyhow!("invalid tiled attention dimensions"));}
         let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(256)).ok_or_else(||anyhow!("attention size overflow"))?;
         for (name,x) in [("Q",q),("K",k),("V",v),("output",out)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=q.ordinal||x.bytes<bytes||x.handle.is_null(){return Err(anyhow!("attention {name} has invalid dtype, device or capacity"));}}
-        let status=unsafe{(self.attention_tiled_bf16)(q.handle,k.handle,v.handle,std::ptr::null_mut(),out.handle,tokens as i32,heads as i32,1.0f32/128.0f32.sqrt())};
+        if let Some(m)=mask{let need=tokens.checked_mul(tokens).and_then(|n|n.checked_mul(4)).ok_or_else(||anyhow!("attention mask size overflow"))?;if m.element_type!=DeviceElementType::F32||m.ordinal!=q.ordinal||m.bytes<need||m.handle.is_null(){return Err(anyhow!("attention mask has invalid dtype, device or capacity"));}}
+        let mask_handle=mask.map_or(std::ptr::null_mut(),|m|m.handle);
+        let status=unsafe{(self.attention_tiled_bf16)(q.handle,k.handle,v.handle,mask_handle,out.handle,tokens as i32,heads as i32,1.0f32/128.0f32.sqrt())};
         if status!=0{return Err(anyhow!("CUDA tiled attention failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
     pub fn run_swiglu_separate_bf16(&self,gate:&DeviceTensor,up:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize)->Result<()>{
