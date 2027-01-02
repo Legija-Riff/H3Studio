@@ -19,7 +19,7 @@ pub mod scheduler;
 
 use eframe::egui;
 use model::Architecture;
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, sync::mpsc::{self, Receiver, TryRecvError}};
 
 #[derive(Clone, Debug)]
 struct GenerationSettings {
@@ -61,6 +61,8 @@ impl GenerationSettings {
         (self.duration_seconds * self.frame_rate as f32).round().max(1.0) as u32
     }
 }
+
+enum GenerationWorkerMessage { Progress(String), Finished(std::result::Result<String, String>) }
 
 struct H3Studio {
     app_paths: app_config::AppPaths,
@@ -110,6 +112,8 @@ struct H3Studio {
     tensor_name: String,
     uploaded_tensor: Option<native_cuda::DeviceTensor>,
     upload_report: String,
+    generation_worker: Option<Receiver<GenerationWorkerMessage>>,
+    generation_running: bool,
 }
 
 impl Default for H3Studio {
@@ -179,6 +183,8 @@ impl Default for H3Studio {
             tensor_name: String::new(),
             uploaded_tensor: None,
             upload_report: "No checkpoint tensor uploaded.".to_owned(),
+            generation_worker: None,
+            generation_running: false,
         };
         app.model_root = Some(app.app_paths.model_configs.clone());
         app.reload_model_configs();
@@ -382,43 +388,130 @@ impl H3Studio {
     }
 
     fn run_generation(&mut self) {
-        let result=(||->anyhow::Result<String>{
-            let settings=self.generation.clone();
-            if self.prompt.trim().is_empty(){return Err(anyhow::anyhow!("Enter a prompt before generating video"));}
-            if settings.width==0||settings.height==0||settings.frame_rate==0{return Err(anyhow::anyhow!("Output width, height and frame rate must be nonzero"));}
-            if !self.negative_prompt.trim().is_empty(){return Err(anyhow::anyhow!("Negative-prompt guidance is not implemented in this H3 inference path; clear the negative prompt."));}
-            if !self.reference_images.is_empty(){return Err(anyhow::anyhow!("Reference-image conditioning is not implemented yet; remove reference images for text-to-video generation."));}
-            if (settings.guidance_scale-1.0).abs()>1e-6{return Err(anyhow::anyhow!("This native H3 path currently supports guidance scale 1.0 only."));}
-            if (settings.flow_shift-12.0).abs()>1e-6{return Err(anyhow::anyhow!("This native H3 path currently uses the official video flow shift 12.0."));}
-            if !settings.sample_solver.eq_ignore_ascii_case("euler"){return Err(anyhow::anyhow!("Only the Euler H3 scheduler is implemented."));}
-            let cuda=self.native_cuda.as_ref().ok_or_else(||anyhow::anyhow!("Native CUDA runtime is unavailable"))?;
-            let transformer=self.mapped_checkpoint.as_ref().ok_or_else(||anyhow::anyhow!("MiniMax H3 transformer checkpoint is not loaded"))?;
-            let visual=self.mapped_visual_vae.as_ref().ok_or_else(||anyhow::anyhow!("MiniMax H3 visual VAE checkpoint is not loaded"))?;
-            let audio=self.mapped_audio_vae.as_ref().ok_or_else(||anyhow::anyhow!("MiniMax H3 audio VAE checkpoint is not loaded"))?;
-            let qwen=self.mapped_text_encoder.as_ref().ok_or_else(||anyhow::anyhow!("Qwen3-VL text encoder checkpoint is not loaded"))?;
-            let bundle=self.model_configs.as_ref().ok_or_else(||anyhow::anyhow!("Official H3 model configs are not loaded"))?;
-            crate::media_export::ensure_ffmpeg_available()?;
-            let folder=self.text_encoder_path.as_ref().and_then(|p|p.parent()).ok_or_else(||anyhow::anyhow!("Text encoder checkpoint has no parent directory"))?;
-            let qwen_config_source=std::fs::read_to_string(folder.join("config.json")).map_err(|e|anyhow::anyhow!("Reading Qwen config failed: {e}"))?;
-            let qwen_config=qwen3_vl::Qwen3VlTextConfig::from_json(&qwen_config_source)?;
-            let tokenizer_path=folder.join("tokenizer.json");
-            let tokenizer=tokenizers::Tokenizer::from_file(tokenizer_path.to_string_lossy().as_ref()).map_err(|e|anyhow::anyhow!("Loading Qwen tokenizer failed: {e}"))?;
-            let encoded=tokenizer.encode(self.prompt.trim(),false).map_err(|e|anyhow::anyhow!("Qwen tokenization failed: {e}"))?;
-            let text_device=qwen3_vl::run_h3_text_prompt(cuda,qwen,&qwen_config,transformer,&bundle.transformer,encoded.get_ids(),0)?;
-            let text_hidden=cuda.download_bf16_tensor(&text_device)?;
-            let fps=settings.frame_rate as usize;
-            let frames=(settings.frame_count() as usize).saturating_sub(settings.discard_last_frames as usize).max(1);
-            if frames>settings.sliding_window_size as usize{return Err(anyhow::anyhow!("Requested {} frames exceed the currently supported non-windowed limit of {} frames.",frames,settings.sliding_window_size));}
-            let duration=frames as f64/fps as f64;
-            let sigma_points=(settings.inference_steps as usize).checked_add(1).ok_or_else(||anyhow::anyhow!("inference step count overflow"))?;
-            let seed=if settings.seed<0{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()}else{settings.seed as u64};
-            let media=crate::h3_inference::run_h3_text_to_media(cuda,transformer,visual,audio,bundle,&text_hidden,settings.width as usize,settings.height as usize,frames,fps,duration,sigma_points,seed,0)?;
-            let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-            let path=self.app_paths.outputs.join(format!("H3Studio-{timestamp}.mp4"));
-            let saved=crate::media_export::export_h3_mp4(&path,&media,settings.width as usize,settings.height as usize,fps)?;
-            Ok(format!("H3 TEXT-TO-VIDEO COMPLETE\nOutput: {}\nSeed: {}\nVideo: {}x{} | {} frames | {} fps\nAudio: stereo {} Hz | {} samples/channel\nInference evaluations: {}\nCUDA: GPU 0",saved.display(),media.resolved_seed,settings.width,settings.height,media.geometry.pixel_frames,fps,media.audio_sample_rate,media.audio_samples_per_channel,settings.inference_steps))
-        })();
-        self.preparation_report=match result{Ok(report)=>report,Err(error)=>format!("H3 GENERATION FAILED\n{error:#}")};
+        if self.generation_running {
+            self.preparation_report = "H3 generation is already running.".to_owned();
+            return;
+        }
+        let settings = self.generation.clone();
+        let prompt = self.prompt.trim().to_owned();
+        if prompt.is_empty() {
+            self.preparation_report = "H3 GENERATION FAILED\\nEnter a prompt before generating video.".to_owned();
+            return;
+        }
+        if settings.width == 0 || settings.height == 0 || settings.frame_rate == 0 {
+            self.preparation_report = "H3 GENERATION FAILED\\nOutput width, height and frame rate must be nonzero.".to_owned();
+            return;
+        }
+        if !self.negative_prompt.trim().is_empty() {
+            self.preparation_report = "H3 GENERATION FAILED\\nNegative-prompt guidance is not implemented in this H3 inference path; clear the negative prompt.".to_owned();
+            return;
+        }
+        if !self.reference_images.is_empty() {
+            self.preparation_report = "H3 GENERATION FAILED\\nReference-image conditioning is not implemented yet; remove reference images for text-to-video generation.".to_owned();
+            return;
+        }
+        if (settings.guidance_scale - 1.0).abs() > 1e-6 || (settings.flow_shift - 12.0).abs() > 1e-6 || !settings.sample_solver.eq_ignore_ascii_case("euler") {
+            self.preparation_report = "H3 GENERATION FAILED\\nThis native path requires guidance 1.0, video flow shift 12.0 and the Euler solver.".to_owned();
+            return;
+        }
+        let Some(transformer_path) = self.checkpoint.clone() else {
+            self.preparation_report = "H3 GENERATION FAILED\\nMiniMax H3 transformer checkpoint is not selected.".to_owned();
+            return;
+        };
+        let Some(visual_path) = self.visual_vae_path.clone() else {
+            self.preparation_report = "H3 GENERATION FAILED\\nMiniMax H3 visual VAE checkpoint is not selected.".to_owned();
+            return;
+        };
+        let Some(audio_path) = self.audio_vae_path.clone() else {
+            self.preparation_report = "H3 GENERATION FAILED\\nMiniMax H3 audio VAE checkpoint is not selected.".to_owned();
+            return;
+        };
+        let Some(qwen_path) = self.text_encoder_path.clone() else {
+            self.preparation_report = "H3 GENERATION FAILED\\nQwen3-VL text encoder checkpoint is not selected.".to_owned();
+            return;
+        };
+        let Some(bundle) = self.model_configs.clone() else {
+            self.preparation_report = "H3 GENERATION FAILED\\nOfficial H3 model configs are not loaded.".to_owned();
+            return;
+        };
+        let architecture = self.architecture;
+        let output_dir = self.app_paths.outputs.clone();
+        if let Err(error) = crate::media_export::ensure_ffmpeg_available() {
+            self.preparation_report = format!("H3 GENERATION FAILED\\n{error:#}");
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.generation_worker = Some(receiver);
+        self.generation_running = true;
+        self.preparation_report = "H3 GENERATION RUNNING\\nPreparing isolated CUDA worker…".to_owned();
+        std::thread::spawn(move || {
+            let progress = |message: &str| { let _ = sender.send(GenerationWorkerMessage::Progress(message.to_owned())); };
+            let result = (|| -> anyhow::Result<String> {
+                progress("Initializing worker-owned CUDA runtime.");
+                let cuda = crate::native_cuda::NativeCuda::load()
+                    .map_err(|error| anyhow::anyhow!("Loading worker CUDA runtime failed: {error:#}"))?;
+                let (transformer_file, _) = H3Studio::resolve_checkpoint_selection(&transformer_path, architecture);
+                progress("Opening transformer, visual VAE, audio VAE and Qwen checkpoint mappings.");
+                let transformer = crate::safetensors::MappedSafetensorsSet::open(&transformer_file)
+                    .map_err(|error| anyhow::anyhow!("Opening transformer {} failed: {error:#}", transformer_file.display()))?;
+                let visual = crate::safetensors::MappedSafetensorsSet::open(&visual_path)
+                    .map_err(|error| anyhow::anyhow!("Opening visual VAE {} failed: {error:#}", visual_path.display()))?;
+                let audio = crate::safetensors::MappedSafetensorsSet::open(&audio_path)
+                    .map_err(|error| anyhow::anyhow!("Opening audio VAE {} failed: {error:#}", audio_path.display()))?;
+                let qwen = crate::safetensors::MappedSafetensorsSet::open(&qwen_path)
+                    .map_err(|error| anyhow::anyhow!("Opening Qwen encoder {} failed: {error:#}", qwen_path.display()))?;
+                progress("Loading Qwen tokenizer and encoding prompt.");
+                let folder = qwen_path.parent().ok_or_else(|| anyhow::anyhow!("Qwen checkpoint path has no parent directory"))?;
+                let config_source = std::fs::read_to_string(folder.join("config.json"))
+                    .map_err(|error| anyhow::anyhow!("Reading Qwen config failed: {error}"))?;
+                let qwen_config = crate::qwen3_vl::Qwen3VlTextConfig::from_json(&config_source)?;
+                let tokenizer_path = folder.join("tokenizer.json");
+                let tokenizer = tokenizers::Tokenizer::from_file(tokenizer_path.to_string_lossy().as_ref())
+                    .map_err(|error| anyhow::anyhow!("Loading Qwen tokenizer failed: {error}"))?;
+                let encoded = tokenizer.encode(prompt.as_str(), false)
+                    .map_err(|error| anyhow::anyhow!("Qwen tokenization failed: {error}"))?;
+                progress(&format!("Running Qwen3-VL text encoder ({} prompt tokens).", encoded.get_ids().len()));
+                let text_device = crate::qwen3_vl::run_h3_text_prompt(
+                    &cuda, &qwen, &qwen_config, &transformer, &bundle.transformer, encoded.get_ids(), 0,
+                )?;
+                let text_hidden = cuda.download_bf16_tensor(&text_device)?;
+                let fps = settings.frame_rate as usize;
+                let frames = (settings.frame_count() as usize)
+                    .saturating_sub(settings.discard_last_frames as usize).max(1);
+                if frames > settings.sliding_window_size as usize {
+                    return Err(anyhow::anyhow!(
+                        "Requested {} frames exceed the currently supported non-windowed limit of {} frames.",
+                        frames, settings.sliding_window_size
+                    ));
+                }
+                let duration = frames as f64 / fps as f64;
+                let sigma_points = (settings.inference_steps as usize).checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("inference step count overflow"))?;
+                let seed = if settings.seed < 0 {
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()
+                } else { settings.seed as u64 };
+                progress("Running coupled H3 video/audio denoising and VAE decoding.");
+                let media = crate::h3_inference::run_h3_text_to_media(
+                    &cuda, &transformer, &visual, &audio, &bundle, &text_hidden,
+                    settings.width as usize, settings.height as usize, frames, fps, duration,
+                    sigma_points, seed, 0,
+                )?;
+                progress("Encoding MP4 video and stereo audio with FFmpeg.");
+                let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+                let path = output_dir.join(format!("H3Studio-{timestamp}.mp4"));
+                let saved = crate::media_export::export_h3_mp4(
+                    &path, &media, settings.width as usize, settings.height as usize, fps,
+                )?;
+                Ok(format!(
+                    "H3 TEXT-TO-VIDEO COMPLETE\\nOutput: {}\\nSeed: {}\\nVideo: {}x{} | {} frames | {} fps\\nAudio: stereo {} Hz | {} samples/channel\\nInference evaluations: {}\\nCUDA: GPU 0\\nExecution: dedicated worker thread",
+                    saved.display(), media.resolved_seed, settings.width, settings.height,
+                    media.geometry.pixel_frames, fps, media.audio_sample_rate,
+                    media.audio_samples_per_channel, settings.inference_steps
+                ))
+            })();
+            let message = match result { Ok(report) => Ok(report), Err(error) => Err(format!("{error:#}")) };
+            let _ = sender.send(GenerationWorkerMessage::Finished(message));
+        });
     }
 
     fn prepare_inference_dry_run(&mut self) {
@@ -532,6 +625,32 @@ mod model_root_selection_tests {
 
 impl eframe::App for H3Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(receiver) = self.generation_worker.as_ref() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(GenerationWorkerMessage::Progress(message)) => {
+                        self.preparation_report = format!("H3 GENERATION RUNNING\\n{message}");
+                    }
+                    Ok(GenerationWorkerMessage::Finished(result)) => {
+                        self.generation_running = false;
+                        self.preparation_report = match result {
+                            Ok(report) => report,
+                            Err(error) => format!("H3 GENERATION FAILED\\n{error}"),
+                        };
+                        self.generation_worker = None;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.generation_running = false;
+                        self.preparation_report = "H3 GENERATION FAILED\\nWorker channel disconnected before a completion report was received.".to_owned();
+                        self.generation_worker = None;
+                        break;
+                    }
+                }
+            }
+        }
+        if self.generation_running { ctx.request_repaint_after(std::time::Duration::from_millis(150)); }
         if self.logo_texture.is_none() {
             if let Ok(image) = image::load_from_memory(include_bytes!("../assets/legija-512.png")) {
                 let rgba = image.into_rgba8();
@@ -876,7 +995,7 @@ impl eframe::App for H3Studio {
                                 if ui.button("Prepare inference").clicked() { self.prepare_inference_dry_run(); }
                                 if ui.button("Run Qwen3-VL + H3 text conditioning").clicked() { self.run_text_conditioning(); }
                                 let can_generate=self.native_cuda.is_some()&&self.mapped_checkpoint.is_some()&&self.mapped_visual_vae.is_some()&&self.mapped_audio_vae.is_some()&&self.mapped_text_encoder.is_some()&&self.model_configs.is_some();
-                                if ui.add_enabled(can_generate,egui::Button::new("Generate video")).clicked(){self.run_generation();}
+                                if ui.add_enabled(can_generate && !self.generation_running,egui::Button::new(if self.generation_running { "Generating…" } else { "Generate video" })).clicked(){self.run_generation();}
                             });
                             ui.add_space(5.0);
                             ui.add(egui::TextEdit::multiline(&mut self.preparation_report).desired_rows(7).desired_width(ui.available_width()).interactive(true));
