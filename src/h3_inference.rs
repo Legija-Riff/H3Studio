@@ -372,6 +372,62 @@ pub fn run_h3_text_to_latents(
     Ok(H3TextToLatentsResult { geometry, resolved_seed: initial.seed, denoising })
 }
 
+
+/// Fully decoded H3 text-to-video/audio result. Video is planar FP32
+/// [3,frames,height,width]; audio is planar stereo FP32 [2,samples].
+#[derive(Clone,Debug)]
+pub struct H3TextToMediaResult{
+ pub geometry:H3LatentGeometry,
+ pub resolved_seed:u64,
+ pub video_pixels:Vec<f32>,
+ pub audio_planar:Vec<f32>,
+ pub audio_samples_per_channel:usize,
+ pub audio_sample_rate:usize,
+}
+
+/// Run coupled H3 denoising, the MiniMax-H3 visual VAE decoder and the
+/// BigVGAN stereo audio decoder. This produces decoded CPU media buffers;
+/// container encoding/muxing is intentionally a separate export stage.
+pub fn run_h3_text_to_media(
+ cuda:&NativeCuda,
+ transformer_checkpoint:&MappedSafetensorsSet,
+ visual_vae_checkpoint:&MappedSafetensorsSet,
+ audio_vae_checkpoint:&MappedSafetensorsSet,
+ bundle:&crate::model::H3ModelConfigBundle,
+ text_hidden_bf16:&[u16],
+ width:usize,
+ height:usize,
+ pixel_frames:usize,
+ frame_rate:usize,
+ duration_seconds:f64,
+ sigma_grid_points:usize,
+ seed:u64,
+ ordinal:i32,
+)->Result<H3TextToMediaResult>{
+ let latent_result=run_h3_text_to_latents(cuda,transformer_checkpoint,bundle,text_hidden_bf16,width,height,pixel_frames,frame_rate,duration_seconds,sigma_grid_points,seed,ordinal)?;
+ let geometry=&latent_result.geometry;
+ let mut video_pixels=crate::video_vae::decode_video_vae_cuda(cuda,visual_vae_checkpoint,&latent_result.denoising.video_latents,&bundle.visual_vae,ordinal,geometry.latent_frames,geometry.latent_height,geometry.latent_width)?;
+ let expected_video=3usize.checked_mul(geometry.pixel_frames).and_then(|n|n.checked_mul(height)).and_then(|n|n.checked_mul(width)).ok_or_else(||anyhow!("decoded H3 video size overflow"))?;
+ if video_pixels.len()!=expected_video{return Err(anyhow!("visual VAE produced {} values, expected {expected_video}",video_pixels.len()));}
+ for value in &mut video_pixels{*value=value.clamp(-1.0,1.0);}
+ let audio_device=crate::audio_vae::H3AudioVaeDecoder::decode_h3_stereo(cuda,audio_vae_checkpoint,&bundle.audio_vae,&latent_result.denoising.audio_latents,geometry.audio_latent_steps,ordinal)?;
+ let decoded_per_channel=usize::try_from(*audio_device.shape.last().ok_or_else(||anyhow!("audio VAE output has no sample dimension"))?).map_err(|_|anyhow!("audio sample count overflow"))?;
+ let requested=geometry.requested_audio_samples;
+ if requested>decoded_per_channel||audio_device.shape.first()!=Some(&2){return Err(anyhow!("audio VAE returned {:?}; expected stereo with at least {requested} samples per channel",audio_device.shape));}
+ let decoded_audio=cuda.download_f32_tensor(&audio_device)?;
+ if decoded_audio.len()!=2*decoded_per_channel{return Err(anyhow!("audio VAE stereo output buffer size does not match its shape"));}
+ let mut audio_planar=vec![0.0f32;2*requested];
+ for channel in 0..2{let source=channel*decoded_per_channel;let target=channel*requested;audio_planar[target..target+requested].copy_from_slice(&decoded_audio[source..source+requested]);}
+ Ok(H3TextToMediaResult{
+  geometry:latent_result.geometry,
+  resolved_seed:latent_result.resolved_seed,
+  video_pixels,
+  audio_planar,
+  audio_samples_per_channel:requested,
+  audio_sample_rate:bundle.audio_vae.sampling_rate,
+ })
+}
+
 #[cfg(test)]
 mod latent_geometry_tests {
     use super::*;
