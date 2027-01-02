@@ -1,16 +1,132 @@
 name: Windows build
+concurrency:
+  group: h3studio-windows-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  actions: write
+  contents: read
 on:
   push:
-  pull_request:
+    branches:
+      - feature/portable-cuda-runtime
+  workflow_dispatch:
 jobs:
-  build:
-    runs-on: windows-latest
+  windows-x64:
+    runs-on: windows-2022
     steps:
+      - name: Cancel older builds on this branch
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const branch = context.ref.replace("refs/heads/", "");
+            const { data } = await github.rest.actions.listWorkflowRunsForRepo({ owner, repo, branch, per_page: 100 });
+            for (const run of data.workflow_runs) {
+              if (run.id !== context.runId && run.name === "Windows build" && ["queued", "in_progress"].includes(run.status)) {
+                try {
+                  await github.rest.actions.cancelWorkflowRun({ owner, repo, run_id: run.id });
+                  core.info("Cancelled superseded run " + run.id);
+                } catch (error) {
+                  if (error.status === 409) core.info("Run " + run.id + " already finished");
+                  else throw error;
+                }
+              }
+            }
+      - name: Prune obsolete build runs, artifacts, and caches
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const runs = await github.paginate(github.rest.actions.listWorkflowRuns, { owner, repo, workflow_id: "windows.yml", per_page: 100 });
+            const completed = runs.filter(run => run.status === "completed").sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+            const keepSuccessful = new Set(completed.filter(run => run.conclusion === "success").slice(0, 3).map(run => run.id));
+            for (const run of completed) {
+              if (!keepSuccessful.has(run.id)) {
+                try { await github.rest.actions.deleteWorkflowRun({ owner, repo, run_id: run.id }); core.info("Deleted obsolete Windows run " + run.id + " (" + run.conclusion + ")"); }
+                catch (error) { core.warning("Could not delete run " + run.id + ": " + error.message); }
+              }
+            }
+            const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, { owner, repo, per_page: 100 });
+            const buildArtifacts = artifacts.filter(artifact => artifact.name === "H3Studio-win-x64" && !artifact.expired).sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+            const keepArtifacts = new Set(buildArtifacts.slice(0, 3).map(artifact => artifact.id));
+            for (const artifact of artifacts.filter(item => item.name === "H3Studio-win-x64")) {
+              if (!keepArtifacts.has(artifact.id)) {
+                try { await github.rest.actions.deleteArtifact({ owner, repo, artifact_id: artifact.id }); core.info("Deleted obsolete artifact " + artifact.id + " (" + artifact.size_in_bytes + " bytes)"); }
+                catch (error) { core.warning("Could not delete artifact " + artifact.id + ": " + error.message); }
+              }
+            }
+            const caches = await github.paginate(github.rest.actions.getActionsCacheList, { owner, repo, per_page: 100 });
+            for (const cache of caches) {
+              try { await github.rest.actions.deleteActionsCacheById({ owner, repo, cache_id: cache.id }); core.info("Deleted Actions cache " + cache.id + " (" + cache.size_in_bytes + " bytes)"); }
+              catch (error) { core.warning("Could not delete cache " + cache.id + ": " + error.message); }
+            }
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test
-      - run: cargo build --release
-      - uses: actions/upload-artifact@v4
+      - name: Test Rust application
+        timeout-minutes: 10
+        run: cargo test -- --test-threads=1 --nocapture
+      - name: Build Rust application
+        run: cargo build --release
+      - name: Install CUDA Toolkit 12.8.1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $short = "12.8"
+          $installer = Join-Path $env:RUNNER_TEMP "cuda_12.8.1_windows_network.exe"
+          $url = "https://developer.download.nvidia.com/compute/cuda/12.8.1/network_installers/cuda_12.8.1_windows_network.exe"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $packages = "nvcc_$short cudart_$short cublas_$short cublas_dev_$short visual_studio_integration_$short"
+          $process = Start-Process -FilePath $installer -ArgumentList "-s $packages" -Wait -PassThru -NoNewWindow
+          if ($process.ExitCode -ne 0) { throw "CUDA Toolkit installation failed with exit code $($process.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$short"
+          if (!(Test-Path (Join-Path $cudaPath "bin\nvcc.exe"))) { throw "nvcc.exe was not installed at $cudaPath" }
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Configure native CUDA backend
+        run: cmake -S native -B build/native -A x64 -T "cuda=$env:CUDA_PATH" -DCUDAToolkit_ROOT="$env:CUDA_PATH" -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90"
+      - name: Build native CUDA backend
+        run: cmake --build build/native --config Release
+      - name: Verify native CUDA DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dll = "build/native/Release/h3_cuda.dll"
+          if (!(Test-Path $dll)) { throw "Native CUDA build completed without producing $dll" }
+          Get-Item $dll | Select-Object FullName, Length
+      - name: Stage portable CUDA runtime
+        run: cmake --install build/native --config Release --prefix dist/native
+      - name: Verify CUDA runtime dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $required = @("h3_cuda.dll", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")
+          foreach ($name in $required) {
+            $file = Get-ChildItem "dist/native" -Recurse -File -Filter $name | Select-Object -First 1
+            if (!$file) { throw "Portable CUDA package is missing required dependency: $name" }
+            Write-Host "$($file.FullName) ($($file.Length) bytes)"
+          }
+      - name: Assemble standalone Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $app = "dist/H3Studio"
+          New-Item -ItemType Directory -Force -Path $app | Out-Null
+          Copy-Item "target/release/h3-studio.exe" $app
+          Copy-Item "dist/native/*" $app -Recurse -Force
+          $vswhere = Join-Path "${env:ProgramFiles(x86)}" "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            $vs = & $vswhere -latest -products "*" -property installationPath
+            if ($vs) {
+              $crt = Get-ChildItem (Join-Path $vs "VC\Redist\MSVC") -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName "x64\Microsoft.VC143.CRT" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+              if ($crt) { Copy-Item (Join-Path $crt "*.dll") $app -Force }
+            }
+          }
+          Copy-Item "README.md" $app
+          Get-ChildItem $app -Recurse -File | Select-Object FullName, Length
+      - name: Upload standalone package
+        uses: actions/upload-artifact@v4
         with:
-          name: h3-studio-windows-x64
-          path: target/release/h3-studio.exe
+          name: H3Studio-win-x64-v0.3.0
+          path: dist/H3Studio/**
+          if-no-files-found: error
+          retention-days: 7

@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "application": "H3Studio",
+  "portable": true,
+  "model_directory": null,
+  "output_directory": "outputs",
+  "cache_directory": "cache",
+  "logs_directory": "logs",
+  "model_registry": "embedded",
+  "configuration_source": "embedded MiniMax-H3 official configs + WanGP registry"
+}
