@@ -142,7 +142,7 @@ impl VideoVaeDecodePlan {
             let padded_tokens = latent_frames.checked_add(config.token_drop).ok_or_else(|| anyhow!("temporal token count overflow"))?;
             let pad_tokens = (tokens_per_chunk - padded_tokens % tokens_per_chunk) % tokens_per_chunk;
             let padded_latents = latent_frames.checked_add(pad_tokens).ok_or_else(|| anyhow!("padded latent count overflow"))?;
-            let chunk_count = (padded_tokens + pad_tokens) / tokens_per_chunk - usize::from(config.token_drop > 0);
+            let chunk_count = (padded_tokens + pad_tokens) / tokens_per_chunk - if config.token_drop > 0 { 1 } else { 0 };
             let intra_tail = config.clip_length % temporal;
             let mut pad_frames = 0usize;
             for k in 0..pad_tokens {
@@ -160,7 +160,7 @@ impl VideoVaeDecodePlan {
                     latent_start: start, latent_count: count,
                     keep_start: frame_pre_padding, keep_end: tokens_per_chunk * temporal,
                     overlap_start: tokens_per_chunk * temporal + frame_pre_padding,
-                    overlap_end: 2 * tokens_per_chunk * temporal,
+                    overlap_end: count * temporal,
                 });
             }
             (chunks, frames)
@@ -219,6 +219,32 @@ mod tests {
         let grid = VideoVaeTileGrid::new(240, 256, 256, 64, 16).unwrap();
         assert_eq!((grid.row_count, grid.column_count), (1, 1));
         assert_eq!((grid.rows[0].pixel_height, grid.rows[0].pixel_width), (240, 256));
+    }
+
+    #[test]
+    fn temporal_plan_matches_h3_chunk_overlap() {
+        let config = H3VisualVaeConfig {
+            in_channels: 3, out_channels: 3, latent_channels: 24,
+            block_out_channels: vec![128, 256, 256, 512, 512, 1024],
+            layers_per_block: 2,
+            spatial_downsample_factors: vec![2, 2, 2, 2, 1, 1],
+            temporal_downsample_factors: vec![1, 2, 2, 1, 1, 1],
+            norm_num_groups: 32, norm_eps: 1e-6, spatial_padding_mode: "reflect".to_owned(),
+            decoder_num_layers: 36, decoder_num_attention_heads: 32, decoder_attention_head_dim: 64,
+            decoder_num_register_tokens: 4, decoder_ffn_mult: 4,
+            decoder_rope_theta: 100.0, decoder_rope_dim_ratio: 0.75, decoder_norm_eps: 1e-5,
+            clip_length: 17, token_drop: 3,
+            latents_mean: vec![0.0; 24], latents_std: vec![1.0; 24],
+        };
+        let plan = VideoVaeDecodePlan::new(&config, 12, 16, 16).unwrap();
+        assert_eq!(plan.tokens_per_chunk, 5);
+        assert_eq!(plan.token_overlap, 2);
+        assert_eq!(plan.frame_pre_padding, 3);
+        assert_eq!(plan.frame_overlap, 5);
+        assert_eq!(plan.temporal_chunks.len(), 2);
+        assert_eq!(plan.output_frames, 39);
+        assert_eq!(plan.temporal_chunks[1].latent_start, 5);
+        assert_eq!(plan.temporal_chunks[1].latent_count, 7);
     }
 
     #[test]
