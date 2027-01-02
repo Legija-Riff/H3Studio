@@ -107,6 +107,139 @@ pub fn decoder_tensor_requirements() -> Vec<VideoVaeTensorRequirement> {
     r
 }
 
+/// Full convolutional encoder tensor schema, derived from WanGP's
+/// MiniMaxH3VideoEncoder3d and AutoencoderKLMiniMaxH3 modules.
+pub fn encoder_tensor_requirements(config: &H3VisualVaeConfig) -> Result<Vec<VideoVaeTensorRequirement>> {
+    config.validate_supported()?;
+    if config.block_out_channels.len() != 6 || config.layers_per_block != 2 ||
+        config.spatial_downsample_factors.len() != 6 || config.temporal_downsample_factors.len() != 6 {
+        return Err(anyhow!("H3 video encoder requires six channel/downsample stages and two ResNet layers per stage"));
+    }
+    let mut r = Vec::with_capacity(120);
+    let mut add = |name: String, shape: Vec<u64>, role: &'static str| {
+        r.push(VideoVaeTensorRequirement { name, shape, role });
+    };
+    let channels = &config.block_out_channels;
+    let mut conv = |name: String, input: usize, output: usize, kernel: [usize; 3], role: &'static str| {
+        add(format!("{name}.weight"), vec![output as u64,input as u64,kernel[0] as u64,kernel[1] as u64,kernel[2] as u64], role);
+        add(format!("{name}.bias"), vec![output as u64], "3D convolution bias");
+    };
+    conv("encoder.conv_in".into(), config.in_channels, channels[0], [3,3,3], "encoder input convolution");
+    for stage in 0..6 {
+        let input_channels = if stage == 0 { channels[0] } else { channels[stage-1] };
+        let output_channels = channels[stage];
+        for layer in 0..config.layers_per_block {
+            let input = if layer == 0 { input_channels } else { output_channels };
+            let prefix = format!("encoder.down.{stage}.block.{layer}");
+            for (name, width) in [("norm1", input), ("norm2", output_channels)] {
+                add(format!("{prefix}.{name}.weight"), vec![width as u64], "frame-isolated GroupNorm scale");
+                add(format!("{prefix}.{name}.bias"), vec![width as u64], "frame-isolated GroupNorm bias");
+            }
+            conv(format!("{prefix}.conv1"), input, output_channels, [3,3,3], "causal ResNet convolution");
+            conv(format!("{prefix}.conv2"), output_channels, output_channels, [3,3,3], "causal ResNet convolution");
+            if input != output_channels {
+                conv(format!("{prefix}.nin_shortcut"), input, output_channels, [1,1,1], "ResNet channel shortcut");
+            }
+        }
+        if config.spatial_downsample_factors[stage] * config.temporal_downsample_factors[stage] > 1 {
+            conv(format!("encoder.down.{stage}.downsample.conv"), output_channels, output_channels, [3,3,3], "causal strided downsample");
+        }
+    }
+    let final_channels = *channels.last().ok_or_else(||anyhow!("encoder channel list is empty"))?;
+    add("encoder.norm_out.weight".into(), vec![final_channels as u64], "final frame-isolated GroupNorm scale");
+    add("encoder.norm_out.bias".into(), vec![final_channels as u64], "final frame-isolated GroupNorm bias");
+    conv("encoder.conv_out".into(), final_channels, 2 * config.latent_channels, [3,3,3], "encoder moments convolution");
+    conv("quant_conv".into(), 2 * config.latent_channels, 2 * config.latent_channels, [1,1,1], "posterior quantization convolution");
+    Ok(r)
+}
+
+/// Metadata-only encoder preflight. The current inference path does not yet execute
+/// these encoder layers; this verifies that a selected VAE contains the complete source schema.
+pub fn validate_encoder_checkpoint(checkpoint: &MappedSafetensorsSet, config: &H3VisualVaeConfig) -> Result<String> {
+    let requirements = encoder_tensor_requirements(config)?;
+    let mut errors = Vec::new();
+    let mut missing = 0usize;
+    let mut dtypes = std::collections::BTreeMap::<String,usize>::new();
+    for requirement in &requirements {
+        match checkpoint.tensor_info(&requirement.name) {
+            None => { missing += 1; errors.push(format!("missing {}", requirement.name)); }
+            Some(info) => {
+                if info.shape != requirement.shape {
+                    errors.push(format!("{} shape {:?}, expected {:?}", requirement.name, info.shape, requirement.shape));
+                }
+                if !matches!(info.dtype.as_str(), "F32" | "F16" | "BF16") {
+                    errors.push(format!("{} has unsupported encoder convolution dtype {}", requirement.name, info.dtype));
+                }
+                *dtypes.entry(info.dtype.clone()).or_default() += 1;
+            }
+        }
+    }
+    if !errors.is_empty() {
+        let mut report = format!("H3 video encoder preflight failed: {} required tensors, {missing} missing, {} issues", requirements.len(), errors.len());
+        for issue in errors.iter().take(30) { report.push_str(&format!("\\n{issue}")); }
+        return Err(anyhow!(report));
+    }
+    Ok(format!("H3 VIDEO ENCODER CHECKPOINT SCHEMA PASSED — {} tensors across six causal 3D-convolution stages; {}. This validates checkpoint metadata only; CUDA encoder execution is not yet implemented.",
+        requirements.len(), dtypes.iter().map(|(kind,count)|format!("{kind}={count}")).collect::<Vec<_>>().join(", ")))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoVaeEncodeClip {
+    pub pixel_start: usize,
+    pub source_frames: usize,
+    pub padded_frames: usize,
+    pub latent_start: usize,
+    pub latent_frames: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoVaeEncodePlan {
+    pub input_frames: usize,
+    pub clip_length: usize,
+    pub token_drop: usize,
+    pub clips: Vec<VideoVaeEncodeClip>,
+    pub latent_frames_before_drop: usize,
+    pub latent_frames: usize,
+}
+
+/// Mirrors WanGP _encode: fixed 17-frame causal clips, repeat-last padding on
+/// the final clip, concatenate each five-frame latent result, then drop three
+/// trailing latent frames from the concatenated posterior moments.
+pub fn plan_video_vae_encode(pixel_frames: usize, config: &H3VisualVaeConfig) -> Result<VideoVaeEncodePlan> {
+    config.validate_supported()?;
+    if pixel_frames == 0 { return Err(anyhow!("video VAE encoder requires at least one input frame")); }
+    if config.clip_length == 0 { return Err(anyhow!("video VAE clip length must be nonzero")); }
+    let temporal_factor = config.temporal_downsample_factors.iter().try_fold(1usize, |value,factor| {
+        value.checked_mul(*factor).ok_or_else(||anyhow!("video VAE temporal compression overflow"))
+    })?;
+    let clip_latents = config.clip_length.checked_add(temporal_factor-1)
+        .ok_or_else(||anyhow!("video VAE clip latent geometry overflow"))? / temporal_factor;
+    let clip_count = pixel_frames.checked_add(config.clip_length-1)
+        .ok_or_else(||anyhow!("video VAE clip count overflow"))? / config.clip_length;
+    let before_drop = clip_count.checked_mul(clip_latents).ok_or_else(||anyhow!("video VAE latent frame count overflow"))?;
+    if before_drop <= config.token_drop { return Err(anyhow!("video VAE temporal token drop removes all encoded latent frames")); }
+    let mut clips = Vec::with_capacity(clip_count);
+    for index in 0..clip_count {
+        let start = index.checked_mul(config.clip_length).ok_or_else(||anyhow!("video VAE clip offset overflow"))?;
+        let source = (pixel_frames-start).min(config.clip_length);
+        clips.push(VideoVaeEncodeClip {
+            pixel_start: start,
+            source_frames: source,
+            padded_frames: config.clip_length,
+            latent_start: index*clip_latents,
+            latent_frames: clip_latents,
+        });
+    }
+    Ok(VideoVaeEncodePlan {
+        input_frames: pixel_frames,
+        clip_length: config.clip_length,
+        token_drop: config.token_drop,
+        clips,
+        latent_frames_before_drop: before_drop,
+        latent_frames: before_drop-config.token_drop,
+    })
+}
+
 /// Metadata-only preflight; it does not load payloads or claim decoder execution.
 pub fn validate_decoder_checkpoint(checkpoint: &MappedSafetensorsSet) -> Result<String> {
     let requirements = decoder_tensor_requirements();
@@ -762,6 +895,32 @@ mod tests {
 #[cfg(test)]
 mod video_vae_latent_layout_tests {
     use super::*;
+
+    #[test]
+    fn h3_encoder_schema_and_temporal_chunk_plan_match_upstream_geometry() {
+        let config = H3VisualVaeConfig {
+            in_channels:3, out_channels:3, latent_channels:24,
+            block_out_channels:vec![128,256,256,512,512,1024], layers_per_block:2,
+            spatial_downsample_factors:vec![2,2,2,2,1,1],
+            temporal_downsample_factors:vec![1,2,2,1,1,1],
+            norm_num_groups:32, norm_eps:1e-6, spatial_padding_mode:"reflect".into(),
+            decoder_num_layers:36, decoder_num_attention_heads:32, decoder_attention_head_dim:64,
+            decoder_num_register_tokens:4, decoder_ffn_mult:4, decoder_rope_theta:100.0,
+            decoder_rope_dim_ratio:0.75, decoder_norm_eps:1e-5, clip_length:17, token_drop:3,
+            latents_mean:vec![0.0;24], latents_std:vec![1.0;24],
+        };
+        let requirements=encoder_tensor_requirements(&config).unwrap();
+        assert!(requirements.iter().any(|r|r.name=="encoder.conv_in.weight"&&r.shape==vec![128,3,3,3,3]));
+        assert!(requirements.iter().any(|r|r.name=="encoder.down.5.block.1.conv2.weight"&&r.shape==vec![1024,1024,3,3,3]));
+        assert!(requirements.iter().any(|r|r.name=="quant_conv.weight"&&r.shape==vec![48,48,1,1,1]));
+        let plan=plan_video_vae_encode(22,&config).unwrap();
+        assert_eq!(plan.clips.len(),2);
+        assert_eq!(plan.clips[0].source_frames,17);
+        assert_eq!(plan.clips[1].source_frames,5);
+        assert_eq!(plan.clips[1].padded_frames,17);
+        assert_eq!(plan.latent_frames_before_drop,10);
+        assert_eq!(plan.latent_frames,7);
+    }
 
     #[test]
     fn denormalizes_video_latents_per_channel_before_vae_decode() {
