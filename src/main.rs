@@ -7,6 +7,7 @@ mod model;
 mod safetensors;
 mod native_cuda;
 pub mod audio_vae;
+pub mod video_vae;
 pub mod h3_projection;
 pub mod h3_inference;
 pub mod token_refiner;

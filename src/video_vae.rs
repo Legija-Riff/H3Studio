@@ -1,0 +1,234 @@
+//! MiniMax-H3 visual VAE decoder geometry ported from WanGP's
+//! MiniMaxH3VideoViTDecoder3d and AutoencoderKLMiniMaxH3._decode.
+//!
+//! This module owns the exact token, RoPE, temporal chunk and spatial tile
+//! geometry independently of GPU kernels. Decoder execution is built on top
+//! of these validated plans.
+use anyhow::{anyhow, Result};
+use crate::model::H3VisualVaeConfig;
+
+pub const H3_VIDEO_TILE_PIXELS: usize = 256;
+pub const H3_VIDEO_TILE_OVERLAP_PIXELS: usize = 64;
+pub const H3_VIDEO_PATCH_SIZE: usize = 16;
+pub const H3_VIDEO_PATCH_SIZE_T: usize = 4;
+pub const H3_VIDEO_DECODER_HIDDEN: usize = 2048;
+pub const H3_VIDEO_DECODER_HEADS: usize = 32;
+pub const H3_VIDEO_DECODER_HEAD_DIM: usize = 64;
+pub const H3_VIDEO_DECODER_FFN: usize = 8192;
+pub const H3_VIDEO_DECODER_LAYERS: usize = 36;
+pub const H3_VIDEO_DECODER_REGISTER_TOKENS: usize = 4;
+pub const H3_VIDEO_DECODER_ROPE_DIM: usize = 48;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoVaeTile {
+    pub pixel_y: usize, pub pixel_x: usize,
+    pub pixel_height: usize, pub pixel_width: usize,
+    pub latent_y: usize, pub latent_x: usize,
+    pub latent_height: usize, pub latent_width: usize,
+    pub overlap_y: usize, pub overlap_x: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoVaeTileGrid {
+    pub rows: Vec<VideoVaeTile>,
+    pub row_count: usize,
+    pub column_count: usize,
+    pub height_overlaps: Vec<usize>,
+    pub width_overlaps: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoVaeTemporalChunk {
+    pub latent_start: usize,
+    pub latent_count: usize,
+    pub keep_start: usize,
+    pub keep_end: usize,
+    pub overlap_start: usize,
+    pub overlap_end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoVaeDecodePlan {
+    pub latent_frames: usize, pub latent_height: usize, pub latent_width: usize,
+    pub output_frames: usize, pub output_height: usize, pub output_width: usize,
+    pub frame_pre_padding: usize, pub frame_overlap: usize,
+    pub tokens_per_chunk: usize, pub token_overlap: usize,
+    pub temporal_chunks: Vec<VideoVaeTemporalChunk>,
+    pub tiles: VideoVaeTileGrid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoVaeRopePosition { pub t: f32, pub h: f32, pub w: f32 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoVaeRopeAngles {
+    /// 24 frequencies: 8 for each of temporal, vertical and horizontal axes.
+    pub cos: [f32; 24],
+    pub sin: [f32; 24],
+}
+
+impl H3VisualVaeConfig {
+    pub fn decoder_spatial_compression(&self) -> usize { self.spatial_downsample_factors.iter().product() }
+    pub fn decoder_temporal_compression(&self) -> usize { self.temporal_downsample_factors.iter().product() }
+}
+
+impl VideoVaeTileGrid {
+    /// WanGP split geometry: 256px tiles, 64px minimum overlap, excess
+    /// distributed in whole 16px latent-aligned increments.
+    pub fn new(height: usize, width: usize, tile_size: usize, min_overlap: usize, alignment: usize) -> Result<Self> {
+        if height == 0 || width == 0 || tile_size == 0 || alignment == 0 || min_overlap >= tile_size {
+            return Err(anyhow!("invalid H3 VAE tile geometry"));
+        }
+        let (ys, yh, yo) = split_axis(height, tile_size, min_overlap, alignment)?;
+        let (xs, xw, xo) = split_axis(width, tile_size, min_overlap, alignment)?;
+        let mut rows = Vec::with_capacity(ys.len() * xs.len());
+        for (ri, (&py, &ph)) in ys.iter().zip(&yh).enumerate() {
+            for (ci, (&px, &pw)) in xs.iter().zip(&xw).enumerate() {
+                rows.push(VideoVaeTile {
+                    pixel_y: py, pixel_x: px, pixel_height: ph, pixel_width: pw,
+                    latent_y: py / alignment, latent_x: px / alignment,
+                    latent_height: ph / alignment, latent_width: pw / alignment,
+                    overlap_y: if ri == 0 { 0 } else { yo[ri - 1] },
+                    overlap_x: if ci == 0 { 0 } else { xo[ci - 1] },
+                });
+            }
+        }
+        Ok(Self { rows, row_count: ys.len(), column_count: xs.len(), height_overlaps: yo, width_overlaps: xo })
+    }
+}
+
+fn split_axis(length: usize, tile_size: usize, min_overlap: usize, alignment: usize) -> Result<(Vec<usize>, Vec<usize>, Vec<usize>)> {
+    if length <= tile_size { return Ok((vec![0], vec![length], Vec::new())); }
+    let mut count = length.div_ceil(tile_size);
+    loop {
+        let covered = tile_size.checked_mul(count).ok_or_else(|| anyhow!("tile extent overflow"))?;
+        let overlap = min_overlap.checked_mul(count - 1).ok_or_else(|| anyhow!("tile overlap overflow"))?;
+        if covered.saturating_sub(overlap) >= length { break; }
+        count = count.checked_add(1).ok_or_else(|| anyhow!("tile count overflow"))?;
+    }
+    let mut overlaps = vec![min_overlap; count - 1];
+    let remaining = tile_size * count - overlaps.iter().sum::<usize>() - length;
+    if remaining % alignment != 0 { return Err(anyhow!("H3 tile slack is not aligned to latent compression")); }
+    for i in 0..(remaining / alignment) { overlaps[i % (count - 1)] += alignment; }
+    let mut starts = Vec::with_capacity(count);
+    starts.push(0);
+    for overlap in &overlaps { starts.push(starts.last().copied().unwrap() + tile_size - overlap); }
+    Ok((starts, vec![tile_size; count], overlaps))
+}
+
+impl VideoVaeDecodePlan {
+    /// Build the exact temporal and spatial schedule for channel-first [24,T,H,W] latents.
+    pub fn new(config: &H3VisualVaeConfig, latent_frames: usize, latent_height: usize, latent_width: usize) -> Result<Self> {
+        config.validate_supported()?;
+        if latent_frames == 0 || latent_height == 0 || latent_width == 0 {
+            return Err(anyhow!("H3 video VAE latent dimensions must all be nonzero"));
+        }
+        let spatial = config.decoder_spatial_compression();
+        let temporal = config.decoder_temporal_compression();
+        if spatial != H3_VIDEO_PATCH_SIZE || temporal != H3_VIDEO_PATCH_SIZE_T {
+            return Err(anyhow!("H3 decoder patch geometry mismatch: spatial={spatial}, temporal={temporal}"));
+        }
+        let output_height = latent_height.checked_mul(spatial).ok_or_else(|| anyhow!("decoded height overflow"))?;
+        let output_width = latent_width.checked_mul(spatial).ok_or_else(|| anyhow!("decoded width overflow"))?;
+        let tiles = VideoVaeTileGrid::new(output_height, output_width, H3_VIDEO_TILE_PIXELS, H3_VIDEO_TILE_OVERLAP_PIXELS, spatial)?;
+
+        let tokens_per_chunk = config.clip_length.div_ceil(temporal);
+        let token_overlap = (tokens_per_chunk - config.token_drop % tokens_per_chunk) % tokens_per_chunk;
+        let frame_pre_padding = (temporal - config.clip_length % temporal) % temporal;
+        let frame_overlap = (token_overlap * temporal).saturating_sub(frame_pre_padding);
+        let (temporal_chunks, output_frames) = if latent_frames == 1 {
+            (Vec::new(), 1)
+        } else {
+            let padded_tokens = latent_frames.checked_add(config.token_drop).ok_or_else(|| anyhow!("temporal token count overflow"))?;
+            let pad_tokens = (tokens_per_chunk - padded_tokens % tokens_per_chunk) % tokens_per_chunk;
+            let padded_latents = latent_frames.checked_add(pad_tokens).ok_or_else(|| anyhow!("padded latent count overflow"))?;
+            let chunk_count = (padded_tokens + pad_tokens) / tokens_per_chunk - usize::from(config.token_drop > 0);
+            let intra_tail = config.clip_length % temporal;
+            let mut pad_frames = 0usize;
+            for k in 0..pad_tokens {
+                pad_frames += if intra_tail != 0 && (latent_frames + k) % tokens_per_chunk == 0 { intra_tail } else { temporal };
+            }
+            let frames = chunk_count.checked_mul(tokens_per_chunk * temporal - frame_pre_padding)
+                .and_then(|v| v.checked_add(frame_overlap)).and_then(|v| v.checked_sub(pad_frames))
+                .ok_or_else(|| anyhow!("decoded frame count underflow/overflow"))?;
+            let mut chunks = Vec::with_capacity(chunk_count);
+            for index in 0..chunk_count {
+                let start = index * tokens_per_chunk;
+                let count = (tokens_per_chunk + token_overlap).min(padded_latents.saturating_sub(start));
+                if count < tokens_per_chunk { return Err(anyhow!("temporal chunk is shorter than decoder patch window")); }
+                chunks.push(VideoVaeTemporalChunk {
+                    latent_start: start, latent_count: count,
+                    keep_start: frame_pre_padding, keep_end: tokens_per_chunk * temporal,
+                    overlap_start: tokens_per_chunk * temporal + frame_pre_padding,
+                    overlap_end: 2 * tokens_per_chunk * temporal,
+                });
+            }
+            (chunks, frames)
+        };
+        if output_frames == 0 { return Err(anyhow!("H3 decoder temporal geometry produced zero output frames")); }
+        Ok(Self { latent_frames, latent_height, latent_width, output_frames, output_height, output_width,
+            frame_pre_padding, frame_overlap, tokens_per_chunk, token_overlap, temporal_chunks, tiles })
+    }
+}
+
+impl VideoVaeRopePosition {
+    /// WanGP center-of-cell coordinates normalized independently to [-1, 1).
+    pub fn at(t: usize, h: usize, w: usize, frames: usize, height: usize, width: usize) -> Result<Self> {
+        if frames == 0 || height == 0 || width == 0 || t >= frames || h >= height || w >= width {
+            return Err(anyhow!("invalid H3 video RoPE grid coordinate"));
+        }
+        Ok(Self {
+            t: 2.0 * ((t as f32 + 0.5) / frames as f32) - 1.0,
+            h: 2.0 * ((h as f32 + 0.5) / height as f32) - 1.0,
+            w: 2.0 * ((w as f32 + 0.5) / width as f32) - 1.0,
+        })
+    }
+
+    /// 48 rotary channels: 8 frequencies per axis, theta=100, split-half RoPE.
+    pub fn angles(self, theta: f32) -> Result<VideoVaeRopeAngles> {
+        if !theta.is_finite() || theta <= 0.0 { return Err(anyhow!("RoPE theta must be finite and positive")); }
+        let mut angles = [0.0f32; 24];
+        for (axis, coordinate) in [self.t, self.h, self.w].iter().enumerate() {
+            for frequency in 0..8 {
+                angles[axis * 8 + frequency] = 2.0 * std::f32::consts::PI * coordinate / theta.powf(frequency as f32 / 8.0);
+            }
+        }
+        let mut cos = [0.0f32; 24];
+        let mut sin = [0.0f32; 24];
+        for i in 0..24 { cos[i] = angles[i].cos(); sin[i] = angles[i].sin(); }
+        Ok(VideoVaeRopeAngles { cos, sin })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tile_grid_matches_h3_256_64_geometry() {
+        let grid = VideoVaeTileGrid::new(480, 832, 256, 64, 16).unwrap();
+        assert_eq!((grid.row_count, grid.column_count), (3, 4));
+        assert_eq!(grid.height_overlaps, vec![144, 144]);
+        assert_eq!(grid.width_overlaps, vec![64, 64, 64]);
+        assert_eq!(grid.rows[0].latent_height, 16);
+        assert_eq!(grid.rows[0].latent_width, 16);
+    }
+
+    #[test]
+    fn tile_grid_keeps_single_tile_dimensions() {
+        let grid = VideoVaeTileGrid::new(240, 256, 256, 64, 16).unwrap();
+        assert_eq!((grid.row_count, grid.column_count), (1, 1));
+        assert_eq!((grid.rows[0].pixel_height, grid.rows[0].pixel_width), (240, 256));
+    }
+
+    #[test]
+    fn rotary_coordinates_use_cell_centers() {
+        let p = VideoVaeRopePosition::at(0, 0, 0, 5, 16, 16).unwrap();
+        assert!((p.t + 0.8).abs() < 1e-6);
+        assert!((p.h + 0.9375).abs() < 1e-6);
+        let a = p.angles(100.0).unwrap();
+        assert_eq!(a.cos.len(), 24);
+        assert_eq!(a.sin.len(), 24);
+        assert!((a.cos[0] - (2.0 * std::f32::consts::PI * p.t).cos()).abs() < 1e-6);
+    }
+}
