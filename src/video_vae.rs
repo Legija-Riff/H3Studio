@@ -204,6 +204,14 @@ pub fn run_video_decoder_transformer_cuda(cuda:&crate::native_cuda::NativeCuda,c
  let table_len=sequence.checked_mul(48).ok_or_else(||anyhow!("decoder RoPE table size overflow"))?;
  if cosine_values.len()!=table_len||sine_values.len()!=table_len{return Err(anyhow!("decoder RoPE tables must both have shape [sequence,48]"));}
  if cosine_values.iter().chain(sine_values).any(|v|!v.is_finite()){return Err(anyhow!("decoder RoPE tables contain non-finite values"));}
+ let _preflight=validate_decoder_checkpoint(checkpoint)?;
+ for layer in 0..H3_VIDEO_DECODER_LAYERS {
+  for suffix in ["attn.to_qkv.weight","attn.to_out.weight","ff.w1.weight","ff.w2.weight"] {
+   let name=format!("decoder.transformer_blocks.{layer}.{suffix}");
+   let info=checkpoint.tensor_info(&name).ok_or_else(||anyhow!("missing decoder projection {name}"))?;
+   if info.dtype=="I8" { return Err(anyhow!("decoder projection {name} uses INT8; this implementation supports BF16/F16/F32 decoder weights only")); }
+  }
+ }
  let ordinal=hidden.ordinal;
  let cosine=cuda.upload_f32_values(cosine_values,&[sequence as u64,48],ordinal,"video decoder RoPE cosine")?;
  let sine=cuda.upload_f32_values(sine_values,&[sequence as u64,48],ordinal,"video decoder RoPE sine")?;
