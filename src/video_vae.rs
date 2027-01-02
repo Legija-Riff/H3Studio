@@ -262,6 +262,78 @@ pub fn run_video_decoder_transformer_cuda(cuda:&crate::native_cuda::NativeCuda,c
  decoder_linear_with_bias(cuda,checkpoint,&normalized,sequence,2048,3072,"decoder.proj_out",ordinal)
 }
 
+
+/// Convert a checkpoint matrix-like tensor to BF16 while assigning the
+/// requested logical shape. Used for Conv3d 1x1x1 weights, whose safetensors
+/// shape is [out,in,1,1,1] but whose CUDA GEMM view is [out,in].
+fn upload_decoder_bf16_reshaped(cuda:&crate::native_cuda::NativeCuda,checkpoint:&MappedSafetensorsSet,name:&str,shape:Vec<u64>,ordinal:i32)->Result<crate::native_cuda::DeviceTensor>{
+ let info=checkpoint.tensor_info(name).ok_or_else(||anyhow!("missing decoder tensor {name}"))?;
+ let count=shape.iter().try_fold(1usize,|n,d|n.checked_mul(*d as usize)).ok_or_else(||anyhow!("{name} requested shape overflow"))?;
+ let source_count=info.shape.iter().try_fold(1usize,|n,d|n.checked_mul(*d as usize)).ok_or_else(||anyhow!("{name} checkpoint shape overflow"))?;
+ if source_count!=count{return Err(anyhow!("{name} has {} values, requested view requires {count}",source_count));}
+ let bytes=checkpoint.tensor_bytes(name)?;
+ let values=match info.dtype.as_str(){
+  "BF16"=>{if bytes.len()!=count*2{return Err(anyhow!("{name} BF16 payload length mismatch"));}bytes.chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>()},
+  "F16"=>{if bytes.len()!=count*2{return Err(anyhow!("{name} F16 payload length mismatch"));}bytes.chunks_exact(2).map(|b|crate::dtype::f32_to_bf16(crate::dtype::f16_to_f32(u16::from_le_bytes([b[0],b[1]])))).collect::<Vec<_>>()},
+  "F32"=>{if bytes.len()!=count*4{return Err(anyhow!("{name} F32 payload length mismatch"));}bytes.chunks_exact(4).map(|b|crate::dtype::f32_to_bf16(f32::from_le_bytes([b[0],b[1],b[2],b[3]]))).collect::<Vec<_>>()},
+  dtype=>return Err(anyhow!("{name} has unsupported dtype {dtype}; expected BF16/F16/F32")),
+ };
+ cuda.upload_bf16_values(&values,shape,ordinal,name)
+}
+
+/// Pack H3 latent storage [24,T,H,W] into the decoder's contiguous
+/// token-major [T*H*W,24] BF16 input layout.
+pub fn pack_video_vae_latent_channel_first(latent:&[f32],frames:usize,height:usize,width:usize)->Result<Vec<u16>>{
+ if frames==0||height==0||width==0{return Err(anyhow!("video latent dimensions must be nonzero"));}
+ let voxels=frames.checked_mul(height).and_then(|v|v.checked_mul(width)).ok_or_else(||anyhow!("video latent voxel count overflow"))?;
+ let expected=voxels.checked_mul(24).ok_or_else(||anyhow!("video latent element count overflow"))?;
+ if latent.len()!=expected{return Err(anyhow!("channel-first video latent has {} values, expected {expected}",latent.len()));}
+ if latent.iter().any(|v|!v.is_finite()){return Err(anyhow!("channel-first video latent contains non-finite values"));}
+ let mut packed=vec![0u16;expected];
+ for t in 0..frames{for y in 0..height{for x in 0..width{
+  let token=(t*height+y)*width+x;
+  for c in 0..24{let source=((c*frames+t)*height+y)*width+x;packed[token*24+c]=crate::dtype::f32_to_bf16(latent[source]);}
+ }}}
+ Ok(packed)
+}
+
+/// Decode one spatial/temporal tile through post-quant convolution, patch
+/// embedding, learned register-token append, all 36 transformer blocks and
+/// final patch projection. The latent tile is BF16 [frames*height*width,24].
+/// Returned pixels are FP32 channel-first [3,frames*4,height*16,width*16].
+///
+/// The caller owns temporal chunk scheduling, spatial tile overlap blending,
+/// and clip cross-fading; this function is the executable single-tile core.
+pub fn decode_video_vae_tile_cuda(cuda:&crate::native_cuda::NativeCuda,checkpoint:&MappedSafetensorsSet,latent:crate::native_cuda::DeviceTensor,frames:usize,height:usize,width:usize)->Result<Vec<f32>>{
+ use crate::native_cuda::DeviceElementType;
+ if frames==0||height==0||width==0{return Err(anyhow!("video VAE tile dimensions must be nonzero"));}
+ let patch_count=frames.checked_mul(height).and_then(|v|v.checked_mul(width)).ok_or_else(||anyhow!("video VAE tile token count overflow"))?;
+ if latent.shape!=vec![patch_count as u64,24]||latent.element_type!=DeviceElementType::Bf16{return Err(anyhow!("video VAE latent tile must be BF16 [frames*height*width,24]"));}
+ validate_decoder_checkpoint(checkpoint)?;
+ let ordinal=latent.ordinal;
+ // post_quant_conv is a 1x1x1 Conv3d, equivalent to a per-voxel 24->24 GEMM.
+ let post_weight=upload_decoder_bf16_reshaped(cuda,checkpoint,"post_quant_conv.weight",vec![24,24],ordinal)?;
+ let post_bias=cuda.upload_bf16_compatible_tensor(checkpoint,"post_quant_conv.bias",ordinal)?;
+ let post_quant=decoder_zero_bf16(cuda,vec![patch_count as u64,24],ordinal,"video VAE post-quant output")?;
+ cuda.run_linear_bf16(&latent,&post_weight,&post_quant,patch_count,24,24)?;
+ cuda.run_add_bias_bf16(&post_quant,&post_bias,patch_count,24)?;
+ drop(latent);drop(post_weight);drop(post_bias);
+ let patches=decoder_linear_with_bias(cuda,checkpoint,&post_quant,patch_count,24,2048,"decoder.x_embedder",ordinal)?;
+ drop(post_quant);
+ let registers=cuda.upload_bf16_compatible_tensor(checkpoint,"decoder.register_tokens",ordinal)?;
+ let sequence=patch_count.checked_add(H3_VIDEO_DECODER_REGISTER_TOKENS+1).ok_or_else(||anyhow!("video decoder sequence overflow"))?;
+ let hidden=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder tokens with suffix")?;
+ cuda.append_video_decoder_register_tokens_bf16(&patches,&registers,&hidden,patch_count,2048,H3_VIDEO_DECODER_REGISTER_TOKENS)?;
+ drop(patches);drop(registers);
+ let layout=VideoVaeDecoderLayout::new(frames,height,width)?;
+ let (cosine,sine)=layout.rotary_tables(100.0)?;
+ let projected=run_video_decoder_transformer_cuda(cuda,checkpoint,hidden,&cosine,&sine)?;
+ let decoded=cuda.download_bf16_as_f32(&projected)?;
+ let patch_values=patch_count.checked_mul(3072).ok_or_else(||anyhow!("video VAE decoded patch size overflow"))?;
+ if decoded.len()!=sequence*3072||patch_values>decoded.len(){return Err(anyhow!("video VAE decoder returned an unexpected patch projection size"));}
+ unpatchify_video_tokens(&decoded[..patch_values],1,frames,height,width)
+}
+
 impl H3VisualVaeConfig {
     pub fn decoder_spatial_compression(&self) -> usize { self.spatial_downsample_factors.iter().product() }
     pub fn decoder_temporal_compression(&self) -> usize { self.temporal_downsample_factors.iter().product() }
@@ -522,5 +594,30 @@ mod tests {
         assert_eq!(a.cos.len(), 24);
         assert_eq!(a.sin.len(), 24);
         assert!((a.cos[0] - (2.0 * std::f32::consts::PI * p.t).cos()).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod video_vae_latent_layout_tests {
+    use super::*;
+
+    #[test]
+    fn packs_channel_first_latents_into_token_major_bf16() {
+        let frames=1;let height=1;let width=2;
+        let mut input=vec![0.0f32;24*frames*height*width];
+        for c in 0..24 { input[c*2]=c as f32; input[c*2+1]=100.0+c as f32; }
+        let packed=pack_video_vae_latent_channel_first(&input,frames,height,width).unwrap();
+        assert_eq!(packed.len(),48);
+        for c in 0..24 {
+            assert_eq!(crate::dtype::bf16_to_f32(packed[c]),c as f32);
+            assert_eq!(crate::dtype::bf16_to_f32(packed[24+c]),100.0+c as f32);
+        }
+    }
+
+    #[test]
+    fn rejects_nonfinite_or_wrong_sized_latent_tiles() {
+        assert!(pack_video_vae_latent_channel_first(&[0.0;23],1,1,1).is_err());
+        let mut input=vec![0.0f32;24];input[7]=f32::NAN;
+        assert!(pack_video_vae_latent_channel_first(&input,1,1,1).is_err());
     }
 }

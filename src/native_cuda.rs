@@ -55,6 +55,7 @@ type RopeQwenBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mu
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionTiledBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type AppendVideoDecoderRegistersBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,i32,i32,i32)->i32;
 type RmsNormF32WeightBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,i32,i32,f32)->i32;
 type SwiGluGateValueBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,i32,i32)->i32;
 type LayerNormBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,f32)->i32;
@@ -363,6 +364,7 @@ pub struct NativeCuda {
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
     attention_tiled_bf16: AttentionTiledBf16,
+    append_video_decoder_registers_bf16: AppendVideoDecoderRegistersBf16,
     rmsnorm_bf16_f32weight: RmsNormF32WeightBf16,
     swiglu_gate_value_bf16: SwiGluGateValueBf16,
     layernorm_bf16: LayerNormBf16,
@@ -417,7 +419,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0017 {
+            if version != 0x0001_0018 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -450,6 +452,7 @@ impl NativeCuda {
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
             let attention_tiled_bf16: AttentionTiledBf16 = *library.get(b"h3_cuda_attention_tiled_bf16\0")?;
+            let append_video_decoder_registers_bf16: AppendVideoDecoderRegistersBf16 = *library.get(b"h3_cuda_append_video_decoder_registers_bf16\0")?;
             let rmsnorm_bf16_f32weight: RmsNormF32WeightBf16 = *library.get(b"h3_cuda_rmsnorm_bf16_f32weight\0")?;
             let swiglu_gate_value_bf16: SwiGluGateValueBf16 = *library.get(b"h3_cuda_swiglu_gate_value_bf16\0")?;
             let layernorm_bf16: LayerNormBf16 = *library.get(b"h3_cuda_layernorm_bf16\0")?;
@@ -471,7 +474,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.23\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.24\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -518,6 +521,7 @@ impl NativeCuda {
                 rope_3axis_bf16,
                 attention_reference_bf16,
                 attention_tiled_bf16,
+                append_video_decoder_registers_bf16,
                 rmsnorm_bf16_f32weight,
                 swiglu_gate_value_bf16,
                 layernorm_bf16,
@@ -1038,6 +1042,18 @@ impl NativeCuda {
 
 
 
+
+
+    /// Append learned register tokens and the zero class token after decoder patch tokens.
+    pub fn append_video_decoder_register_tokens_bf16(&self,patches:&DeviceTensor,registers:&DeviceTensor,output:&DeviceTensor,patch_tokens:usize,hidden:usize,register_tokens:usize)->Result<()>{
+        if patch_tokens==0||hidden==0||register_tokens==0||[patch_tokens,hidden,register_tokens].iter().any(|v|*v>i32::MAX as usize){return Err(anyhow!("invalid video decoder suffix dimensions"));}
+        let patch_bytes=patch_tokens.checked_mul(hidden).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("patch token buffer overflow"))?;
+        let register_bytes=register_tokens.checked_mul(hidden).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("register token buffer overflow"))?;
+        let output_bytes=(patch_tokens.checked_add(register_tokens).and_then(|n|n.checked_add(1)).and_then(|n|n.checked_mul(hidden)).and_then(|n|n.checked_mul(2))).ok_or_else(||anyhow!("decoder suffix output overflow"))?;
+        for (name,x,need) in [("patches",patches,patch_bytes),("registers",registers,register_bytes),("output",output,output_bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=patches.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("decoder suffix {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.append_video_decoder_registers_bf16)(patches.handle,registers.handle,output.handle,patch_tokens as i32,hidden as i32,register_tokens as i32)};
+        if status!=0{return Err(anyhow!("CUDA video decoder suffix append failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
 
     pub fn run_rmsnorm_bf16_f32weight(&self,input:&DeviceTensor,weight:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize,epsilon:f32)->Result<()>{
         if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize||!epsilon.is_finite()||epsilon<=0.0{return Err(anyhow!("invalid RMSNorm dimensions or epsilon"));}

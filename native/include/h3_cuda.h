@@ -75,6 +75,7 @@ H3_CUDA_API int h3_cuda_rope_3axis_bf16(void* input, void* positions, void* outp
 /* Correctness-first packed self-attention reference; optional float additive mask [tokens,tokens]. */
 H3_CUDA_API int h3_cuda_attention_reference_bf16(void* query, void* key, void* value, void* additive_mask, void* output, int tokens, int heads, float scale);
 H3_CUDA_API int h3_cuda_attention_tiled_bf16(void* query, void* key, void* value, void* additive_mask, void* output, int tokens, int heads, float scale);
+H3_CUDA_API int h3_cuda_append_video_decoder_registers_bf16(void* patches, void* registers, void* output, int patch_tokens, int hidden, int register_tokens);
 H3_CUDA_API int h3_cuda_rmsnorm_bf16_f32weight(void* input, void* weight_f32, void* output, int rows, int columns, float epsilon);
 H3_CUDA_API int h3_cuda_swiglu_gate_value_bf16(void* input, void* output, int rows, int columns);
 H3_CUDA_API int h3_cuda_layernorm_bf16(void* input, void* weight, void* bias, void* output, int rows, int columns, float epsilon);

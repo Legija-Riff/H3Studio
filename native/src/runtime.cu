@@ -36,6 +36,17 @@ __global__ void rope_qwen_bf16_kernel(const __nv_bfloat16* input,const float* co
 __global__ void swiglu_separate_bf16_kernel(const __nv_bfloat16* gate,const __nv_bfloat16* up,__nv_bfloat16* output,size_t elements){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=elements)return;const float g=__bfloat162float(gate[i]),u=__bfloat162float(up[i]);const float sigmoid=1.0f/(1.0f+expf(-g));output[i]=__float2bfloat16_rn(g*sigmoid*u);}
 __global__ void add_bias_bf16_kernel(__nv_bfloat16* output,const __nv_bfloat16* bias,size_t elements,int columns){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements)output[i]=__float2bfloat16_rn(__bfloat162float(output[i])+__bfloat162float(bias[i%static_cast<size_t>(columns)]));}
 
+
+__global__ void append_video_decoder_registers_bf16_kernel(const __nv_bfloat16* patches,const __nv_bfloat16* registers,__nv_bfloat16* output,size_t patch_tokens,int hidden,int register_tokens){
+ const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;
+ const size_t total=(patch_tokens+static_cast<size_t>(register_tokens)+1)*static_cast<size_t>(hidden);
+ if(i>=total)return;
+ const size_t row=i/static_cast<size_t>(hidden),col=i%static_cast<size_t>(hidden);
+ if(row<patch_tokens)output[i]=patches[i];
+ else if(row<patch_tokens+static_cast<size_t>(register_tokens))output[i]=registers[(row-patch_tokens)*static_cast<size_t>(hidden)+col];
+ else output[i]=__float2bfloat16_rn(0.0f);
+}
+
 __global__ void layernorm_bf16_kernel(const __nv_bfloat16* input,const float* weight,const float* bias,__nv_bfloat16* output,int columns,float epsilon){
  const int row=blockIdx.x,tid=threadIdx.x;__shared__ float sums[256];__shared__ float squares[256];
  float sum=0.0f,square=0.0f;
@@ -766,7 +777,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010017u;
+    return 0x00010018u;
 }
 
 int h3_cuda_rope_3axis_bf16(void* opaque_input, void* opaque_positions, void* opaque_output, int tokens, int heads, float theta) {
@@ -1126,6 +1137,18 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
 
 
 
+
+
+int h3_cuda_append_video_decoder_registers_bf16(void* ip,void* ir,void* io,int patch_tokens,int hidden,int register_tokens){
+ auto*p=static_cast<DeviceBuffer*>(ip);auto*r=static_cast<DeviceBuffer*>(ir);auto*out=static_cast<DeviceBuffer*>(io);
+ if(!p||!r||!out||patch_tokens<=0||hidden<=0||register_tokens<=0){last_error="invalid video decoder suffix arguments";return -1;}
+ const size_t patch_bytes=static_cast<size_t>(patch_tokens)*hidden*sizeof(uint16_t),register_bytes=static_cast<size_t>(register_tokens)*hidden*sizeof(uint16_t),output_bytes=(static_cast<size_t>(patch_tokens)+register_tokens+1)*hidden*sizeof(uint16_t);
+ if(p->ordinal!=r->ordinal||p->ordinal!=out->ordinal||p->bytes<patch_bytes||r->bytes<register_bytes||out->bytes<output_bytes){last_error="video decoder suffix buffers have invalid device or capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(p->ordinal),"cudaSetDevice(video decoder suffix)"))return e;
+ const size_t elements=output_bytes/sizeof(uint16_t);constexpr int threads=256;
+ append_video_decoder_registers_bf16_kernel<<<static_cast<unsigned int>((elements+threads-1)/threads),threads>>>(static_cast<const __nv_bfloat16*>(p->data),static_cast<const __nv_bfloat16*>(r->data),static_cast<__nv_bfloat16*>(out->data),patch_tokens,hidden,register_tokens);
+ if(const int e=fail_cuda(cudaGetLastError(),"video decoder suffix launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"video decoder suffix synchronize"))return e;last_error.clear();return 0;
+}
 
 int h3_cuda_rmsnorm_bf16_f32weight(void* oi,void* ow,void* oo,int rows,int columns,float epsilon){
  auto*in=static_cast<DeviceBuffer*>(oi);auto*w=static_cast<DeviceBuffer*>(ow);auto*out=static_cast<DeviceBuffer*>(oo);
