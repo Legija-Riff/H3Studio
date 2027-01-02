@@ -55,6 +55,10 @@ type RopeQwenBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mu
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionTiledBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type SplitQkvInterleavedHdBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32)->i32;
+type RopeTablesBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32,i32)->i32;
+type AttentionTiledHd64Bf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,f32)->i32;
+type ScaledResidualBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32)->i32;
 type SplitQkvInterleavedBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32) -> i32;
 type SplitQkvStackedBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32) -> i32;
 type ResidualAddBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32) -> i32;
@@ -356,6 +360,10 @@ pub struct NativeCuda {
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
     attention_tiled_bf16: AttentionTiledBf16,
+    split_qkv_interleaved_hd_bf16: SplitQkvInterleavedHdBf16,
+    rope_tables_bf16: RopeTablesBf16,
+    attention_tiled_hd64_bf16: AttentionTiledHd64Bf16,
+    scaled_residual_bf16: ScaledResidualBf16,
     split_qkv_interleaved_bf16: SplitQkvInterleavedBf16,
     split_qkv_stacked_bf16: SplitQkvStackedBf16,
     residual_add_bf16: ResidualAddBf16,
@@ -403,7 +411,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0013 {
+            if version != 0x0001_0014 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -436,6 +444,10 @@ impl NativeCuda {
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
             let attention_tiled_bf16: AttentionTiledBf16 = *library.get(b"h3_cuda_attention_tiled_bf16\0")?;
+            let split_qkv_interleaved_hd_bf16: SplitQkvInterleavedHdBf16 = *library.get(b"h3_cuda_split_qkv_interleaved_hd_bf16\0")?;
+            let rope_tables_bf16: RopeTablesBf16 = *library.get(b"h3_cuda_rope_tables_bf16\0")?;
+            let attention_tiled_hd64_bf16: AttentionTiledHd64Bf16 = *library.get(b"h3_cuda_attention_tiled_hd64_bf16\0")?;
+            let scaled_residual_bf16: ScaledResidualBf16 = *library.get(b"h3_cuda_scaled_residual_bf16\0")?;
             let split_qkv_interleaved_bf16: SplitQkvInterleavedBf16 = *library.get(b"h3_cuda_split_qkv_interleaved_bf16\0")?;
             let split_qkv_stacked_bf16: SplitQkvStackedBf16 = *library.get(b"h3_cuda_split_qkv_stacked_bf16\0")?;
             let residual_add_bf16: ResidualAddBf16 = *library.get(b"h3_cuda_residual_add_bf16\0")?;
@@ -450,7 +462,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.19\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.20\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -497,6 +509,10 @@ impl NativeCuda {
                 rope_3axis_bf16,
                 attention_reference_bf16,
                 attention_tiled_bf16,
+                split_qkv_interleaved_hd_bf16,
+                rope_tables_bf16,
+                attention_tiled_hd64_bf16,
+                scaled_residual_bf16,
                 split_qkv_interleaved_bf16,
                 split_qkv_stacked_bf16,
                 residual_add_bf16,
@@ -1007,6 +1023,43 @@ impl NativeCuda {
         let status=unsafe{(self.rmsnorm_bf16)(input.handle,weight.handle,output.handle,rows as i32,columns as i32,epsilon)};
         if status!=0{return Err(anyhow!("CUDA RMSNorm failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
+
+    /// Split MiniMax-H3 video decoder's interleaved [token, head, QKV, 64] projection.
+    pub fn split_qkv_interleaved_head_dim_bf16(&self,fused:&DeviceTensor,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,tokens:usize,heads:usize,head_dim:usize)->Result<()>{
+        if tokens==0||heads==0||head_dim==0||head_dim>128||tokens>i32::MAX as usize||heads>i32::MAX as usize||head_dim>i32::MAX as usize{return Err(anyhow!("invalid variable-width QKV dimensions"));}
+        let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(head_dim)).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("variable-width QKV size overflow"))?;
+        for (name,x,need) in [("fused",fused,bytes.checked_mul(3).ok_or_else(||anyhow!("fused QKV size overflow"))?),("Q",q,bytes),("K",k,bytes),("V",v,bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=fused.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("variable-width QKV {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.split_qkv_interleaved_hd_bf16)(fused.handle,q.handle,k.handle,v.handle,tokens as i32,heads as i32,head_dim as i32)};
+        if status!=0{return Err(anyhow!("CUDA variable-width QKV split failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    /// Apply split-half RoPE tables to the first rotary_dim channels of each BF16 head.
+    pub fn run_rope_tables_bf16(&self,input:&DeviceTensor,cosine:&DeviceTensor,sine:&DeviceTensor,output:&DeviceTensor,tokens:usize,heads:usize,head_dim:usize,rotary_dim:usize)->Result<()>{
+        if tokens==0||heads==0||head_dim==0||rotary_dim==0||rotary_dim>head_dim||rotary_dim%2!=0||[tokens,heads,head_dim,rotary_dim].iter().any(|v|*v>i32::MAX as usize){return Err(anyhow!("invalid table RoPE dimensions"));}
+        let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(head_dim)).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("RoPE tensor size overflow"))?;
+        let table_bytes=tokens.checked_mul(rotary_dim).and_then(|n|n.checked_mul(4)).ok_or_else(||anyhow!("RoPE table size overflow"))?;
+        for (name,x,need,kind) in [("input",input,bytes,DeviceElementType::Bf16),("output",output,bytes,DeviceElementType::Bf16),("cosine",cosine,table_bytes,DeviceElementType::F32),("sine",sine,table_bytes,DeviceElementType::F32)]{if x.element_type!=kind||x.ordinal!=input.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("RoPE {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.rope_tables_bf16)(input.handle,cosine.handle,sine.handle,output.handle,tokens as i32,heads as i32,head_dim as i32,rotary_dim as i32)};
+        if status!=0{return Err(anyhow!("CUDA table RoPE failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    /// Full bidirectional self-attention for MiniMax-H3's 32 x 64 video decoder heads.
+    pub fn run_attention_tiled_head_dim64_bf16(&self,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,mask:Option<&DeviceTensor>,out:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
+        if tokens==0||heads==0||tokens>i32::MAX as usize||heads>i32::MAX as usize||tokens.checked_mul(heads).is_none_or(|n|n>i32::MAX as usize){return Err(anyhow!("invalid head-dim-64 attention dimensions"));}
+        let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(128)).ok_or_else(||anyhow!("head-dim-64 attention size overflow"))?;
+        for (name,x) in [("Q",q),("K",k),("V",v),("output",out)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=q.ordinal||x.bytes<bytes||x.handle.is_null(){return Err(anyhow!("head-dim-64 attention {name} has invalid dtype, device or capacity"));}}
+        if let Some(m)=mask{let need=tokens.checked_mul(tokens).and_then(|n|n.checked_mul(4)).ok_or_else(||anyhow!("attention mask size overflow"))?;if m.element_type!=DeviceElementType::F32||m.ordinal!=q.ordinal||m.bytes<need||m.handle.is_null(){return Err(anyhow!("head-dim-64 attention mask has invalid dtype, device or capacity"));}}
+        let mask_handle=mask.map_or(std::ptr::null_mut(),|m|m.handle);
+        let status=unsafe{(self.attention_tiled_hd64_bf16)(q.handle,k.handle,v.handle,mask_handle,out.handle,tokens as i32,heads as i32,1.0f32/8.0f32)};
+        if status!=0{return Err(anyhow!("CUDA head-dim-64 tiled attention failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+    /// Residual update: output = residual + update * per-channel_scale.
+    pub fn run_scaled_residual_bf16(&self,residual:&DeviceTensor,update:&DeviceTensor,scale:&DeviceTensor,output:&DeviceTensor,tokens:usize,hidden:usize)->Result<()>{
+        if tokens==0||hidden==0||tokens>i32::MAX as usize||hidden>i32::MAX as usize{return Err(anyhow!("invalid scaled residual dimensions"));}
+        let bytes=tokens.checked_mul(hidden).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("scaled residual size overflow"))?;
+        for (name,x,need) in [("residual",residual,bytes),("update",update,bytes),("scale",scale,hidden*2),("output",output,bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=residual.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("scaled residual {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.scaled_residual_bf16)(residual.handle,update.handle,scale.handle,output.handle,tokens as i32,hidden as i32)};
+        if status!=0{return Err(anyhow!("CUDA scaled residual failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+
     pub fn split_qkv_interleaved_bf16(&self,fused:&DeviceTensor,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,tokens:usize,heads:usize)->Result<()>{
         if tokens==0||heads==0||tokens>i32::MAX as usize||heads>i32::MAX as usize{return Err(anyhow!("invalid interleaved QKV dimensions"));}
         let bytes=tokens.checked_mul(heads).and_then(|n|n.checked_mul(256)).ok_or_else(||anyhow!("QKV size overflow"))?;

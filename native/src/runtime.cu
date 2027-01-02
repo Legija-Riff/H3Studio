@@ -158,6 +158,51 @@ __global__ void attention_tiled_bf16_kernel(const __nv_bfloat16* query,const __n
  const float denominator=running_sum_shared;output[qo+tid]=__float2bfloat16_rn(denominator>0.0f?accumulated/denominator:0.0f);
 }
 
+
+__global__ void split_qkv_interleaved_hd_bf16_kernel(const __nv_bfloat16* fused,__nv_bfloat16* q,__nv_bfloat16* k,__nv_bfloat16* v,size_t n,int heads,int head_dim){
+ const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;
+ const size_t token=i/(static_cast<size_t>(heads)*head_dim),within=i%(static_cast<size_t>(heads)*head_dim),head=within/head_dim,channel=within%head_dim;
+ const size_t src=token*static_cast<size_t>(heads)*3*head_dim+head*3*head_dim+channel;
+ q[i]=fused[src];k[i]=fused[src+head_dim];v[i]=fused[src+2*head_dim];
+}
+__global__ void rope_tables_bf16_kernel(const __nv_bfloat16* input,const float* cosine,const float* sine,__nv_bfloat16* output,size_t elements,int heads,int head_dim,int rotary_dim){
+ const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=elements)return;
+ const int channel=static_cast<int>(i%head_dim);const size_t token=i/(static_cast<size_t>(heads)*head_dim);
+ if(channel>=rotary_dim){output[i]=input[i];return;}
+ const int half=rotary_dim/2;if(channel>=half)return;
+ const size_t table=token*rotary_dim+channel;const size_t partner=i+half;
+ const float x=__bfloat162float(input[i]),y=__bfloat162float(input[partner]),c=cosine[table],s=sine[table];
+ output[i]=__float2bfloat16_rn(x*c-y*s);output[partner]=__float2bfloat16_rn(y*c+x*s);
+}
+__global__ void attention_tiled_hd64_bf16_kernel(const __nv_bfloat16* query,const __nv_bfloat16* key,const __nv_bfloat16* value,const float* additive_mask,__nv_bfloat16* output,int tokens,int heads,float scale){
+ constexpr int TILE=64;__shared__ float scores[TILE];__shared__ float running_max_shared,running_sum_shared,rescale_shared;
+ const int qt=static_cast<int>(blockIdx.x)/heads,head=static_cast<int>(blockIdx.x)%heads,tid=static_cast<int>(threadIdx.x);
+ const size_t ho=static_cast<size_t>(head)*64,qo=static_cast<size_t>(qt)*heads*64+ho;float accumulated=0.0f;
+ if(tid==0){running_max_shared=-FLT_MAX;running_sum_shared=0.0f;}__syncthreads();
+ for(int base=0;base<tokens;base+=TILE){
+  const int kt=base+tid;
+  if(kt<tokens){const size_t ko=static_cast<size_t>(kt)*heads*64+ho;float dot=0.0f;
+   #pragma unroll 4
+   for(int c=0;c<64;++c)dot=fmaf(__bfloat162float(query[qo+c]),__bfloat162float(key[ko+c]),dot);
+   float score=dot*scale;if(additive_mask)score+=additive_mask[static_cast<size_t>(qt)*tokens+kt];scores[tid]=score;
+  }else scores[tid]=-FLT_MAX;
+  __syncthreads();
+  if(tid==0){float tile_max=-FLT_MAX;for(int i=0;i<TILE;++i)tile_max=fmaxf(tile_max,scores[i]);
+   if(tile_max==-FLT_MAX)rescale_shared=1.0f;
+   else{const float next_max=fmaxf(running_max_shared,tile_max);const float old_scale=running_sum_shared>0.0f?expf(running_max_shared-next_max):0.0f;float tile_sum=0.0f;
+    for(int i=0;i<TILE;++i){scores[i]=scores[i]==-FLT_MAX?0.0f:expf(scores[i]-next_max);tile_sum+=scores[i];}
+    running_sum_shared=running_sum_shared*old_scale+tile_sum;running_max_shared=next_max;rescale_shared=old_scale;}
+  }
+  __syncthreads();float tile_value=0.0f;
+  for(int i=0;i<TILE;++i){const int token=base+i;if(token<tokens&&scores[i]!=0.0f){const size_t vo=static_cast<size_t>(token)*heads*64+ho+tid;tile_value=fmaf(scores[i],__bfloat162float(value[vo]),tile_value);}}
+  accumulated=accumulated*rescale_shared+tile_value;__syncthreads();
+ }
+ const float denominator=running_sum_shared;output[qo+tid]=__float2bfloat16_rn(denominator>0.0f?accumulated/denominator:0.0f);
+}
+__global__ void scaled_residual_bf16_kernel(const __nv_bfloat16* residual,const __nv_bfloat16* update,const __nv_bfloat16* scale,__nv_bfloat16* output,size_t elements,int hidden){
+ const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements){const float a=__bfloat162float(residual[i]),b=__bfloat162float(update[i]),s=__bfloat162float(scale[i%hidden]);output[i]=__float2bfloat16_rn(a+b*s);}
+}
+
 __global__ void split_qkv_interleaved_bf16_kernel(const __nv_bfloat16* fused,__nv_bfloat16* q,__nv_bfloat16* k,__nv_bfloat16* v,size_t n,int heads){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;const size_t token=i/(static_cast<size_t>(heads)*128),within=i%(static_cast<size_t>(heads)*128),head=within/128,channel=within%128;const size_t src=token*static_cast<size_t>(heads)*384+head*384+channel;q[i]=fused[src];k[i]=fused[src+128];v[i]=fused[src+256];}
 __global__ void split_qkv_stacked_bf16_kernel(const __nv_bfloat16* fused,__nv_bfloat16* q,__nv_bfloat16* k,__nv_bfloat16* v,size_t n,int heads){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;const size_t token=i/(static_cast<size_t>(heads)*128),within=i%(static_cast<size_t>(heads)*128),base=token*static_cast<size_t>(heads)*384+within;q[i]=fused[base];k[i]=fused[base+static_cast<size_t>(heads)*128];v[i]=fused[base+static_cast<size_t>(heads)*256];}
 __global__ void residual_add_bf16_kernel(const __nv_bfloat16* a,const __nv_bfloat16* b,__nv_bfloat16* out,size_t n){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<n)out[i]=__float2bfloat16_rn(__bfloat162float(a[i])+__bfloat162float(b[i]));}
@@ -691,7 +736,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010013u;
+    return 0x00010014u;
 }
 
 int h3_cuda_rope_3axis_bf16(void* opaque_input, void* opaque_positions, void* opaque_output, int tokens, int heads, float theta) {
@@ -1046,6 +1091,45 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     cleanup();
     last_error.clear();
     return 0;
+}
+
+
+int h3_cuda_split_qkv_interleaved_hd_bf16(void* of,void* oq,void* ok,void* ov,int tokens,int heads,int head_dim){
+ auto*f=static_cast<DeviceBuffer*>(of);auto*q=static_cast<DeviceBuffer*>(oq);auto*k=static_cast<DeviceBuffer*>(ok);auto*v=static_cast<DeviceBuffer*>(ov);
+ if(!f||!q||!k||!v||tokens<=0||heads<=0||head_dim<=0||head_dim>128){last_error="invalid variable-width interleaved QKV arguments";return -1;}
+ const size_t n=static_cast<size_t>(tokens)*heads*head_dim,bytes=n*sizeof(uint16_t);
+ if(f->ordinal!=q->ordinal||f->ordinal!=k->ordinal||f->ordinal!=v->ordinal||f->bytes<3*bytes||q->bytes<bytes||k->bytes<bytes||v->bytes<bytes){last_error="variable-width QKV buffers have invalid device or capacity";return -1;}
+ if(f->data==q->data||f->data==k->data||f->data==v->data||q->data==k->data||q->data==v->data||k->data==v->data){last_error="variable-width QKV buffers must not alias";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(f->ordinal),"cudaSetDevice"))return e;constexpr int threads=256;
+ split_qkv_interleaved_hd_bf16_kernel<<<static_cast<unsigned int>((n+threads-1)/threads),threads>>>(static_cast<const __nv_bfloat16*>(f->data),static_cast<__nv_bfloat16*>(q->data),static_cast<__nv_bfloat16*>(k->data),static_cast<__nv_bfloat16*>(v->data),n,heads,head_dim);
+ if(const int e=fail_cuda(cudaGetLastError(),"variable-width QKV launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"variable-width QKV synchronize"))return e;last_error.clear();return 0;
+}
+int h3_cuda_rope_tables_bf16(void* oi,void* oc,void* os,void* oo,int tokens,int heads,int head_dim,int rotary_dim){
+ auto*in=static_cast<DeviceBuffer*>(oi);auto*c=static_cast<DeviceBuffer*>(oc);auto*s=static_cast<DeviceBuffer*>(os);auto*out=static_cast<DeviceBuffer*>(oo);
+ if(!in||!c||!s||!out||tokens<=0||heads<=0||head_dim<=0||rotary_dim<=0||rotary_dim>head_dim||(rotary_dim&1)){last_error="invalid table RoPE arguments";return -1;}
+ const size_t elements=static_cast<size_t>(tokens)*heads*head_dim,bytes=elements*sizeof(uint16_t),table_bytes=static_cast<size_t>(tokens)*rotary_dim*sizeof(float);
+ if(in->ordinal!=c->ordinal||in->ordinal!=s->ordinal||in->ordinal!=out->ordinal||in->bytes<bytes||out->bytes<bytes||c->bytes<table_bytes||s->bytes<table_bytes||in->data==out->data){last_error="table RoPE buffers have invalid device, capacity or aliasing";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(in->ordinal),"cudaSetDevice(RoPE tables)"))return e;constexpr int threads=256;
+ rope_tables_bf16_kernel<<<static_cast<unsigned int>((elements+threads-1)/threads),threads>>>(static_cast<const __nv_bfloat16*>(in->data),static_cast<const float*>(c->data),static_cast<const float*>(s->data),static_cast<__nv_bfloat16*>(out->data),elements,heads,head_dim,rotary_dim);
+ if(const int e=fail_cuda(cudaGetLastError(),"table RoPE launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"table RoPE synchronize"))return e;last_error.clear();return 0;
+}
+int h3_cuda_attention_tiled_hd64_bf16(void* oq,void* ok,void* ov,void* om,void* oo,int tokens,int heads,float scale){
+ auto*q=static_cast<DeviceBuffer*>(oq);auto*k=static_cast<DeviceBuffer*>(ok);auto*v=static_cast<DeviceBuffer*>(ov);auto*m=static_cast<DeviceBuffer*>(om);auto*out=static_cast<DeviceBuffer*>(oo);
+ if(!q||!k||!v||!out||tokens<=0||heads<=0||!std::isfinite(scale)||scale<=0.0f){last_error="invalid head-dim-64 attention arguments";return -1;}
+ const size_t bytes=static_cast<size_t>(tokens)*heads*64*sizeof(uint16_t),mask_bytes=static_cast<size_t>(tokens)*tokens*sizeof(float);
+ if(q->ordinal!=k->ordinal||q->ordinal!=v->ordinal||q->ordinal!=out->ordinal||(m&&m->ordinal!=q->ordinal)||q->bytes<bytes||k->bytes<bytes||v->bytes<bytes||out->bytes<bytes||(m&&m->bytes<mask_bytes)){last_error="head-dim-64 attention buffers have invalid device or capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(q->ordinal),"cudaSetDevice(attention64)"))return e;
+ attention_tiled_hd64_bf16_kernel<<<static_cast<unsigned int>(tokens*heads),64>>>(static_cast<const __nv_bfloat16*>(q->data),static_cast<const __nv_bfloat16*>(k->data),static_cast<const __nv_bfloat16*>(v->data),m?static_cast<const float*>(m->data):nullptr,static_cast<__nv_bfloat16*>(out->data),tokens,heads,scale);
+ if(const int e=fail_cuda(cudaGetLastError(),"head-dim-64 attention launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"head-dim-64 attention synchronize"))return e;last_error.clear();return 0;
+}
+int h3_cuda_scaled_residual_bf16(void* orr,void* ou,void* os,void* oo,int tokens,int hidden){
+ auto*r=static_cast<DeviceBuffer*>(orr);auto*u=static_cast<DeviceBuffer*>(ou);auto*s=static_cast<DeviceBuffer*>(os);auto*out=static_cast<DeviceBuffer*>(oo);
+ if(!r||!u||!s||!out||tokens<=0||hidden<=0){last_error="invalid scaled residual arguments";return -1;}
+ const size_t elements=static_cast<size_t>(tokens)*hidden,bytes=elements*sizeof(uint16_t);
+ if(r->ordinal!=u->ordinal||r->ordinal!=s->ordinal||r->ordinal!=out->ordinal||r->bytes<bytes||u->bytes<bytes||s->bytes<static_cast<size_t>(hidden)*2||out->bytes<bytes){last_error="scaled residual buffers have invalid device or capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(r->ordinal),"cudaSetDevice(scaled residual)"))return e;constexpr int threads=256;
+ scaled_residual_bf16_kernel<<<static_cast<unsigned int>((elements+threads-1)/threads),threads>>>(static_cast<const __nv_bfloat16*>(r->data),static_cast<const __nv_bfloat16*>(u->data),static_cast<const __nv_bfloat16*>(s->data),static_cast<__nv_bfloat16*>(out->data),elements,hidden);
+ if(const int e=fail_cuda(cudaGetLastError(),"scaled residual launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"scaled residual synchronize"))return e;last_error.clear();return 0;
 }
 
 int h3_cuda_split_qkv_interleaved_bf16(void* of,void* oq,void* ok,void* ov,int tokens,int heads){

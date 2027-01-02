@@ -75,6 +75,10 @@ H3_CUDA_API int h3_cuda_rope_3axis_bf16(void* input, void* positions, void* outp
 /* Correctness-first packed self-attention reference; optional float additive mask [tokens,tokens]. */
 H3_CUDA_API int h3_cuda_attention_reference_bf16(void* query, void* key, void* value, void* additive_mask, void* output, int tokens, int heads, float scale);
 H3_CUDA_API int h3_cuda_attention_tiled_bf16(void* query, void* key, void* value, void* additive_mask, void* output, int tokens, int heads, float scale);
+H3_CUDA_API int h3_cuda_split_qkv_interleaved_hd_bf16(void* fused, void* query, void* key, void* value, int tokens, int heads, int head_dim);
+H3_CUDA_API int h3_cuda_rope_tables_bf16(void* input, void* cosine_f32, void* sine_f32, void* output, int tokens, int heads, int head_dim, int rotary_dim);
+H3_CUDA_API int h3_cuda_attention_tiled_hd64_bf16(void* query, void* key, void* value, void* additive_mask, void* output, int tokens, int heads, float scale);
+H3_CUDA_API int h3_cuda_scaled_residual_bf16(void* residual, void* update, void* scale, void* output, int tokens, int hidden);
 H3_CUDA_API int h3_cuda_split_qkv_interleaved_bf16(void* fused, void* query, void* key, void* value, int tokens, int heads);
 H3_CUDA_API int h3_cuda_split_qkv_stacked_bf16(void* fused, void* query, void* key, void* value, int tokens, int heads);
 H3_CUDA_API int h3_cuda_residual_add_bf16(void* residual, void* update, void* output, int elements);
