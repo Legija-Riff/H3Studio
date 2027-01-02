@@ -694,7 +694,6 @@ uint32_t h3_cuda_abi_version(void) {
     return 0x00010013u;
 }
 
-}
 int h3_cuda_rope_3axis_bf16(void* opaque_input, void* opaque_positions, void* opaque_output, int tokens, int heads, float theta) {
     auto* input = static_cast<DeviceBuffer*>(opaque_input);
     auto* positions = static_cast<DeviceBuffer*>(opaque_positions);
