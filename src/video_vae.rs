@@ -6,6 +6,7 @@
 //! of these validated plans.
 use anyhow::{anyhow, Result};
 use crate::model::H3VisualVaeConfig;
+use crate::safetensors::MappedSafetensorsSet;
 
 pub const H3_VIDEO_TILE_PIXELS: usize = 256;
 pub const H3_VIDEO_TILE_OVERLAP_PIXELS: usize = 64;
@@ -67,7 +68,98 @@ pub struct VideoVaeRopeAngles {
     pub sin: [f32; 24],
 }
 
-impl H3VisualVaeConfig {
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoVaeTensorRequirement {
+    pub name: String,
+    pub shape: Vec<u64>,
+    pub role: &'static str,
+}
+
+/// Full tensor schema for the 36-layer H3 visual ViT decoder and post-quant convolution.
+pub fn decoder_tensor_requirements() -> Vec<VideoVaeTensorRequirement> {
+    let mut r = Vec::with_capacity(441);
+    let mut add = |name: String, shape: Vec<u64>, role: &'static str| r.push(VideoVaeTensorRequirement { name, shape, role });
+    add("post_quant_conv.weight".into(), vec![24,24,1,1,1], "post-quant convolution");
+    add("post_quant_conv.bias".into(), vec![24], "post-quant convolution bias");
+    add("decoder.x_embedder.weight".into(), vec![2048,24], "latent embedding");
+    add("decoder.x_embedder.bias".into(), vec![2048], "latent embedding bias");
+    add("decoder.register_tokens".into(), vec![1,4,2048], "register tokens");
+    add("decoder.norm_out.weight".into(), vec![2048], "output LayerNorm scale");
+    add("decoder.norm_out.bias".into(), vec![2048], "output LayerNorm bias");
+    add("decoder.proj_out.weight".into(), vec![3072,2048], "patch output projection");
+    add("decoder.proj_out.bias".into(), vec![3072], "patch output bias");
+    for i in 0..36 {
+        let p = format!("decoder.transformer_blocks.{i}");
+        add(format!("{p}.norm1.weight"), vec![2048], "attention RMSNorm");
+        add(format!("{p}.attn.to_qkv.weight"), vec![6144,2048], "fused QKV");
+        add(format!("{p}.attn.to_qkv.bias"), vec![6144], "fused QKV bias");
+        add(format!("{p}.attn.to_out.weight"), vec![2048,2048], "attention output");
+        add(format!("{p}.attn.to_out.bias"), vec![2048], "attention output bias");
+        add(format!("{p}.scale1"), vec![2048], "attention residual scale");
+        add(format!("{p}.norm2.weight"), vec![2048], "FFN RMSNorm");
+        add(format!("{p}.ff.w1.weight"), vec![16384,2048], "SwiGLU expansion");
+        add(format!("{p}.ff.w1.bias"), vec![16384], "SwiGLU expansion bias");
+        add(format!("{p}.ff.w2.weight"), vec![2048,8192], "SwiGLU contraction");
+        add(format!("{p}.ff.w2.bias"), vec![2048], "SwiGLU contraction bias");
+        add(format!("{p}.scale2"), vec![2048], "FFN residual scale");
+    }
+    r
+}
+
+/// Metadata-only preflight; it does not load payloads or claim decoder execution.
+pub fn validate_decoder_checkpoint(checkpoint: &MappedSafetensorsSet) -> Result<String> {
+    let requirements = decoder_tensor_requirements();
+    let mut errors = Vec::new();
+    let mut missing = 0usize;
+    let mut dtypes = std::collections::BTreeMap::<String,usize>::new();
+    for r in &requirements {
+        match checkpoint.tensor_info(&r.name) {
+            None => { missing += 1; errors.push(format!("missing {}", r.name)); }
+            Some(info) => {
+                if info.shape != r.shape { errors.push(format!("{} shape {:?}, expected {:?}", r.name, info.shape, r.shape)); }
+                if !matches!(info.dtype.as_str(), "F32" | "F16" | "BF16" | "I8") {
+                    errors.push(format!("{} unsupported dtype {}", r.name, info.dtype));
+                }
+                *dtypes.entry(info.dtype.clone()).or_default() += 1;
+                if info.dtype == "I8" && r.name.ends_with(".weight") {
+                    let scale = format!("{}.weight_scale", r.name.trim_end_matches(".weight"));
+                    if checkpoint.tensor_info(&scale).is_none() { errors.push(format!("{} missing INT8 scale {scale}", r.name)); }
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        let mut report = format!("H3 video decoder preflight failed: {} required tensors, {missing} missing, {} issues", requirements.len(), errors.len());
+        for issue in errors.iter().take(30) { report.push_str(&format!("\\n{issue}")); }
+        return Err(anyhow!(report));
+    }
+    Ok(format!("H3 VIDEO DECODER PREFLIGHT PASSED — {} tensors, 36 layers, hidden 2048, 32 heads, FFN 8192; {}. Metadata only; GPU execution is not implemented.",
+        requirements.len(), dtypes.iter().map(|(k,v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")))
+}
+
+/// Diffusers-compatible unpatchify: [B,T*H*W,3072] -> [B,3,T*4,H*16,W*16].
+pub fn unpatchify_video_tokens(tokens: &[f32], batch: usize, frames: usize, height: usize, width: usize) -> Result<Vec<f32>> {
+    if [batch,frames,height,width].contains(&0) { return Err(anyhow!("unpatchify dimensions must be nonzero")); }
+    let n = batch.checked_mul(frames).and_then(|x|x.checked_mul(height)).and_then(|x|x.checked_mul(width))
+        .ok_or_else(||anyhow!("video token count overflow"))?;
+    let token_width = 3*4*16*16;
+    if tokens.len() != n.checked_mul(token_width).ok_or_else(||anyhow!("video token buffer overflow"))? {
+        return Err(anyhow!("video patch token buffer length does not match dimensions"));
+    }
+    let ot=frames*4; let oh=height*16; let ow=width*16;
+    let mut out=vec![0.0f32; batch*3*ot*oh*ow];
+    for b in 0..batch { for t in 0..frames { for y in 0..height { for x in 0..width {
+        let token=(((b*frames+t)*height+y)*width+x)*token_width;
+        for c in 0..3 { for pt in 0..4 { for py in 0..16 { for px in 0..16 {
+            let src=token+(((c*4+pt)*16+py)*16+px);
+            let dst=((((b*3+c)*ot+t*4+pt)*oh+y*16+py)*ow+x*16+px);
+            out[dst]=tokens[src];
+        }}}}
+    }}}}
+    Ok(out)
+}
+\nimpl H3VisualVaeConfig {
     pub fn decoder_spatial_compression(&self) -> usize { self.spatial_downsample_factors.iter().product() }
     pub fn decoder_temporal_compression(&self) -> usize { self.temporal_downsample_factors.iter().product() }
 }
