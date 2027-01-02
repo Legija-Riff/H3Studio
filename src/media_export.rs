@@ -62,6 +62,9 @@ fn write_stereo_pcm16_wav(path:&Path,planar:&[f32],samples_per_channel:usize,sam
     Ok(())
 }
 
+/// Check FFmpeg availability before starting expensive GPU inference.
+pub fn ensure_ffmpeg_available()->Result<()> { resolve_ffmpeg().map(|_|()) }
+
 /// Encode decoded H3 planar RGB frames and stereo audio to MP4 using FFmpeg.
 /// FFmpeg may be bundled beside the executable, placed in tools/bin, or
 /// selected with H3STUDIO_FFMPEG. No shell is used; arguments are passed

@@ -126,7 +126,7 @@ jobs:
       - name: Upload standalone package
         uses: actions/upload-artifact@v4
         with:
-          name: H3Studio-win-x64-v0.3.0
+          name: H3Studio-win-x64-v0.3.1
           path: dist/H3Studio/**
           if-no-files-found: error
           retention-days: 7
