@@ -109,48 +109,63 @@ pub fn decoder_tensor_requirements() -> Vec<VideoVaeTensorRequirement> {
 
 /// Full convolutional encoder tensor schema, derived from WanGP's
 /// MiniMaxH3VideoEncoder3d and AutoencoderKLMiniMaxH3 modules.
+fn push_encoder_conv_requirement(
+    requirements: &mut Vec<VideoVaeTensorRequirement>,
+    name: &str,
+    input: usize,
+    output: usize,
+    kernel: [usize;3],
+    role: &'static str,
+) {
+    requirements.push(VideoVaeTensorRequirement {
+        name: format!("{name}.weight"),
+        shape: vec![output as u64,input as u64,kernel[0] as u64,kernel[1] as u64,kernel[2] as u64],
+        role,
+    });
+    requirements.push(VideoVaeTensorRequirement {
+        name: format!("{name}.bias"),
+        shape: vec![output as u64],
+        role: "3D convolution bias",
+    });
+}
+
+/// Full convolutional encoder tensor schema, derived from WanGP's
+/// MiniMaxH3VideoEncoder3d and AutoencoderKLMiniMaxH3 modules.
 pub fn encoder_tensor_requirements(config: &H3VisualVaeConfig) -> Result<Vec<VideoVaeTensorRequirement>> {
     config.validate_supported()?;
     if config.block_out_channels.len() != 6 || config.layers_per_block != 2 ||
         config.spatial_downsample_factors.len() != 6 || config.temporal_downsample_factors.len() != 6 {
         return Err(anyhow!("H3 video encoder requires six channel/downsample stages and two ResNet layers per stage"));
     }
-    let mut r = Vec::with_capacity(120);
-    let mut add = |name: String, shape: Vec<u64>, role: &'static str| {
-        r.push(VideoVaeTensorRequirement { name, shape, role });
-    };
+    let mut requirements = Vec::with_capacity(120);
     let channels = &config.block_out_channels;
-    let mut conv = |name: String, input: usize, output: usize, kernel: [usize; 3], role: &'static str| {
-        add(format!("{name}.weight"), vec![output as u64,input as u64,kernel[0] as u64,kernel[1] as u64,kernel[2] as u64], role);
-        add(format!("{name}.bias"), vec![output as u64], "3D convolution bias");
-    };
-    conv("encoder.conv_in".into(), config.in_channels, channels[0], [3,3,3], "encoder input convolution");
+    push_encoder_conv_requirement(&mut requirements, "encoder.conv_in", config.in_channels, channels[0], [3,3,3], "encoder input convolution");
     for stage in 0..6 {
         let input_channels = if stage == 0 { channels[0] } else { channels[stage-1] };
         let output_channels = channels[stage];
         for layer in 0..config.layers_per_block {
             let input = if layer == 0 { input_channels } else { output_channels };
             let prefix = format!("encoder.down.{stage}.block.{layer}");
-            for (name, width) in [("norm1", input), ("norm2", output_channels)] {
-                add(format!("{prefix}.{name}.weight"), vec![width as u64], "frame-isolated GroupNorm scale");
-                add(format!("{prefix}.{name}.bias"), vec![width as u64], "frame-isolated GroupNorm bias");
+            for (name,width) in [("norm1",input),("norm2",output_channels)] {
+                requirements.push(VideoVaeTensorRequirement { name:format!("{prefix}.{name}.weight"),shape:vec![width as u64],role:"frame-isolated GroupNorm scale" });
+                requirements.push(VideoVaeTensorRequirement { name:format!("{prefix}.{name}.bias"),shape:vec![width as u64],role:"frame-isolated GroupNorm bias" });
             }
-            conv(format!("{prefix}.conv1"), input, output_channels, [3,3,3], "causal ResNet convolution");
-            conv(format!("{prefix}.conv2"), output_channels, output_channels, [3,3,3], "causal ResNet convolution");
+            push_encoder_conv_requirement(&mut requirements,&format!("{prefix}.conv1"),input,output_channels,[3,3,3],"causal ResNet convolution");
+            push_encoder_conv_requirement(&mut requirements,&format!("{prefix}.conv2"),output_channels,output_channels,[3,3,3],"causal ResNet convolution");
             if input != output_channels {
-                conv(format!("{prefix}.nin_shortcut"), input, output_channels, [1,1,1], "ResNet channel shortcut");
+                push_encoder_conv_requirement(&mut requirements,&format!("{prefix}.nin_shortcut"),input,output_channels,[1,1,1],"ResNet channel shortcut");
             }
         }
         if config.spatial_downsample_factors[stage] * config.temporal_downsample_factors[stage] > 1 {
-            conv(format!("encoder.down.{stage}.downsample.conv"), output_channels, output_channels, [3,3,3], "causal strided downsample");
+            push_encoder_conv_requirement(&mut requirements,&format!("encoder.down.{stage}.downsample.conv"),output_channels,output_channels,[3,3,3],"causal strided downsample");
         }
     }
     let final_channels = *channels.last().ok_or_else(||anyhow!("encoder channel list is empty"))?;
-    add("encoder.norm_out.weight".into(), vec![final_channels as u64], "final frame-isolated GroupNorm scale");
-    add("encoder.norm_out.bias".into(), vec![final_channels as u64], "final frame-isolated GroupNorm bias");
-    conv("encoder.conv_out".into(), final_channels, 2 * config.latent_channels, [3,3,3], "encoder moments convolution");
-    conv("quant_conv".into(), 2 * config.latent_channels, 2 * config.latent_channels, [1,1,1], "posterior quantization convolution");
-    Ok(r)
+    requirements.push(VideoVaeTensorRequirement { name:"encoder.norm_out.weight".into(),shape:vec![final_channels as u64],role:"final frame-isolated GroupNorm scale" });
+    requirements.push(VideoVaeTensorRequirement { name:"encoder.norm_out.bias".into(),shape:vec![final_channels as u64],role:"final frame-isolated GroupNorm bias" });
+    push_encoder_conv_requirement(&mut requirements,"encoder.conv_out",final_channels,2*config.latent_channels,[3,3,3],"encoder moments convolution");
+    push_encoder_conv_requirement(&mut requirements,"quant_conv",2*config.latent_channels,2*config.latent_channels,[1,1,1],"posterior quantization convolution");
+    Ok(requirements)
 }
 
 /// Metadata-only encoder preflight. The current inference path does not yet execute
