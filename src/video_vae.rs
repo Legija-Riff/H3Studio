@@ -395,7 +395,10 @@ mod tests {
         let layout = VideoVaeDecoderLayout::new(2, 2, 3).unwrap();
         assert_eq!(layout.patch_count, 12);
         assert_eq!(layout.positions.len(), 17);
-        assert_eq!(layout.positions[0], VideoVaeRopePosition { t: -0.5, h: -0.5, w: -2.0/3.0 });
+        let first = layout.positions[0];
+        assert!((first.t + 0.5).abs() < 1e-6);
+        assert!((first.h + 0.5).abs() < 1e-6);
+        assert!((first.w + 2.0/3.0).abs() < 1e-6);
         assert!(layout.positions[12..].iter().all(|p| *p == VideoVaeRopePosition { t: 0.0, h: 0.0, w: 0.0 }));
         let (cos, sin) = layout.rotary_tables(100.0).unwrap();
         assert_eq!(cos.len(), 17 * 48);
