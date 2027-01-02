@@ -131,7 +131,7 @@ pub fn validate_decoder_checkpoint(checkpoint: &MappedSafetensorsSet) -> Result<
     }
     if !errors.is_empty() {
         let mut report = format!("H3 video decoder preflight failed: {} required tensors, {missing} missing, {} issues", requirements.len(), errors.len());
-        for issue in errors.iter().take(30) { report.push_str(&format!("\\n{issue}")); }
+        for issue in errors.iter().take(30) { report.push_str(&format!("\n{issue}")); }
         return Err(anyhow!(report));
     }
     Ok(format!("H3 VIDEO DECODER PREFLIGHT PASSED — {} tensors, 36 layers, hidden 2048, 32 heads, FFN 8192; {}. Metadata only; GPU execution is not implemented.",
@@ -159,7 +159,8 @@ pub fn unpatchify_video_tokens(tokens: &[f32], batch: usize, frames: usize, heig
     }}}}
     Ok(out)
 }
-\nimpl H3VisualVaeConfig {
+
+impl H3VisualVaeConfig {
     pub fn decoder_spatial_compression(&self) -> usize { self.spatial_downsample_factors.iter().product() }
     pub fn decoder_temporal_compression(&self) -> usize { self.temporal_downsample_factors.iter().product() }
 }
