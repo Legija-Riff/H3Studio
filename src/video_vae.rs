@@ -264,6 +264,56 @@ impl VideoVaeDecodePlan {
     }
 }
 
+/// Decoder sequence metadata in the exact order used by WanGP: patch tokens,
+/// four learned registers, then one all-zero class token. Register/class RoPE
+/// positions are zero on all three axes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoVaeDecoderLayout {
+    pub patch_count: usize,
+    pub positions: Vec<VideoVaeRopePosition>,
+}
+
+impl VideoVaeDecoderLayout {
+    pub fn new(frames: usize, height: usize, width: usize) -> Result<Self> {
+        if frames == 0 || height == 0 || width == 0 {
+            return Err(anyhow!("decoder grid dimensions must be nonzero"));
+        }
+        let patch_count = frames.checked_mul(height).and_then(|v| v.checked_mul(width))
+            .ok_or_else(|| anyhow!("decoder patch count overflow"))?;
+        let total = patch_count.checked_add(H3_VIDEO_DECODER_REGISTER_TOKENS + 1)
+            .ok_or_else(|| anyhow!("decoder sequence length overflow"))?;
+        let mut positions = Vec::with_capacity(total);
+        for t in 0..frames {
+            for h in 0..height {
+                for w in 0..width {
+                    positions.push(VideoVaeRopePosition::at(t, h, w, frames, height, width)?);
+                }
+            }
+        }
+        positions.resize(total, VideoVaeRopePosition { t: 0.0, h: 0.0, w: 0.0 });
+        Ok(Self { patch_count, positions })
+    }
+
+    /// Build contiguous [sequence, 48] cosine/sine tables. WanGP concatenates
+    /// 8 frequencies for each of t/h/w, then duplicates the 24 values for
+    /// split-half RoPE across the first 48 of each 64-channel attention head.
+    pub fn rotary_tables(&self, theta: f32) -> Result<(Vec<f32>, Vec<f32>)> {
+        let width = H3_VIDEO_DECODER_ROPE_DIM;
+        let mut cosine = vec![0.0; self.positions.len() * width];
+        let mut sine = vec![0.0; self.positions.len() * width];
+        for (token, position) in self.positions.iter().copied().enumerate() {
+            let angles = position.angles(theta)?;
+            for i in 0..24 {
+                cosine[token * width + i] = angles.cos[i];
+                cosine[token * width + 24 + i] = angles.cos[i];
+                sine[token * width + i] = angles.sin[i];
+                sine[token * width + 24 + i] = angles.sin[i];
+            }
+        }
+        Ok((cosine, sine))
+    }
+}
+
 impl VideoVaeRopePosition {
     /// WanGP center-of-cell coordinates normalized independently to [-1, 1).
     pub fn at(t: usize, h: usize, w: usize, frames: usize, height: usize, width: usize) -> Result<Self> {
@@ -338,6 +388,24 @@ mod tests {
         assert_eq!(plan.output_frames, 39);
         assert_eq!(plan.temporal_chunks[1].latent_start, 5);
         assert_eq!(plan.temporal_chunks[1].latent_count, 7);
+    }
+
+    #[test]
+    fn decoder_layout_appends_four_registers_and_zero_class_token() {
+        let layout = VideoVaeDecoderLayout::new(2, 2, 3).unwrap();
+        assert_eq!(layout.patch_count, 12);
+        assert_eq!(layout.positions.len(), 17);
+        assert_eq!(layout.positions[0], VideoVaeRopePosition { t: -0.5, h: -0.5, w: -2.0/3.0 });
+        assert!(layout.positions[12..].iter().all(|p| *p == VideoVaeRopePosition { t: 0.0, h: 0.0, w: 0.0 }));
+        let (cos, sin) = layout.rotary_tables(100.0).unwrap();
+        assert_eq!(cos.len(), 17 * 48);
+        assert_eq!(sin.len(), 17 * 48);
+        for token in 0..17 {
+            for i in 0..24 {
+                assert_eq!(cos[token * 48 + i], cos[token * 48 + 24 + i]);
+                assert_eq!(sin[token * 48 + i], sin[token * 48 + 24 + i]);
+            }
+        }
     }
 
     #[test]
