@@ -1101,6 +1101,7 @@ int h3_cuda_linear_convrot_bf16(void* opaque_input, void* opaque_weight, void* o
     if (const int error = fail_cuda(cudaGetLastError(), "ConvRot INT8 GEMM launch")) { cleanup(); return error; }
     const int sync_error = fail_cuda(cudaDeviceSynchronize(), "ConvRot INT8 GEMM synchronize");
     cleanup(); if (sync_error) return sync_error; last_error.clear(); return 0;
+}
 
 int h3_cuda_conv1d_f32(void* oi,void* ow,void* ob,void* oo,int batch,int in_channels,int out_channels,int input_length,int kernel_size,int stride,int padding,int dilation) {
  auto* input=static_cast<DeviceBuffer*>(oi);auto* weight=static_cast<DeviceBuffer*>(ow);auto* bias=static_cast<DeviceBuffer*>(ob);auto* output=static_cast<DeviceBuffer*>(oo);
