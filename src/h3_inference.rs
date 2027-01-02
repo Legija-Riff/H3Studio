@@ -406,7 +406,8 @@ pub fn run_h3_text_to_media(
 )->Result<H3TextToMediaResult>{
  let latent_result=run_h3_text_to_latents(cuda,transformer_checkpoint,bundle,text_hidden_bf16,width,height,pixel_frames,frame_rate,duration_seconds,sigma_grid_points,seed,ordinal)?;
  let geometry=&latent_result.geometry;
- let mut video_pixels=crate::video_vae::decode_video_vae_cuda(cuda,visual_vae_checkpoint,&latent_result.denoising.video_latents,&bundle.visual_vae,ordinal,geometry.latent_frames,geometry.latent_height,geometry.latent_width)?;
+ let vae_video_latents=crate::video_vae::denormalize_video_vae_latents(&latent_result.denoising.video_latents,&bundle.visual_vae,geometry.latent_frames,geometry.latent_height,geometry.latent_width)?;
+ let mut video_pixels=crate::video_vae::decode_video_vae_cuda(cuda,visual_vae_checkpoint,&vae_video_latents,&bundle.visual_vae,ordinal,geometry.latent_frames,geometry.latent_height,geometry.latent_width)?;
  let expected_video=3usize.checked_mul(geometry.pixel_frames).and_then(|n|n.checked_mul(height)).and_then(|n|n.checked_mul(width)).ok_or_else(||anyhow!("decoded H3 video size overflow"))?;
  if video_pixels.len()!=expected_video{return Err(anyhow!("visual VAE produced {} values, expected {expected_video}",video_pixels.len()));}
  for value in &mut video_pixels{*value=value.clamp(-1.0,1.0);}

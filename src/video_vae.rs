@@ -281,6 +281,24 @@ fn upload_decoder_bf16_reshaped(cuda:&crate::native_cuda::NativeCuda,checkpoint:
  cuda.upload_bf16_values(&values,shape,ordinal,name)
 }
 
+/// Convert H3 transformer-normalized video latents back to the visual VAE's
+/// native latent domain. MiniMax-H3 uses per-channel mean/std normalization,
+/// not a scalar VAE scaling factor: z_vae = z_model * latents_std + latents_mean.
+/// Input and output are channel-first [24,T,H,W].
+pub fn denormalize_video_vae_latents(latent:&[f32],config:&H3VisualVaeConfig,frames:usize,height:usize,width:usize)->Result<Vec<f32>>{
+ if frames==0||height==0||width==0{return Err(anyhow!("video latent dimensions must be nonzero"));}
+ if config.latents_mean.len()!=24||config.latents_std.len()!=24{return Err(anyhow!("H3 visual VAE latent mean/std must each contain 24 channels; got mean={} std={}",config.latents_mean.len(),config.latents_std.len()));}
+ if config.latents_mean.iter().any(|v|!v.is_finite())||config.latents_std.iter().any(|v|!v.is_finite()||*v<=0.0){return Err(anyhow!("H3 visual VAE latent normalization contains non-finite means or non-positive/non-finite standard deviations"));}
+ let plane=frames.checked_mul(height).and_then(|n|n.checked_mul(width)).ok_or_else(||anyhow!("video latent plane size overflow"))?;
+ let expected=24usize.checked_mul(plane).ok_or_else(||anyhow!("video latent size overflow"))?;
+ if latent.len()!=expected{return Err(anyhow!("normalized H3 video latent has {} values, expected {expected}",latent.len()));}
+ if latent.iter().any(|v|!v.is_finite()){return Err(anyhow!("normalized H3 video latent contains non-finite values"));}
+ let mut output=vec![0.0f32;expected];
+ for channel in 0..24{let start=channel*plane;let mean=config.latents_mean[channel];let std=config.latents_std[channel];for index in 0..plane{output[start+index]=latent[start+index]*std+mean;}}
+ if output.iter().any(|v|!v.is_finite()){return Err(anyhow!("denormalized H3 video latent contains non-finite values"));}
+ Ok(output)
+}
+
 /// Pack H3 latent storage [24,T,H,W] into the decoder's contiguous
 /// token-major [T*H*W,24] BF16 input layout.
 pub fn pack_video_vae_latent_channel_first(latent:&[f32],frames:usize,height:usize,width:usize)->Result<Vec<u16>>{
@@ -744,6 +762,25 @@ mod tests {
 #[cfg(test)]
 mod video_vae_latent_layout_tests {
     use super::*;
+
+    #[test]
+    fn denormalizes_video_latents_per_channel_before_vae_decode() {
+        let mut config=crate::model::H3VisualVaeConfig {
+            in_channels:3,out_channels:3,latent_channels:24,block_out_channels:vec![128,256,256,512,512,1024],layers_per_block:2,
+            spatial_downsample_factors:vec![2,2,2,2,1,1],temporal_downsample_factors:vec![1,2,2,1,1,1],norm_num_groups:32,norm_eps:1e-6,
+            spatial_padding_mode:"reflect".into(),decoder_num_layers:36,decoder_num_attention_heads:32,decoder_attention_head_dim:64,
+            decoder_num_register_tokens:4,decoder_ffn_mult:4,decoder_rope_theta:100.0,decoder_rope_dim_ratio:0.75,decoder_norm_eps:1e-5,
+            clip_length:17,token_drop:3,latents_mean:vec![0.0;24],latents_std:vec![1.0;24],
+        };
+        config.latents_mean[0]=2.0;config.latents_std[0]=3.0;
+        config.latents_mean[1]=-1.0;config.latents_std[1]=0.5;
+        let mut latent=vec![1.0f32;24];
+        latent[1]=4.0;
+        let decoded=denormalize_video_vae_latents(&latent,&config,1,1,1).unwrap();
+        assert_eq!(decoded[0],5.0);
+        assert_eq!(decoded[1],1.0);
+        assert!(decoded[2..].iter().all(|v|*v==1.0));
+    }
 
     #[test]
     fn packs_channel_first_latents_into_token_major_bf16() {
