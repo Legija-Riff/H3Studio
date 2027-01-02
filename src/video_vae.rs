@@ -160,6 +160,100 @@ pub fn unpatchify_video_tokens(tokens: &[f32], batch: usize, frames: usize, heig
     Ok(out)
 }
 
+
+/// Upload a decoder parameter as FP32 for RMSNorm and residual-scale kernels.
+fn upload_decoder_f32_parameter(cuda:&crate::native_cuda::NativeCuda,checkpoint:&MappedSafetensorsSet,name:&str,ordinal:i32)->Result<crate::native_cuda::DeviceTensor>{
+ let info=checkpoint.tensor_info(name).ok_or_else(||anyhow!("missing decoder parameter {name}"))?;
+ match info.dtype.as_str(){
+  "F32"=>cuda.upload_f32_tensor(checkpoint,name,ordinal),
+  "BF16"=>{let bytes=checkpoint.tensor_bytes(name)?;if bytes.len()%2!=0{return Err(anyhow!("{name} has a misaligned BF16 payload"));}let values=bytes.chunks_exact(2).map(|b|crate::dtype::bf16_to_f32(u16::from_le_bytes([b[0],b[1]]))).collect::<Vec<_>>();cuda.upload_f32_values(&values,info.shape.clone(),ordinal,name)}
+  "F16"=>{let bytes=checkpoint.tensor_bytes(name)?;if bytes.len()%2!=0{return Err(anyhow!("{name} has a misaligned F16 payload"));}let values=bytes.chunks_exact(2).map(|b|crate::dtype::f16_to_f32(u16::from_le_bytes([b[0],b[1]]))).collect::<Vec<_>>();cuda.upload_f32_values(&values,info.shape.clone(),ordinal,name)}
+  dtype=>Err(anyhow!("decoder parameter {name} has unsupported dtype {dtype}; expected F32, F16 or BF16"))
+ }
+}
+fn decoder_zero_bf16(cuda:&crate::native_cuda::NativeCuda,shape:Vec<u64>,ordinal:i32,label:&str)->Result<crate::native_cuda::DeviceTensor>{
+ let elements=shape.iter().try_fold(1usize,|n,d|n.checked_mul(*d as usize)).ok_or_else(||anyhow!("{label} shape overflow"))?;
+ cuda.upload_bf16_values(&vec![0u16;elements],shape,ordinal,label)
+}
+fn decoder_linear_with_bias(cuda:&crate::native_cuda::NativeCuda,checkpoint:&MappedSafetensorsSet,input:&crate::native_cuda::DeviceTensor,rows:usize,input_width:usize,output_width:usize,prefix:&str,ordinal:i32)->Result<crate::native_cuda::DeviceTensor>{
+ let weight_name=format!("{prefix}.weight");let bias_name=format!("{prefix}.bias");
+ let info=checkpoint.tensor_info(&weight_name).ok_or_else(||anyhow!("missing decoder projection {weight_name}"))?;
+ if info.dtype=="I8"{return Err(anyhow!("decoder projection {weight_name} is INT8; this path currently requires BF16/F16/F32 projection weights"));}
+ if info.shape!=vec![output_width as u64,input_width as u64]{return Err(anyhow!("{weight_name} has shape {:?}, expected [{output_width},{input_width}]",info.shape));}
+ let weight=cuda.upload_bf16_compatible_tensor(checkpoint,&weight_name,ordinal)?;
+ let output=decoder_zero_bf16(cuda,vec![rows as u64,output_width as u64],ordinal,&format!("{prefix}.output"))?;
+ cuda.run_linear_bf16(input,&weight,&output,rows,input_width,output_width)?;drop(weight);
+ let bias=cuda.upload_bf16_compatible_tensor(checkpoint,&bias_name,ordinal)?;
+ cuda.run_add_bias_bf16(&output,&bias,rows,output_width)?;
+ Ok(output)
+}
+
+/// Execute all 36 MiniMax-H3 video-ViT blocks, final LayerNorm and patch
+/// projection on CUDA. Input is BF16 [sequence,2048], already containing
+/// patch embeddings, four learned register tokens and the zero class token.
+/// RoPE tables are FP32 [sequence,48]. Output is BF16 [sequence,3072];
+/// callers discard the five suffix rows and unpatchify the patch rows.
+///
+/// One block's parameters are resident at a time to bound VRAM. INT8 decoder
+/// projections are rejected explicitly; H3 DiT ConvRot quantization is not
+/// assumed to be compatible with this independent VAE architecture.
+pub fn run_video_decoder_transformer_cuda(cuda:&crate::native_cuda::NativeCuda,checkpoint:&MappedSafetensorsSet,hidden:crate::native_cuda::DeviceTensor,cosine_values:&[f32],sine_values:&[f32])->Result<crate::native_cuda::DeviceTensor>{
+ use crate::native_cuda::DeviceElementType;
+ let sequence=usize::try_from(*hidden.shape.first().ok_or_else(||anyhow!("decoder hidden tensor has no sequence dimension"))?).map_err(|_|anyhow!("decoder sequence dimension overflow"))?;
+ if sequence<H3_VIDEO_DECODER_REGISTER_TOKENS+2||hidden.shape!=vec![sequence as u64,2048]||hidden.element_type!=DeviceElementType::Bf16{return Err(anyhow!("decoder hidden state must be BF16 [sequence,2048] and include patch, register and class tokens"));}
+ let table_len=sequence.checked_mul(48).ok_or_else(||anyhow!("decoder RoPE table size overflow"))?;
+ if cosine_values.len()!=table_len||sine_values.len()!=table_len{return Err(anyhow!("decoder RoPE tables must both have shape [sequence,48]"));}
+ if cosine_values.iter().chain(sine_values).any(|v|!v.is_finite()){return Err(anyhow!("decoder RoPE tables contain non-finite values"));}
+ let ordinal=hidden.ordinal;
+ let cosine=cuda.upload_f32_values(cosine_values,&[sequence as u64,48],ordinal,"video decoder RoPE cosine")?;
+ let sine=cuda.upload_f32_values(sine_values,&[sequence as u64,48],ordinal,"video decoder RoPE sine")?;
+ let unit_qk=cuda.upload_f32_values(&[1.0f32;64],&[64],ordinal,"video decoder non-affine QK RMSNorm")?;
+ let mut current=hidden;
+ for layer in 0..H3_VIDEO_DECODER_LAYERS{
+  let p=format!("decoder.transformer_blocks.{layer}");
+  let norm1_weight=upload_decoder_f32_parameter(cuda,checkpoint,&format!("{p}.norm1.weight"),ordinal)?;
+  let norm1=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder norm1")?;
+  cuda.run_rmsnorm_bf16_f32weight(&current,&norm1_weight,&norm1,sequence,2048,1e-5)?;drop(norm1_weight);
+  let fused=decoder_linear_with_bias(cuda,checkpoint,&norm1,sequence,2048,6144,&format!("{p}.attn.to_qkv"),ordinal)?;drop(norm1);
+  let q=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder Q")?;
+  let k=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder K")?;
+  let v=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder V")?;
+  cuda.split_qkv_interleaved_head_dim_bf16(&fused,&q,&k,&v,sequence,32,64)?;drop(fused);
+  let qn=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder normalized Q")?;
+  let kn=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder normalized K")?;
+  cuda.run_rmsnorm_bf16_f32weight(&q,&unit_qk,&qn,sequence*32,64,1e-5)?;
+  cuda.run_rmsnorm_bf16_f32weight(&k,&unit_qk,&kn,sequence*32,64,1e-5)?;drop(q);drop(k);
+  let qr=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder rotary Q")?;
+  let kr=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder rotary K")?;
+  cuda.run_rope_tables_bf16(&qn,&cosine,&sine,&qr,sequence,32,64,48)?;
+  cuda.run_rope_tables_bf16(&kn,&cosine,&sine,&kr,sequence,32,64,48)?;drop(qn);drop(kn);
+  let attended=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder attention output")?;
+  cuda.run_attention_tiled_head_dim64_bf16(&qr,&kr,&v,None,&attended,sequence,32)?;drop(qr);drop(kr);drop(v);
+  let attention_branch=decoder_linear_with_bias(cuda,checkpoint,&attended,sequence,2048,2048,&format!("{p}.attn.to_out"),ordinal)?;drop(attended);
+  let scale1=upload_decoder_f32_parameter(cuda,checkpoint,&format!("{p}.scale1"),ordinal)?;
+  let after_attention=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder attention residual")?;
+  cuda.run_scaled_residual_bf16(&current,&attention_branch,&scale1,&after_attention,sequence,2048)?;drop(attention_branch);drop(scale1);
+  let norm2_weight=upload_decoder_f32_parameter(cuda,checkpoint,&format!("{p}.norm2.weight"),ordinal)?;
+  let norm2=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder norm2")?;
+  cuda.run_rmsnorm_bf16_f32weight(&after_attention,&norm2_weight,&norm2,sequence,2048,1e-5)?;drop(norm2_weight);
+  let expanded=decoder_linear_with_bias(cuda,checkpoint,&norm2,sequence,2048,16384,&format!("{p}.ff.w1"),ordinal)?;drop(norm2);
+  let activated=decoder_zero_bf16(cuda,vec![sequence as u64,8192],ordinal,"video decoder SwiGLU")?;
+  cuda.run_swiglu_gate_value_bf16(&expanded,&activated,sequence,8192)?;drop(expanded);
+  let ffn_branch=decoder_linear_with_bias(cuda,checkpoint,&activated,sequence,8192,2048,&format!("{p}.ff.w2"),ordinal)?;drop(activated);
+  let scale2=upload_decoder_f32_parameter(cuda,checkpoint,&format!("{p}.scale2"),ordinal)?;
+  let next=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder FFN residual")?;
+  cuda.run_scaled_residual_bf16(&after_attention,&ffn_branch,&scale2,&next,sequence,2048)?;
+  drop(after_attention);drop(ffn_branch);drop(scale2);current=next;
+ }
+ drop(cosine);drop(sine);drop(unit_qk);
+ let norm_weight=upload_decoder_f32_parameter(cuda,checkpoint,"decoder.norm_out.weight",ordinal)?;
+ let norm_bias=upload_decoder_f32_parameter(cuda,checkpoint,"decoder.norm_out.bias",ordinal)?;
+ let normalized=decoder_zero_bf16(cuda,vec![sequence as u64,2048],ordinal,"video decoder output LayerNorm")?;
+ cuda.run_layernorm_bf16(&current,&norm_weight,&norm_bias,&normalized,sequence,2048,1e-5)?;
+ drop(current);drop(norm_weight);drop(norm_bias);
+ decoder_linear_with_bias(cuda,checkpoint,&normalized,sequence,2048,3072,"decoder.proj_out",ordinal)
+}
+
 impl H3VisualVaeConfig {
     pub fn decoder_spatial_compression(&self) -> usize { self.spatial_downsample_factors.iter().product() }
     pub fn decoder_temporal_compression(&self) -> usize { self.temporal_downsample_factors.iter().product() }
