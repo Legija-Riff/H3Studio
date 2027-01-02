@@ -10,6 +10,7 @@ pub mod audio_vae;
 pub mod video_vae;
 pub mod h3_projection;
 pub mod h3_inference;
+pub mod media_export;
 pub mod token_refiner;
 mod qwen3_vl;
 mod app_config;
