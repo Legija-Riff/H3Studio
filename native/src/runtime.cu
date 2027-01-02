@@ -36,14 +36,23 @@ __global__ void rope_qwen_bf16_kernel(const __nv_bfloat16* input,const float* co
 __global__ void swiglu_separate_bf16_kernel(const __nv_bfloat16* gate,const __nv_bfloat16* up,__nv_bfloat16* output,size_t elements){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=elements)return;const float g=__bfloat162float(gate[i]),u=__bfloat162float(up[i]);const float sigmoid=1.0f/(1.0f+expf(-g));output[i]=__float2bfloat16_rn(g*sigmoid*u);}
 __global__ void add_bias_bf16_kernel(__nv_bfloat16* output,const __nv_bfloat16* bias,size_t elements,int columns){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements)output[i]=__float2bfloat16_rn(__bfloat162float(output[i])+__bfloat162float(bias[i%static_cast<size_t>(columns)]));}
 
-__global__ void layernorm_bf16_kernel(const __nv_bfloat16* input,const __nv_bfloat16* weight,const __nv_bfloat16* bias,__nv_bfloat16* output,int columns,float epsilon){
+__global__ void layernorm_bf16_kernel(const __nv_bfloat16* input,const float* weight,const float* bias,__nv_bfloat16* output,int columns,float epsilon){
  const int row=blockIdx.x,tid=threadIdx.x;__shared__ float sums[256];__shared__ float squares[256];
  float sum=0.0f,square=0.0f;
  for(int c=tid;c<columns;c+=blockDim.x){const float x=__bfloat162float(input[static_cast<size_t>(row)*columns+c]);sum+=x;square+=x*x;}
  sums[tid]=sum;squares[tid]=square;__syncthreads();
  for(int stride=blockDim.x/2;stride>0;stride>>=1){if(tid<stride){sums[tid]+=sums[tid+stride];squares[tid]+=squares[tid+stride];}__syncthreads();}
  const float mean=sums[0]/columns;const float variance=fmaxf(squares[0]/columns-mean*mean,0.0f);const float inverse=rsqrtf(variance+epsilon);
- for(int c=tid;c<columns;c+=blockDim.x){const size_t i=static_cast<size_t>(row)*columns+c;const float x=__bfloat162float(input[i]);const float y=(x-mean)*inverse*__bfloat162float(weight[c])+__bfloat162float(bias[c]);output[i]=__float2bfloat16_rn(y);}
+ for(int c=tid;c<columns;c+=blockDim.x){const size_t i=static_cast<size_t>(row)*columns+c;const float x=__bfloat162float(input[i]);const float y=(x-mean)*inverse*weight[c]+bias[c];output[i]=__float2bfloat16_rn(y);}
+}
+
+
+__global__ void rmsnorm_bf16_f32weight_kernel(const __nv_bfloat16* input,const float* weight,__nv_bfloat16* output,int columns,float epsilon){
+ const int row=blockIdx.x,tid=threadIdx.x;__shared__ float partial[256];float sum=0.0f;
+ for(int c=tid;c<columns;c+=blockDim.x){const float x=__bfloat162float(input[static_cast<size_t>(row)*columns+c]);sum+=x*x;}
+ partial[tid]=sum;__syncthreads();for(int stride=blockDim.x/2;stride>0;stride>>=1){if(tid<stride)partial[tid]+=partial[tid+stride];__syncthreads();}
+ const float inverse=rsqrtf(partial[0]/columns+epsilon);
+ for(int c=tid;c<columns;c+=blockDim.x){const size_t i=static_cast<size_t>(row)*columns+c;output[i]=__float2bfloat16_rn(__bfloat162float(input[i])*inverse*weight[c]);}
 }
 
 __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloat16* weight, __nv_bfloat16* output, int columns, float epsilon) {
@@ -210,13 +219,23 @@ __global__ void attention_tiled_hd64_bf16_kernel(const __nv_bfloat16* query,cons
  }
  const float denominator=running_sum_shared;output[qo+tid]=__float2bfloat16_rn(denominator>0.0f?accumulated/denominator:0.0f);
 }
-__global__ void scaled_residual_bf16_kernel(const __nv_bfloat16* residual,const __nv_bfloat16* update,const __nv_bfloat16* scale,__nv_bfloat16* output,size_t elements,int hidden){
- const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements){const float a=__bfloat162float(residual[i]),b=__bfloat162float(update[i]),s=__bfloat162float(scale[i%hidden]);output[i]=__float2bfloat16_rn(a+b*s);}
+__global__ void scaled_residual_bf16_kernel(const __nv_bfloat16* residual,const __nv_bfloat16* update,const float* scale,__nv_bfloat16* output,size_t elements,int hidden){
+ const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements){const float a=__bfloat162float(residual[i]),b=__bfloat162float(update[i]),s=scale[i%hidden];const __nv_bfloat16 scaled=__float2bfloat16_rn(b*s);output[i]=__float2bfloat16_rn(a+__bfloat162float(scaled));}
 }
 
 __global__ void split_qkv_interleaved_bf16_kernel(const __nv_bfloat16* fused,__nv_bfloat16* q,__nv_bfloat16* k,__nv_bfloat16* v,size_t n,int heads){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;const size_t token=i/(static_cast<size_t>(heads)*128),within=i%(static_cast<size_t>(heads)*128),head=within/128,channel=within%128;const size_t src=token*static_cast<size_t>(heads)*384+head*384+channel;q[i]=fused[src];k[i]=fused[src+128];v[i]=fused[src+256];}
 __global__ void split_qkv_stacked_bf16_kernel(const __nv_bfloat16* fused,__nv_bfloat16* q,__nv_bfloat16* k,__nv_bfloat16* v,size_t n,int heads){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=n)return;const size_t token=i/(static_cast<size_t>(heads)*128),within=i%(static_cast<size_t>(heads)*128),base=token*static_cast<size_t>(heads)*384+within;q[i]=fused[base];k[i]=fused[base+static_cast<size_t>(heads)*128];v[i]=fused[base+static_cast<size_t>(heads)*256];}
 __global__ void residual_add_bf16_kernel(const __nv_bfloat16* a,const __nv_bfloat16* b,__nv_bfloat16* out,size_t n){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<n)out[i]=__float2bfloat16_rn(__bfloat162float(a[i])+__bfloat162float(b[i]));}
+
+__global__ void swiglu_gate_value_bf16_kernel(const __nv_bfloat16* input,__nv_bfloat16* output,size_t elements,int columns){
+ const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=elements)return;
+ const size_t row=i/static_cast<size_t>(columns);const int channel=static_cast<int>(i%columns);
+ const float gate=__bfloat162float(input[row*static_cast<size_t>(columns)*2+channel]);
+ const float value=__bfloat162float(input[row*static_cast<size_t>(columns)*2+columns+channel]);
+ const __nv_bfloat16 rounded_silu=__float2bfloat16_rn(gate/(1.0f+expf(-gate)));
+ output[i]=__float2bfloat16_rn(__bfloat162float(rounded_silu)*value);
+}
+
 __global__ void swiglu_bf16_kernel(const __nv_bfloat16* input, __nv_bfloat16* output, size_t elements, int columns) {
     const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (index >= elements) return;
@@ -747,7 +766,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010015u;
+    return 0x00010017u;
 }
 
 int h3_cuda_rope_3axis_bf16(void* opaque_input, void* opaque_positions, void* opaque_output, int tokens, int heads, float theta) {
@@ -1106,12 +1125,33 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
 
 
 
+
+
+int h3_cuda_rmsnorm_bf16_f32weight(void* oi,void* ow,void* oo,int rows,int columns,float epsilon){
+ auto*in=static_cast<DeviceBuffer*>(oi);auto*w=static_cast<DeviceBuffer*>(ow);auto*out=static_cast<DeviceBuffer*>(oo);
+ if(!in||!w||!out||rows<=0||columns<=0||!std::isfinite(epsilon)||epsilon<=0.0f){last_error="invalid BF16 RMSNorm F32-weight arguments";return -1;}
+ const size_t bytes=static_cast<size_t>(rows)*columns*sizeof(uint16_t),weight_bytes=static_cast<size_t>(columns)*sizeof(float);
+ if(in->ordinal!=w->ordinal||in->ordinal!=out->ordinal||in->bytes<bytes||w->bytes<weight_bytes||out->bytes<bytes){last_error="BF16 RMSNorm F32-weight buffers have invalid device or capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(in->ordinal),"cudaSetDevice(RMSNorm F32 weight)"))return e;rmsnorm_bf16_f32weight_kernel<<<rows,256>>>(static_cast<const __nv_bfloat16*>(in->data),static_cast<const float*>(w->data),static_cast<__nv_bfloat16*>(out->data),columns,epsilon);
+ if(const int e=fail_cuda(cudaGetLastError(),"RMSNorm F32-weight launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"RMSNorm F32-weight synchronize"))return e;last_error.clear();return 0;
+}
+
+int h3_cuda_swiglu_gate_value_bf16(void* oi,void* oo,int rows,int columns){
+ auto*in=static_cast<DeviceBuffer*>(oi);auto*out=static_cast<DeviceBuffer*>(oo);
+ if(!in||!out||rows<=0||columns<=0){last_error="invalid gate-value SwiGLU arguments";return -1;}
+ const size_t elements=static_cast<size_t>(rows)*columns,bytes=elements*sizeof(uint16_t);
+ if(in->ordinal!=out->ordinal||in->bytes<bytes*2||out->bytes<bytes){last_error="gate-value SwiGLU buffers have invalid device or capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(in->ordinal),"cudaSetDevice(gate-value SwiGLU)"))return e;constexpr int threads=256;
+ swiglu_gate_value_bf16_kernel<<<static_cast<unsigned int>((elements+threads-1)/threads),threads>>>(static_cast<const __nv_bfloat16*>(in->data),static_cast<__nv_bfloat16*>(out->data),elements,columns);
+ if(const int e=fail_cuda(cudaGetLastError(),"gate-value SwiGLU launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"gate-value SwiGLU synchronize"))return e;last_error.clear();return 0;
+}
+
 int h3_cuda_layernorm_bf16(void* oi,void* ow,void* ob,void* oo,int rows,int columns,float epsilon){
  auto*in=static_cast<DeviceBuffer*>(oi);auto*w=static_cast<DeviceBuffer*>(ow);auto*b=static_cast<DeviceBuffer*>(ob);auto*out=static_cast<DeviceBuffer*>(oo);
  if(!in||!w||!b||!out||rows<=0||columns<=0||!std::isfinite(epsilon)||epsilon<=0.0f){last_error="invalid BF16 LayerNorm arguments";return -1;}
  const size_t bytes=static_cast<size_t>(rows)*columns*sizeof(uint16_t),vector_bytes=static_cast<size_t>(columns)*sizeof(uint16_t);
- if(in->ordinal!=w->ordinal||in->ordinal!=b->ordinal||in->ordinal!=out->ordinal||in->bytes<bytes||out->bytes<bytes||w->bytes<vector_bytes||b->bytes<vector_bytes){last_error="BF16 LayerNorm buffers have invalid device or capacity";return -1;}
- if(const int e=fail_cuda(cudaSetDevice(in->ordinal),"cudaSetDevice(LayerNorm)"))return e;layernorm_bf16_kernel<<<rows,256>>>(static_cast<const __nv_bfloat16*>(in->data),static_cast<const __nv_bfloat16*>(w->data),static_cast<const __nv_bfloat16*>(b->data),static_cast<__nv_bfloat16*>(out->data),columns,epsilon);
+ if(in->ordinal!=w->ordinal||in->ordinal!=b->ordinal||in->ordinal!=out->ordinal||in->bytes<bytes||out->bytes<bytes||w->bytes<static_cast<size_t>(columns)*sizeof(float)||b->bytes<static_cast<size_t>(columns)*sizeof(float)){last_error="BF16 LayerNorm buffers have invalid device or capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(in->ordinal),"cudaSetDevice(LayerNorm)"))return e;layernorm_bf16_kernel<<<rows,256>>>(static_cast<const __nv_bfloat16*>(in->data),static_cast<const float*>(w->data),static_cast<const float*>(b->data),static_cast<__nv_bfloat16*>(out->data),columns,epsilon);
  if(const int e=fail_cuda(cudaGetLastError(),"LayerNorm launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"LayerNorm synchronize"))return e;last_error.clear();return 0;
 }
 
@@ -1147,9 +1187,9 @@ int h3_cuda_scaled_residual_bf16(void* orr,void* ou,void* os,void* oo,int tokens
  auto*r=static_cast<DeviceBuffer*>(orr);auto*u=static_cast<DeviceBuffer*>(ou);auto*s=static_cast<DeviceBuffer*>(os);auto*out=static_cast<DeviceBuffer*>(oo);
  if(!r||!u||!s||!out||tokens<=0||hidden<=0){last_error="invalid scaled residual arguments";return -1;}
  const size_t elements=static_cast<size_t>(tokens)*hidden,bytes=elements*sizeof(uint16_t);
- if(r->ordinal!=u->ordinal||r->ordinal!=s->ordinal||r->ordinal!=out->ordinal||r->bytes<bytes||u->bytes<bytes||s->bytes<static_cast<size_t>(hidden)*2||out->bytes<bytes){last_error="scaled residual buffers have invalid device or capacity";return -1;}
+ if(r->ordinal!=u->ordinal||r->ordinal!=s->ordinal||r->ordinal!=out->ordinal||r->bytes<bytes||u->bytes<bytes||s->bytes<static_cast<size_t>(hidden)*sizeof(float)||out->bytes<bytes){last_error="scaled residual buffers have invalid device or capacity";return -1;}
  if(const int e=fail_cuda(cudaSetDevice(r->ordinal),"cudaSetDevice(scaled residual)"))return e;constexpr int threads=256;
- scaled_residual_bf16_kernel<<<static_cast<unsigned int>((elements+threads-1)/threads),threads>>>(static_cast<const __nv_bfloat16*>(r->data),static_cast<const __nv_bfloat16*>(u->data),static_cast<const __nv_bfloat16*>(s->data),static_cast<__nv_bfloat16*>(out->data),elements,hidden);
+ scaled_residual_bf16_kernel<<<static_cast<unsigned int>((elements+threads-1)/threads),threads>>>(static_cast<const __nv_bfloat16*>(r->data),static_cast<const __nv_bfloat16*>(u->data),static_cast<const float*>(s->data),static_cast<__nv_bfloat16*>(out->data),elements,hidden);
  if(const int e=fail_cuda(cudaGetLastError(),"scaled residual launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"scaled residual synchronize"))return e;last_error.clear();return 0;
 }
 

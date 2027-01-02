@@ -55,6 +55,8 @@ type RopeQwenBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mu
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionTiledBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type RmsNormF32WeightBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,i32,i32,f32)->i32;
+type SwiGluGateValueBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,i32,i32)->i32;
 type LayerNormBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,f32)->i32;
 type SplitQkvInterleavedHdBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32)->i32;
 type RopeTablesBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32,i32)->i32;
@@ -361,6 +363,8 @@ pub struct NativeCuda {
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
     attention_tiled_bf16: AttentionTiledBf16,
+    rmsnorm_bf16_f32weight: RmsNormF32WeightBf16,
+    swiglu_gate_value_bf16: SwiGluGateValueBf16,
     layernorm_bf16: LayerNormBf16,
     split_qkv_interleaved_hd_bf16: SplitQkvInterleavedHdBf16,
     rope_tables_bf16: RopeTablesBf16,
@@ -413,7 +417,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0015 {
+            if version != 0x0001_0017 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -446,6 +450,8 @@ impl NativeCuda {
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
             let attention_tiled_bf16: AttentionTiledBf16 = *library.get(b"h3_cuda_attention_tiled_bf16\0")?;
+            let rmsnorm_bf16_f32weight: RmsNormF32WeightBf16 = *library.get(b"h3_cuda_rmsnorm_bf16_f32weight\0")?;
+            let swiglu_gate_value_bf16: SwiGluGateValueBf16 = *library.get(b"h3_cuda_swiglu_gate_value_bf16\0")?;
             let layernorm_bf16: LayerNormBf16 = *library.get(b"h3_cuda_layernorm_bf16\0")?;
             let split_qkv_interleaved_hd_bf16: SplitQkvInterleavedHdBf16 = *library.get(b"h3_cuda_split_qkv_interleaved_hd_bf16\0")?;
             let rope_tables_bf16: RopeTablesBf16 = *library.get(b"h3_cuda_rope_tables_bf16\0")?;
@@ -465,7 +471,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.21\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.23\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -512,6 +518,8 @@ impl NativeCuda {
                 rope_3axis_bf16,
                 attention_reference_bf16,
                 attention_tiled_bf16,
+                rmsnorm_bf16_f32weight,
+                swiglu_gate_value_bf16,
                 layernorm_bf16,
                 split_qkv_interleaved_hd_bf16,
                 rope_tables_bf16,
@@ -1029,10 +1037,29 @@ impl NativeCuda {
     }
 
 
+
+
+    pub fn run_rmsnorm_bf16_f32weight(&self,input:&DeviceTensor,weight:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize,epsilon:f32)->Result<()>{
+        if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize||!epsilon.is_finite()||epsilon<=0.0{return Err(anyhow!("invalid RMSNorm dimensions or epsilon"));}
+        let bytes=rows.checked_mul(columns).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("RMSNorm size overflow"))?;
+        if input.element_type!=DeviceElementType::Bf16||weight.element_type!=DeviceElementType::F32||output.element_type!=DeviceElementType::Bf16||input.ordinal!=weight.ordinal||input.ordinal!=output.ordinal||input.bytes<bytes||weight.bytes<columns*4||output.bytes<bytes{return Err(anyhow!("F32-weight RMSNorm tensors have invalid dtype, device or capacity"));}
+        let status=unsafe{(self.rmsnorm_bf16_f32weight)(input.handle,weight.handle,output.handle,rows as i32,columns as i32,epsilon)};
+        if status!=0{return Err(anyhow!("CUDA F32-weight RMSNorm failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+
+    /// WanGP video-VAE SwiGLU packed layout is gate|value (unlike the H3 DiT's reordered value|gate layout).
+    pub fn run_swiglu_gate_value_bf16(&self,input:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize)->Result<()>{
+        if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize{return Err(anyhow!("invalid gate-value SwiGLU dimensions"));}
+        let bytes=rows.checked_mul(columns).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("gate-value SwiGLU size overflow"))?;
+        if input.element_type!=DeviceElementType::Bf16||output.element_type!=DeviceElementType::Bf16||input.ordinal!=output.ordinal||input.bytes<bytes*2||output.bytes<bytes||input.handle.is_null()||output.handle.is_null(){return Err(anyhow!("gate-value SwiGLU buffers have invalid dtype, device or capacity"));}
+        let status=unsafe{(self.swiglu_gate_value_bf16)(input.handle,output.handle,rows as i32,columns as i32)};
+        if status!=0{return Err(anyhow!("CUDA gate-value SwiGLU failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+
     pub fn run_layernorm_bf16(&self,input:&DeviceTensor,weight:&DeviceTensor,bias:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize,epsilon:f32)->Result<()>{
         if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize||!epsilon.is_finite()||epsilon<=0.0{return Err(anyhow!("invalid LayerNorm dimensions or epsilon"));}
         let bytes=rows.checked_mul(columns).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("LayerNorm size overflow"))?;
-        for (name,x,need) in [("input",input,bytes),("weight",weight,columns*2),("bias",bias,columns*2),("output",output,bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=input.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("LayerNorm {name} has invalid dtype, device or capacity"));}}
+        for (name,x,need) in [("input",input,bytes),("weight",weight,columns*4),("bias",bias,columns*4),("output",output,bytes)]{let expected=if name=="weight"||name=="bias"{DeviceElementType::F32}else{DeviceElementType::Bf16};if x.element_type!=expected||x.ordinal!=input.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("LayerNorm {name} has invalid dtype, device or capacity"));}}
         let status=unsafe{(self.layernorm_bf16)(input.handle,weight.handle,bias.handle,output.handle,rows as i32,columns as i32,epsilon)};
         if status!=0{return Err(anyhow!("CUDA LayerNorm failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
@@ -1068,7 +1095,7 @@ impl NativeCuda {
     pub fn run_scaled_residual_bf16(&self,residual:&DeviceTensor,update:&DeviceTensor,scale:&DeviceTensor,output:&DeviceTensor,tokens:usize,hidden:usize)->Result<()>{
         if tokens==0||hidden==0||tokens>i32::MAX as usize||hidden>i32::MAX as usize{return Err(anyhow!("invalid scaled residual dimensions"));}
         let bytes=tokens.checked_mul(hidden).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("scaled residual size overflow"))?;
-        for (name,x,need) in [("residual",residual,bytes),("update",update,bytes),("scale",scale,hidden*2),("output",output,bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=residual.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("scaled residual {name} has invalid dtype, device or capacity"));}}
+        for (name,x,need) in [("residual",residual,bytes),("update",update,bytes),("scale",scale,hidden*4),("output",output,bytes)]{let expected=if name=="scale"{DeviceElementType::F32}else{DeviceElementType::Bf16};if x.element_type!=expected||x.ordinal!=residual.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("scaled residual {name} has invalid dtype, device or capacity"));}}
         let status=unsafe{(self.scaled_residual_bf16)(residual.handle,update.handle,scale.handle,output.handle,tokens as i32,hidden as i32)};
         if status!=0{return Err(anyhow!("CUDA scaled residual failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
