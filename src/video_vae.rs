@@ -334,6 +334,72 @@ pub fn decode_video_vae_tile_cuda(cuda:&crate::native_cuda::NativeCuda,checkpoin
  unpatchify_video_tokens(&decoded[..patch_values],1,frames,height,width)
 }
 
+
+
+/// Cross-fade the leading overlap of a new temporal decoder chunk against
+/// the retained tail of the previous chunk. Buffers are channel-first
+/// [3,frames,height,width]; the current chunk is modified in place.
+pub fn blend_video_vae_temporal_overlap_f32(previous_tail:&[f32],current:&mut [f32],current_frames:usize,overlap_frames:usize,height:usize,width:usize)->Result<()>{
+ if current_frames==0||height==0||width==0||overlap_frames==0||overlap_frames>current_frames{return Err(anyhow!("invalid temporal video overlap geometry"));}
+ let frame_values=3usize.checked_mul(height).and_then(|v|v.checked_mul(width)).ok_or_else(||anyhow!("temporal frame size overflow"))?;
+ let previous_values=frame_values.checked_mul(overlap_frames).ok_or_else(||anyhow!("previous overlap size overflow"))?;
+ let current_values=frame_values.checked_mul(current_frames).ok_or_else(||anyhow!("current chunk size overflow"))?;
+ if previous_tail.len()!=previous_values||current.len()!=current_values{return Err(anyhow!("temporal overlap buffers do not match their declared geometry"));}
+ for c in 0..3{for frame in 0..overlap_frames{
+  let weight=frame as f32/overlap_frames as f32;
+  let offset=(c*overlap_frames+frame)*height*width;
+  let current_offset=(c*current_frames+frame)*height*width;
+  for pixel in 0..height*width{current[current_offset+pixel]=previous_tail[offset+pixel]*(1.0-weight)+current[current_offset+pixel]*weight;}
+ }}
+ Ok(())
+}
+
+/// Blend two decoder tile edges with the same linear weights as WanGP's
+/// _blend: previous tile weight decreases from 1 to 1/extent, current tile
+/// weight increases from 0 to (extent-1)/extent.
+fn blend_tile_vertical_f32(previous:&[f32],current:&mut [f32],frames:usize,height:usize,width:usize,extent:usize)->Result<()>{
+ if extent>height||previous.len()!=3*frames*height*width||current.len()!=previous.len(){return Err(anyhow!("invalid vertical video tile blend buffers"));}
+ for c in 0..3{for t in 0..frames{for y in 0..extent{let w=y as f32/extent as f32;for x in 0..width{
+  let a=((c*frames+t)*height+(height-extent+y))*width+x;
+  let b=((c*frames+t)*height+y)*width+x;
+  current[b]=previous[a]*(1.0-w)+current[b]*w;
+ }}}}
+ Ok(())
+}
+fn blend_tile_horizontal_f32(previous:&[f32],current:&mut [f32],frames:usize,height:usize,width:usize,extent:usize)->Result<()>{
+ if extent>width||previous.len()!=3*frames*height*width||current.len()!=previous.len(){return Err(anyhow!("invalid horizontal video tile blend buffers"));}
+ for c in 0..3{for t in 0..frames{for y in 0..height{for x in 0..extent{let w=x as f32/extent as f32;
+  let a=((c*frames+t)*height+y)*width+(width-extent+x);
+  let b=((c*frames+t)*height+y)*width+x;
+  current[b]=previous[a]*(1.0-w)+current[b]*w;
+ }}}}
+ Ok(())
+}
+
+/// Stitch row-major decoded tiles into [3,frames,height,width], applying the
+/// same sequential vertical-then-horizontal overlap blends as WanGP.
+pub fn stitch_video_vae_tiles_f32(tiles:&[Vec<f32>],grid:&VideoVaeTileGrid,frames:usize,output_height:usize,output_width:usize)->Result<Vec<f32>>{
+ if frames==0||output_height==0||output_width==0||grid.row_count==0||grid.column_count==0{return Err(anyhow!("invalid video tile stitch dimensions"));}
+ if tiles.len()!=grid.rows.len()||tiles.len()!=grid.row_count*grid.column_count{return Err(anyhow!("decoded tile count does not match the tile grid"));}
+ let output_len=3usize.checked_mul(frames).and_then(|n|n.checked_mul(output_height)).and_then(|n|n.checked_mul(output_width)).ok_or_else(||anyhow!("stitched video size overflow"))?;
+ let mut output=vec![0.0f32;output_len];
+ for row in 0..grid.row_count{for col in 0..grid.column_count{
+  let index=row*grid.column_count+col;let tile_info=grid.rows[index];
+  let expected=3usize.checked_mul(frames).and_then(|n|n.checked_mul(tile_info.pixel_height)).and_then(|n|n.checked_mul(tile_info.pixel_width)).ok_or_else(||anyhow!("tile output size overflow"))?;
+  if tiles[index].len()!=expected{return Err(anyhow!("decoded tile {index} has {} values, expected {expected}",tiles[index].len()));}
+  let mut tile=tiles[index].clone();
+  if row>0{let previous=&tiles[(row-1)*grid.column_count+col];blend_tile_vertical_f32(previous,&mut tile,frames,tile_info.pixel_height,tile_info.pixel_width,grid.height_overlaps[row-1])?;}
+  if col>0{let previous=&tiles[row*grid.column_count+col-1];blend_tile_horizontal_f32(previous,&mut tile,frames,tile_info.pixel_height,tile_info.pixel_width,grid.width_overlaps[col-1])?;}
+  let trim_h=if row+1<grid.row_count{grid.height_overlaps[row]}else{0};
+  let trim_w=if col+1<grid.column_count{grid.width_overlaps[col]}else{0};
+  let keep_h=tile_info.pixel_height.checked_sub(trim_h).ok_or_else(||anyhow!("vertical tile trim exceeds tile height"))?;
+  let keep_w=tile_info.pixel_width.checked_sub(trim_w).ok_or_else(||anyhow!("horizontal tile trim exceeds tile width"))?;
+  if tile_info.pixel_y+keep_h>output_height||tile_info.pixel_x+keep_w>output_width{return Err(anyhow!("stitched tile extends beyond output dimensions"));}
+  for c in 0..3{for t in 0..frames{for y in 0..keep_h{let src=((c*frames+t)*tile_info.pixel_height+y)*tile_info.pixel_width;let dst=((c*frames+t)*output_height+tile_info.pixel_y+y)*output_width+tile_info.pixel_x;output[dst..dst+keep_w].copy_from_slice(&tile[src..src+keep_w]);}}}
+ }}
+ Ok(output)
+}
+
 impl H3VisualVaeConfig {
     pub fn decoder_spatial_compression(&self) -> usize { self.spatial_downsample_factors.iter().product() }
     pub fn decoder_temporal_compression(&self) -> usize { self.temporal_downsample_factors.iter().product() }
@@ -619,5 +685,41 @@ mod video_vae_latent_layout_tests {
         assert!(pack_video_vae_latent_channel_first(&[0.0;23],1,1,1).is_err());
         let mut input=vec![0.0f32;24];input[7]=f32::NAN;
         assert!(pack_video_vae_latent_channel_first(&input,1,1,1).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod video_vae_tile_stitch_tests {
+    use super::*;
+
+    #[test]
+    fn stitches_overlapping_tiles_to_exact_canvas_size() {
+        let grid=VideoVaeTileGrid::new(32,32,16,8,8).unwrap();
+        assert_eq!((grid.row_count,grid.column_count),(3,3));
+        let tiles=(0..9).map(|i|vec![(i+1) as f32;3*1*16*16]).collect::<Vec<_>>();
+        let stitched=stitch_video_vae_tiles_f32(&tiles,&grid,1,32,32).unwrap();
+        assert_eq!(stitched.len(),3*32*32);
+        assert_eq!(stitched[0],1.0);
+        assert!((stitched[(8*32)]-1.0).abs()<1e-6);
+        assert!(stitch_video_vae_tiles_f32(&tiles[..8],&grid,1,32,32).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod video_vae_temporal_blend_tests {
+    use super::*;
+
+    #[test]
+    fn temporal_overlap_uses_previous_tail_then_crossfades_linearly() {
+        let previous=vec![10.0f32;3*2*1*1];
+        let mut current=vec![20.0f32;3*3*1*1];
+        blend_video_vae_temporal_overlap_f32(&previous,&mut current,3,2,1,1).unwrap();
+        for channel in 0..3 {
+            assert_eq!(current[channel*3],10.0);
+            assert_eq!(current[channel*3+1],15.0);
+            assert_eq!(current[channel*3+2],20.0);
+        }
     }
 }
