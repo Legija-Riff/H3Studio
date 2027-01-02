@@ -411,7 +411,8 @@ pub fn run_h3_text_to_media(
  let expected_video=3usize.checked_mul(geometry.pixel_frames).and_then(|n|n.checked_mul(height)).and_then(|n|n.checked_mul(width)).ok_or_else(||anyhow!("decoded H3 video size overflow"))?;
  if video_pixels.len()!=expected_video{return Err(anyhow!("visual VAE produced {} values, expected {expected_video}",video_pixels.len()));}
  for value in &mut video_pixels{*value=value.clamp(-1.0,1.0);}
- let audio_device=crate::audio_vae::H3AudioVaeDecoder::decode_h3_stereo(cuda,audio_vae_checkpoint,&bundle.audio_vae,&latent_result.denoising.audio_latents,geometry.audio_latent_steps,ordinal)?;
+ let vae_audio_latents=crate::audio_vae::denormalize_audio_vae_latents(&latent_result.denoising.audio_latents,&bundle.audio_vae,geometry.audio_latent_steps)?;
+ let audio_device=crate::audio_vae::H3AudioVaeDecoder::decode_h3_stereo(cuda,audio_vae_checkpoint,&bundle.audio_vae,&vae_audio_latents,geometry.audio_latent_steps,ordinal)?;
  let decoded_per_channel=usize::try_from(*audio_device.shape.last().ok_or_else(||anyhow!("audio VAE output has no sample dimension"))?).map_err(|_|anyhow!("audio sample count overflow"))?;
  let requested=geometry.requested_audio_samples;
  if requested>decoded_per_channel||audio_device.shape.first()!=Some(&2){return Err(anyhow!("audio VAE returned {:?}; expected stereo with at least {requested} samples per channel",audio_device.shape));}

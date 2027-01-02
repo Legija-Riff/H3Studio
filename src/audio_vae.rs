@@ -185,6 +185,23 @@ fn activation(
     Ok(output)
 }
 
+/// Restore the audio VAE's native latent domain from H3 transformer-normalized
+/// per-channel latents. The checkpoint config defines z_vae = z_model * std + mean.
+/// Input layout is H3 channel-first [32,2,T].
+pub fn denormalize_audio_vae_latents(latent:&[f32],config:&H3AudioVaeConfig,steps:usize)->Result<Vec<f32>>{
+ if steps==0{return Err(anyhow!("audio latent step count must be nonzero"));}
+ if config.latents_mean.len()!=config.latent_channels||config.latents_std.len()!=config.latent_channels{return Err(anyhow!("H3 audio VAE latent mean/std must each contain {} channels; got mean={} std={}",config.latent_channels,config.latents_mean.len(),config.latents_std.len()));}
+ if config.latents_mean.iter().any(|v|!v.is_finite())||config.latents_std.iter().any(|v|!v.is_finite()||*v<=0.0){return Err(anyhow!("H3 audio VAE latent normalization contains non-finite means or non-positive/non-finite standard deviations"));}
+ let plane=2usize.checked_mul(steps).ok_or_else(||anyhow!("audio latent plane size overflow"))?;
+ let expected=config.latent_channels.checked_mul(plane).ok_or_else(||anyhow!("audio latent size overflow"))?;
+ if latent.len()!=expected{return Err(anyhow!("normalized H3 audio latent has {} values, expected {expected}",latent.len()));}
+ if latent.iter().any(|v|!v.is_finite()){return Err(anyhow!("normalized H3 audio latent contains non-finite values"));}
+ let mut output=vec![0.0f32;expected];
+ for channel in 0..config.latent_channels{let start=channel*plane;let mean=config.latents_mean[channel];let std=config.latents_std[channel];for index in 0..plane{output[start+index]=latent[start+index]*std+mean;}}
+ if output.iter().any(|v|!v.is_finite()){return Err(anyhow!("denormalized H3 audio latent contains non-finite values"));}
+ Ok(output)
+}
+
 /// GPU-resident BigVGAN decoder for MiniMax-H3 audio latents.
 pub struct H3AudioVaeDecoder;
 
@@ -337,6 +354,25 @@ impl H3AudioVaeDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn denormalizes_audio_latents_per_channel_for_both_stereo_batches() {
+        let mut config=H3AudioVaeConfig {
+            encoder_dim:64,encoder_rates:vec![2,4,4,5,5],latent_dim:2048,latent_channels:32,decoder_dim:1024,
+            decoder_rates:vec![5,5,2,2,2,2,2],decoder_kernel_sizes:vec![9,9,4,4,4,4,4],num_attention_heads:8,
+            resblock_kernel_sizes:vec![3,7,11],resblock_dilation_sizes:vec![vec![1,3,5];3],sampling_rate:32000,
+            latents_mean:vec![0.0;32],latents_std:vec![1.0;32],
+        };
+        config.latents_mean[0]=2.0;config.latents_std[0]=3.0;
+        config.latents_mean[1]=-1.0;config.latents_std[1]=0.5;
+        let mut latent=vec![1.0f32;32*2];latent[0]=2.0;latent[2]=4.0;
+        let decoded=denormalize_audio_vae_latents(&latent,&config,1).unwrap();
+        assert_eq!(decoded[0],8.0);
+        assert_eq!(decoded[1],5.0);
+        assert_eq!(decoded[2],1.0);
+        assert_eq!(decoded[3],-0.5);
+        assert!(decoded[4..].iter().all(|v|*v==1.0));
+    }
 
     #[test]
     fn audio_decoder_geometry_is_800_samples_per_latent() {
