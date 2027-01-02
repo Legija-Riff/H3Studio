@@ -1,3 +1,25 @@
+
+/// Converts an IEEE-754 binary16 bit pattern to FP32 without external dependencies.
+#[inline]
+pub fn f16_to_f32(value: u16) -> f32 {
+    let sign = ((value as u32) & 0x8000) << 16;
+    let exponent = ((value >> 10) & 0x1f) as i32;
+    let fraction = (value & 0x03ff) as u32;
+    let bits = match exponent {
+        0 if fraction == 0 => sign,
+        0 => {
+            let mut mantissa = fraction;
+            let mut shift = 0u32;
+            while (mantissa & 0x0400) == 0 { mantissa <<= 1; shift += 1; }
+            let normalized = (mantissa & 0x03ff) << 13;
+            sign | (((127 - 14 - shift as i32) as u32) << 23) | normalized
+        }
+        31 => sign | 0x7f80_0000 | (fraction << 13),
+        _ => sign | (((exponent - 15 + 127) as u32) << 23) | (fraction << 13),
+    };
+    f32::from_bits(bits)
+}
+
 /// Converts IEEE-754 bfloat16 bit patterns to FP32 without changing their value.
 #[inline]
 pub fn bf16_to_f32(value: u16) -> f32 {
@@ -21,6 +43,15 @@ pub fn f32_to_bf16(value: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_ieee_half_values() {
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xc000), -2.0);
+        assert_eq!(f16_to_f32(0x0001), 5.9604645e-8);
+        assert_eq!(f16_to_f32(0x7c00), f32::INFINITY);
+        assert!(f16_to_f32(0x7e00).is_nan());
+    }
 
     #[test]
     fn round_trips_exact_bf16_values() {

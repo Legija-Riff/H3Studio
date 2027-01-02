@@ -35,6 +35,17 @@ __global__ void repeat_kv_bf16_kernel(const __nv_bfloat16* input,__nv_bfloat16* 
 __global__ void rope_qwen_bf16_kernel(const __nv_bfloat16* input,const float* cosine,const float* sine,__nv_bfloat16* output,size_t elements,int tokens,int heads,int head_dim){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=elements)return;const int channel=static_cast<int>(i%head_dim),half=head_dim/2;if(channel>=half)return;const size_t token=i/(static_cast<size_t>(heads)*head_dim),pair_index=token*half+channel;const size_t partner=i+half;const float x=__bfloat162float(input[i]),y=__bfloat162float(input[partner]),c=cosine[pair_index],s=sine[pair_index];output[i]=__float2bfloat16_rn(x*c-y*s);output[partner]=__float2bfloat16_rn(y*c+x*s);}
 __global__ void swiglu_separate_bf16_kernel(const __nv_bfloat16* gate,const __nv_bfloat16* up,__nv_bfloat16* output,size_t elements){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i>=elements)return;const float g=__bfloat162float(gate[i]),u=__bfloat162float(up[i]);const float sigmoid=1.0f/(1.0f+expf(-g));output[i]=__float2bfloat16_rn(g*sigmoid*u);}
 __global__ void add_bias_bf16_kernel(__nv_bfloat16* output,const __nv_bfloat16* bias,size_t elements,int columns){const size_t i=static_cast<size_t>(blockIdx.x)*blockDim.x+threadIdx.x;if(i<elements)output[i]=__float2bfloat16_rn(__bfloat162float(output[i])+__bfloat162float(bias[i%static_cast<size_t>(columns)]));}
+
+__global__ void layernorm_bf16_kernel(const __nv_bfloat16* input,const __nv_bfloat16* weight,const __nv_bfloat16* bias,__nv_bfloat16* output,int columns,float epsilon){
+ const int row=blockIdx.x,tid=threadIdx.x;__shared__ float sums[256];__shared__ float squares[256];
+ float sum=0.0f,square=0.0f;
+ for(int c=tid;c<columns;c+=blockDim.x){const float x=__bfloat162float(input[static_cast<size_t>(row)*columns+c]);sum+=x;square+=x*x;}
+ sums[tid]=sum;squares[tid]=square;__syncthreads();
+ for(int stride=blockDim.x/2;stride>0;stride>>=1){if(tid<stride){sums[tid]+=sums[tid+stride];squares[tid]+=squares[tid+stride];}__syncthreads();}
+ const float mean=sums[0]/columns;const float variance=fmaxf(squares[0]/columns-mean*mean,0.0f);const float inverse=rsqrtf(variance+epsilon);
+ for(int c=tid;c<columns;c+=blockDim.x){const size_t i=static_cast<size_t>(row)*columns+c;const float x=__bfloat162float(input[i]);const float y=(x-mean)*inverse*__bfloat162float(weight[c])+__bfloat162float(bias[c]);output[i]=__float2bfloat16_rn(y);}
+}
+
 __global__ void rmsnorm_bf16_kernel(const __nv_bfloat16* input, const __nv_bfloat16* weight, __nv_bfloat16* output, int columns, float epsilon) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -736,7 +747,7 @@ const char* h3_cuda_last_error(void) {
 }
 
 uint32_t h3_cuda_abi_version(void) {
-    return 0x00010014u;
+    return 0x00010015u;
 }
 
 int h3_cuda_rope_3axis_bf16(void* opaque_input, void* opaque_positions, void* opaque_output, int tokens, int heads, float theta) {
@@ -1093,6 +1104,16 @@ int h3_cuda_transformer_block_bf16(const h3_cuda_transformer_block_args* args) {
     return 0;
 }
 
+
+
+int h3_cuda_layernorm_bf16(void* oi,void* ow,void* ob,void* oo,int rows,int columns,float epsilon){
+ auto*in=static_cast<DeviceBuffer*>(oi);auto*w=static_cast<DeviceBuffer*>(ow);auto*b=static_cast<DeviceBuffer*>(ob);auto*out=static_cast<DeviceBuffer*>(oo);
+ if(!in||!w||!b||!out||rows<=0||columns<=0||!std::isfinite(epsilon)||epsilon<=0.0f){last_error="invalid BF16 LayerNorm arguments";return -1;}
+ const size_t bytes=static_cast<size_t>(rows)*columns*sizeof(uint16_t),vector_bytes=static_cast<size_t>(columns)*sizeof(uint16_t);
+ if(in->ordinal!=w->ordinal||in->ordinal!=b->ordinal||in->ordinal!=out->ordinal||in->bytes<bytes||out->bytes<bytes||w->bytes<vector_bytes||b->bytes<vector_bytes){last_error="BF16 LayerNorm buffers have invalid device or capacity";return -1;}
+ if(const int e=fail_cuda(cudaSetDevice(in->ordinal),"cudaSetDevice(LayerNorm)"))return e;layernorm_bf16_kernel<<<rows,256>>>(static_cast<const __nv_bfloat16*>(in->data),static_cast<const __nv_bfloat16*>(w->data),static_cast<const __nv_bfloat16*>(b->data),static_cast<__nv_bfloat16*>(out->data),columns,epsilon);
+ if(const int e=fail_cuda(cudaGetLastError(),"LayerNorm launch"))return e;if(const int e=fail_cuda(cudaDeviceSynchronize(),"LayerNorm synchronize"))return e;last_error.clear();return 0;
+}
 
 int h3_cuda_split_qkv_interleaved_hd_bf16(void* of,void* oq,void* ok,void* ov,int tokens,int heads,int head_dim){
  auto*f=static_cast<DeviceBuffer*>(of);auto*q=static_cast<DeviceBuffer*>(oq);auto*k=static_cast<DeviceBuffer*>(ok);auto*v=static_cast<DeviceBuffer*>(ov);

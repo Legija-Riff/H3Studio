@@ -55,6 +55,7 @@ type RopeQwenBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mu
 type Rope3AxisBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionReferenceBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
 type AttentionTiledBf16 = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut c_void, i32, i32, f32) -> i32;
+type LayerNormBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,f32)->i32;
 type SplitQkvInterleavedHdBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32)->i32;
 type RopeTablesBf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,i32,i32)->i32;
 type AttentionTiledHd64Bf16 = unsafe extern "C" fn(*mut c_void,*mut c_void,*mut c_void,*mut c_void,*mut c_void,i32,i32,f32)->i32;
@@ -360,6 +361,7 @@ pub struct NativeCuda {
     rope_3axis_bf16: Rope3AxisBf16,
     attention_reference_bf16: AttentionReferenceBf16,
     attention_tiled_bf16: AttentionTiledBf16,
+    layernorm_bf16: LayerNormBf16,
     split_qkv_interleaved_hd_bf16: SplitQkvInterleavedHdBf16,
     rope_tables_bf16: RopeTablesBf16,
     attention_tiled_hd64_bf16: AttentionTiledHd64Bf16,
@@ -411,7 +413,7 @@ impl NativeCuda {
             })?);
             let abi: AbiVersion = *library.get(b"h3_cuda_abi_version\0")?;
             let version = abi();
-            if version != 0x0001_0014 {
+            if version != 0x0001_0015 {
                 return Err(anyhow!("unsupported native CUDA ABI version 0x{version:08x}"));
             }
             let get_count: GetDeviceCount = *library.get(b"h3_cuda_get_device_count\0")?;
@@ -444,6 +446,7 @@ impl NativeCuda {
             let rope_3axis_bf16: Rope3AxisBf16 = *library.get(b"h3_cuda_rope_3axis_bf16\0")?;
             let attention_reference_bf16: AttentionReferenceBf16 = *library.get(b"h3_cuda_attention_reference_bf16\0")?;
             let attention_tiled_bf16: AttentionTiledBf16 = *library.get(b"h3_cuda_attention_tiled_bf16\0")?;
+            let layernorm_bf16: LayerNormBf16 = *library.get(b"h3_cuda_layernorm_bf16\0")?;
             let split_qkv_interleaved_hd_bf16: SplitQkvInterleavedHdBf16 = *library.get(b"h3_cuda_split_qkv_interleaved_hd_bf16\0")?;
             let rope_tables_bf16: RopeTablesBf16 = *library.get(b"h3_cuda_rope_tables_bf16\0")?;
             let attention_tiled_hd64_bf16: AttentionTiledHd64Bf16 = *library.get(b"h3_cuda_attention_tiled_hd64_bf16\0")?;
@@ -462,7 +465,7 @@ impl NativeCuda {
             if count == 0 {
                 return Err(anyhow!("CUDA runtime loaded from {}, but the NVIDIA driver reported zero CUDA devices", path.display()));
             }
-            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.20\nDevices: {count}", path.display());
+            let mut report = format!("Native CUDA runtime loaded from {}\nABI: 1.0.21\nDevices: {count}", path.display());
             for ordinal in 0..count {
                 let mut info = std::mem::zeroed::<DeviceInfo>();
                 let status = get_device_info(ordinal, &mut info);
@@ -509,6 +512,7 @@ impl NativeCuda {
                 rope_3axis_bf16,
                 attention_reference_bf16,
                 attention_tiled_bf16,
+                layernorm_bf16,
                 split_qkv_interleaved_hd_bf16,
                 rope_tables_bf16,
                 attention_tiled_hd64_bf16,
@@ -1024,6 +1028,15 @@ impl NativeCuda {
         if status!=0{return Err(anyhow!("CUDA RMSNorm failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
     }
 
+
+    pub fn run_layernorm_bf16(&self,input:&DeviceTensor,weight:&DeviceTensor,bias:&DeviceTensor,output:&DeviceTensor,rows:usize,columns:usize,epsilon:f32)->Result<()>{
+        if rows==0||columns==0||rows>i32::MAX as usize||columns>i32::MAX as usize||!epsilon.is_finite()||epsilon<=0.0{return Err(anyhow!("invalid LayerNorm dimensions or epsilon"));}
+        let bytes=rows.checked_mul(columns).and_then(|n|n.checked_mul(2)).ok_or_else(||anyhow!("LayerNorm size overflow"))?;
+        for (name,x,need) in [("input",input,bytes),("weight",weight,columns*2),("bias",bias,columns*2),("output",output,bytes)]{if x.element_type!=DeviceElementType::Bf16||x.ordinal!=input.ordinal||x.bytes<need||x.handle.is_null(){return Err(anyhow!("LayerNorm {name} has invalid dtype, device or capacity"));}}
+        let status=unsafe{(self.layernorm_bf16)(input.handle,weight.handle,bias.handle,output.handle,rows as i32,columns as i32,epsilon)};
+        if status!=0{return Err(anyhow!("CUDA LayerNorm failed ({status}): {}",unsafe{read_error(self.last_error)}));}Ok(())
+    }
+
     /// Split MiniMax-H3 video decoder's interleaved [token, head, QKV, 64] projection.
     pub fn split_qkv_interleaved_head_dim_bf16(&self,fused:&DeviceTensor,q:&DeviceTensor,k:&DeviceTensor,v:&DeviceTensor,tokens:usize,heads:usize,head_dim:usize)->Result<()>{
         if tokens==0||heads==0||head_dim==0||head_dim>128||tokens>i32::MAX as usize||heads>i32::MAX as usize||head_dim>i32::MAX as usize{return Err(anyhow!("invalid variable-width QKV dimensions"));}
@@ -1142,6 +1155,29 @@ impl NativeCuda {
             .into_iter()
             .map(crate::dtype::bf16_to_f32)
             .collect())
+    }
+
+
+    /// Upload an F32/F16/BF16 checkpoint tensor as BF16. INT8 projections use their explicit quantized path.
+    pub fn upload_bf16_compatible_tensor(&self, checkpoint:&crate::safetensors::MappedSafetensorsSet, name:&str, ordinal:i32)->Result<DeviceTensor>{
+        let info=checkpoint.tensor_info(name).with_context(||format!("checkpoint tensor {name} is missing"))?;
+        let shape=info.shape.clone();
+        let dtype=info.dtype.clone();
+        let bytes=checkpoint.tensor_bytes(name)?;
+        match dtype.as_str(){
+            "BF16"=>self.upload_payload(bytes,shape,ordinal,name,DeviceElementType::Bf16),
+            "F32"=>{
+                if bytes.len()%4!=0{return Err(anyhow!("F32 tensor {name} has a misaligned payload"));}
+                let values=bytes.chunks_exact(4).map(|b|f32::from_le_bytes([b[0],b[1],b[2],b[3]])).map(crate::dtype::f32_to_bf16).collect::<Vec<_>>();
+                self.upload_bf16_values(&values,shape,ordinal,name)
+            }
+            "F16"=>{
+                if bytes.len()%2!=0{return Err(anyhow!("F16 tensor {name} has a misaligned payload"));}
+                let values=bytes.chunks_exact(2).map(|b|crate::dtype::f16_to_f32(u16::from_le_bytes([b[0],b[1]]))).map(crate::dtype::f32_to_bf16).collect::<Vec<_>>();
+                self.upload_bf16_values(&values,shape,ordinal,name)
+            }
+            other=>Err(anyhow!("tensor {name} has dtype {other}; BF16-compatible upload accepts F32, F16 or BF16 only"))
+        }
     }
 
     pub fn upload_bf16_tensor(&self, checkpoint: &crate::safetensors::MappedSafetensorsSet, name: &str, ordinal: i32) -> Result<DeviceTensor> {
