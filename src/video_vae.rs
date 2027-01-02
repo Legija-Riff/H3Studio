@@ -213,9 +213,9 @@ pub fn run_video_decoder_transformer_cuda(cuda:&crate::native_cuda::NativeCuda,c
   }
  }
  let ordinal=hidden.ordinal;
- let cosine=cuda.upload_f32_values(cosine_values,&[sequence as u64,48],ordinal,"video decoder RoPE cosine")?;
- let sine=cuda.upload_f32_values(sine_values,&[sequence as u64,48],ordinal,"video decoder RoPE sine")?;
- let unit_qk=cuda.upload_f32_values(&[1.0f32;64],&[64],ordinal,"video decoder non-affine QK RMSNorm")?;
+ let cosine=cuda.upload_f32_values(cosine_values,vec![sequence as u64,48],ordinal,"video decoder RoPE cosine")?;
+ let sine=cuda.upload_f32_values(sine_values,vec![sequence as u64,48],ordinal,"video decoder RoPE sine")?;
+ let unit_qk=cuda.upload_f32_values(&[1.0f32;64],vec![64],ordinal,"video decoder non-affine QK RMSNorm")?;
  let mut current=hidden;
  for layer in 0..H3_VIDEO_DECODER_LAYERS{
   let p=format!("decoder.transformer_blocks.{layer}");
@@ -397,6 +397,84 @@ pub fn stitch_video_vae_tiles_f32(tiles:&[Vec<f32>],grid:&VideoVaeTileGrid,frame
   if tile_info.pixel_y+keep_h>output_height||tile_info.pixel_x+keep_w>output_width{return Err(anyhow!("stitched tile extends beyond output dimensions"));}
   for c in 0..3{for t in 0..frames{for y in 0..keep_h{let src=((c*frames+t)*tile_info.pixel_height+y)*tile_info.pixel_width;let dst=((c*frames+t)*output_height+tile_info.pixel_y+y)*output_width+tile_info.pixel_x;output[dst..dst+keep_w].copy_from_slice(&tile[src..src+keep_w]);}}}
  }}
+ Ok(output)
+}
+
+
+/// Extract one temporal/spatial latent tile from channel-first [24,T,H,W]
+/// storage. Temporal indices beyond the source are padded by repeating the
+/// final latent frame, matching WanGP's final-clip padding.
+fn extract_video_latent_tile(latent:&[f32],source_frames:usize,source_height:usize,source_width:usize,start_frame:usize,frames:usize,tile:&VideoVaeTile)->Result<Vec<f32>>{
+ let expected=24usize.checked_mul(source_frames).and_then(|n|n.checked_mul(source_height)).and_then(|n|n.checked_mul(source_width)).ok_or_else(||anyhow!("source latent size overflow"))?;
+ if latent.len()!=expected||frames==0||tile.latent_height==0||tile.latent_width==0||tile.latent_y+tile.latent_height>source_height||tile.latent_x+tile.latent_width>source_width{return Err(anyhow!("latent tile extraction geometry does not match source latent"));}
+ let count=24usize.checked_mul(frames).and_then(|n|n.checked_mul(tile.latent_height)).and_then(|n|n.checked_mul(tile.latent_width)).ok_or_else(||anyhow!("latent tile size overflow"))?;
+ let mut out=vec![0.0f32;count];
+ for c in 0..24{for t in 0..frames{let source_t=(start_frame+t).min(source_frames-1);for y in 0..tile.latent_height{for x in 0..tile.latent_width{
+  let src=((c*source_frames+source_t)*source_height+tile.latent_y+y)*source_width+tile.latent_x+x;
+  let dst=((c*frames+t)*tile.latent_height+y)*tile.latent_width+x;
+  out[dst]=latent[src];
+ }}}}
+ Ok(out)
+}
+fn copy_video_vae_frame_range(source:&[f32],source_frames:usize,height:usize,width:usize,start:usize,count:usize)->Result<Vec<f32>>{
+ let frame_values=height.checked_mul(width).ok_or_else(||anyhow!("video frame size overflow"))?;
+ let expected=3usize.checked_mul(source_frames).and_then(|n|n.checked_mul(frame_values)).ok_or_else(||anyhow!("decoded video chunk size overflow"))?;
+ if source.len()!=expected||count==0||start.checked_add(count).is_none_or(|v|v>source_frames){return Err(anyhow!("decoded video frame slice is outside the chunk"));}
+ let mut out=vec![0.0f32;3*count*frame_values];
+ for c in 0..3{let src=(c*source_frames+start)*frame_values;let dst=c*count*frame_values;out[dst..dst+count*frame_values].copy_from_slice(&source[src..src+count*frame_values]);}
+ Ok(out)
+}
+fn append_video_vae_frames(output:&mut [f32],output_frames:usize,source:&[f32],source_frames:usize,height:usize,width:usize,position:usize)->Result<usize>{
+ let frame_values=height.checked_mul(width).ok_or_else(||anyhow!("video frame size overflow"))?;
+ if source.len()!=3*source_frames*frame_values||output.len()!=3*output_frames*frame_values{return Err(anyhow!("temporal append buffers have invalid dimensions"));}
+ if position>=output_frames{return Ok(0);}
+ let copied=source_frames.min(output_frames-position);
+ for c in 0..3{let src=c*source_frames*frame_values;let dst=(c*output_frames+position)*frame_values;output[dst..dst+copied*frame_values].copy_from_slice(&source[src..src+copied*frame_values]);}
+ Ok(copied)
+}
+
+/// Full MiniMax-H3 video VAE decode over temporal chunks and 256px spatial
+/// tiles. Input latents are FP32 channel-first [24,T,H,W], output is FP32
+/// channel-first [3,decoded_frames,decoded_height,decoded_width]. The CUDA
+/// transformer weights are streamed per tile and per layer; spatial tile
+/// blends and temporal chunk cross-fades are performed on the CPU.
+pub fn decode_video_vae_cuda(cuda:&crate::native_cuda::NativeCuda,checkpoint:&MappedSafetensorsSet,latent_channel_first:&[f32],config:&H3VisualVaeConfig,ordinal:i32,latent_frames:usize,latent_height:usize,latent_width:usize)->Result<Vec<f32>>{
+ if latent_channel_first.len()!=24usize.checked_mul(latent_frames).and_then(|n|n.checked_mul(latent_height)).and_then(|n|n.checked_mul(latent_width)).ok_or_else(||anyhow!("video latent size overflow"))?{return Err(anyhow!("H3 video latent must have channel-first shape [24,T,H,W]"));}
+ if latent_channel_first.iter().any(|v|!v.is_finite()){return Err(anyhow!("H3 video latent contains non-finite values"));}
+ let plan=VideoVaeDecodePlan::new(config,latent_frames,latent_height,latent_width)?;
+ let mut output=vec![0.0f32;3*plan.output_frames*plan.output_height*plan.output_width];
+ let single_still=latent_frames==1;
+ let specs=if single_still{vec![VideoVaeTemporalChunk{latent_start:0,latent_count:config.clip_length.div_ceil(H3_VIDEO_PATCH_SIZE_T),keep_start:plan.frame_pre_padding,keep_end:plan.frame_pre_padding+1,overlap_start:0,overlap_end:0}]}else{plan.temporal_chunks.clone()};
+ let mut output_position=0usize;
+ let mut previous_overlap:Option<Vec<f32>>=None;
+ for (chunk_index,chunk) in specs.iter().enumerate(){
+  let decoded_frames=chunk.latent_count.checked_mul(H3_VIDEO_PATCH_SIZE_T).ok_or_else(||anyhow!("decoded temporal chunk size overflow"))?;
+  let mut decoded_tiles=Vec::with_capacity(plan.tiles.rows.len());
+  for tile in &plan.tiles.rows{
+   let tile_latent=extract_video_latent_tile(latent_channel_first,latent_frames,latent_height,latent_width,chunk.latent_start,chunk.latent_count,tile)?;
+   let packed=pack_video_vae_latent_channel_first(&tile_latent,chunk.latent_count,tile.latent_height,tile.latent_width)?;
+   let device_latent=cuda.upload_bf16_values(&packed,vec![(chunk.latent_count*tile.latent_height*tile.latent_width) as u64,24],ordinal,"H3 video VAE latent tile")?;
+   let pixels=decode_video_vae_tile_cuda(cuda,checkpoint,device_latent,chunk.latent_count,tile.latent_height,tile.latent_width)?;
+   decoded_tiles.push(pixels);
+  }
+  let decoded_chunk=stitch_video_vae_tiles_f32(&decoded_tiles,&plan.tiles,decoded_frames,plan.output_height,plan.output_width)?;
+  let keep_count=chunk.keep_end.checked_sub(chunk.keep_start).ok_or_else(||anyhow!("invalid temporal keep range"))?;
+  let mut core=copy_video_vae_frame_range(&decoded_chunk,decoded_frames,plan.output_height,plan.output_width,chunk.keep_start,keep_count)?;
+  if chunk_index>0&&plan.frame_overlap>0{
+   let previous=previous_overlap.as_ref().ok_or_else(||anyhow!("missing previous VAE overlap frames"))?;
+   blend_video_vae_temporal_overlap_f32(previous,&mut core,keep_count,plan.frame_overlap,plan.output_height,plan.output_width)?;
+  }
+  output_position+=append_video_vae_frames(&mut output,plan.output_frames,&core,keep_count,plan.output_height,plan.output_width,output_position)?;
+  if !single_still&&plan.frame_overlap>0{
+   let overlap_count=chunk.overlap_end.checked_sub(chunk.overlap_start).ok_or_else(||anyhow!("invalid temporal overlap range"))?;
+   if overlap_count!=plan.frame_overlap{return Err(anyhow!("temporal overlap range has {overlap_count} frames, expected {}",plan.frame_overlap));}
+   previous_overlap=Some(copy_video_vae_frame_range(&decoded_chunk,decoded_frames,plan.output_height,plan.output_width,chunk.overlap_start,overlap_count)?);
+  }
+ }
+ if !single_still{
+  if let Some(tail)=previous_overlap{output_position+=append_video_vae_frames(&mut output,plan.output_frames,&tail,plan.frame_overlap,plan.output_height,plan.output_width,output_position)?;}
+ }
+ if output_position!=plan.output_frames{return Err(anyhow!("H3 VAE decoded {output_position} output frames, expected {}",plan.output_frames));}
  Ok(output)
 }
 
